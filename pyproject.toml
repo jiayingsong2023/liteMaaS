@@ -1,0 +1,35 @@
+[project]
+name = "mini-pd-engine"
+version = "0.0.1"
+description = "Single-device prefill and decode runtime"
+readme = "README.md"
+requires-python = "==3.12.*"
+dependencies = [
+    "torch==2.9.1",
+    "triton==3.5.1+rocm7.1.0.gita272dfa8",
+    "transformers==4.57.3",
+    "huggingface-hub>=0.34,<1",
+]
+
+[project.scripts]
+mini-pd-engine = "mini_pd_engine.cli:main"
+
+[dependency-groups]
+dev = ["pytest==9.0.2"]
+
+[build-system]
+requires = ["setuptools==69.5.1"]
+build-backend = "setuptools.build_meta"
+
+[tool.setuptools.packages.find]
+where = ["src"]
+
+[tool.uv]
+environments = ["sys_platform == 'linux' and platform_machine == 'x86_64' and platform_python_implementation == 'CPython'"]
+
+[tool.uv.sources]
+torch = { url = "https://repo.radeon.com/rocm/manylinux/rocm-rel-7.1/torch-2.9.1+rocm7.1.0.lw.git351ff442-cp312-cp312-linux_x86_64.whl" }
+triton = { url = "https://repo.radeon.com/rocm/manylinux/rocm-rel-7.1/triton-3.5.1+rocm7.1.0.gita272dfa8-cp312-cp312-linux_x86_64.whl" }
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
