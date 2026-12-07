@@ -2,7 +2,7 @@ import argparse
 import os
 import sys
 
-from .engine import generate
+from .executor import SharedExecutor
 from .model import encode_prompt, load_model
 
 
@@ -19,14 +19,18 @@ def main() -> int:
     try:
         model, tokenizer = load_model(args.model_dir, args.device)
         ids = encode_prompt(tokenizer, args.prompt, model.device)
-        result = generate(
-            model, ids, max_new_tokens=args.max_new_tokens,
+        executor = SharedExecutor(model)
+        executor.submit(
+            ids, max_new_tokens=args.max_new_tokens,
             eos_token_ids=model.generation_config.eos_token_id,
         )
+        tokens: list[int] = []
+        while (event := executor.step()) is not None:
+            tokens.append(event.token_id)
     except (OSError, RuntimeError, ValueError) as error:
         print(f"mini-pd-engine: {error}", file=sys.stderr)
         return 1
-    print(tokenizer.decode(result.token_ids, skip_special_tokens=True))
+    print(tokenizer.decode(tokens, skip_special_tokens=True))
     return 0
 
 

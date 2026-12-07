@@ -1,6 +1,6 @@
 # mini-pd-engine
 
-V0.0.1 runs one chat request on a single device through a local Prefill and Decode loop. The model is Qwen2.5-0.5B-Instruct at revision `7ae557604adf67be50417f59c2c2f167def9a775`. The default backend uses BF16 on ROCm. The explicit CPU mode uses FP32.
+V0.0.2 interleaves chat requests on a single device through separate local Prefill and Decode queues. The model is Qwen2.5-0.5B-Instruct at revision `7ae557604adf67be50417f59c2c2f167def9a775`. The default backend uses BF16 on ROCm. The explicit CPU mode uses FP32.
 
 ## Run on Linux x86-64
 
@@ -12,6 +12,14 @@ uv run mini-pd-engine --prompt "Hello" --max-new-tokens 16
 ```
 
 The CLI downloads the pinned model on first use if needed. Pass `--model-dir /path/to/Qwen2.5-0.5B-Instruct` or set `MINI_PD_MODEL_DIR` to use a local copy. The loader checks the weights, tokenizer, and configuration against the pinned SHA-256 digests. The CLI accepts up to 128 output tokens and a total context budget of 4,096 tokens after chat templating.
+
+## M2 Shared Runtime
+
+The CLI uses one `SharedExecutor`. Library callers can submit multiple requests, call `step()` to receive one token event at a time, and cancel queued or decoding requests by ID. The executor is driven from one thread. It keeps separate FIFO Prefill and Decode queues, with at most two Decode steps before serving a waiting Prefill by default. Decode requests rotate after each token.
+
+The default mode returns the first token after Handle commit. Set `eager_first_token=True` to receive it before the handoff, which then commits immediately before the first Decode step. An EOS, a request stop predicate, or a one-token limit can complete directly after Prefill in either mode. `TokenEvent` contains raw token IDs and a finish reason. The CLI detokenizes the completed response.
+
+Admission bounds active requests and reserves estimated KV payload bytes from the prompt plus output limit. This accounts for live and queued requests. Physical memory headroom for model weights, workspaces, and DynamicCache growth remains a deployment budget. Check `stats()` for reservations, handoffs, and cleanup.
 
 ## Verify
 
