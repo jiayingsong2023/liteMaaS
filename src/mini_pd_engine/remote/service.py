@@ -1,0 +1,324 @@
+from __future__ import annotations
+
+import asyncio
+import logging
+from time import time
+from collections.abc import AsyncIterator, Callable
+from concurrent.futures import ThreadPoolExecutor
+from contextlib import asynccontextmanager
+from dataclasses import asdict, dataclass
+from typing import TypeVar
+from uuid import uuid4
+
+import grpc
+import torch
+from transformers import Qwen2ForCausalLM
+
+from ..executor import CapacityError, RuntimeStats, SharedExecutor, TokenEvent
+from . import runtime_pb2 as pb
+from . import runtime_pb2_grpc as rpc
+
+VERSION = 1
+T = TypeVar("T")
+
+
+@dataclass(frozen=True)
+class Failure:
+    code: grpc.StatusCode
+    detail: str
+
+
+@dataclass
+class Attempt:
+    fingerprint: tuple[tuple[int, ...], int, int, int]
+    deadline: float
+    first: asyncio.Future[pb.PrefillResult | Failure]
+    output: asyncio.Queue[pb.TokenEvent | Failure]
+    local_id: str = ""
+    state: str = "prefill"
+
+
+class ExecutorService(rpc.ExecutorServicer):
+    def __init__(
+        self, loader: Callable[[], tuple[Qwen2ForCausalLM, tuple[int, ...]]],
+        model_revision: str, output_queue_size: int,
+    ) -> None:
+        if output_queue_size < 1:
+            raise ValueError("output queue size must be positive")
+        self.loader = loader
+        self.model_revision = model_revision
+        self.output_queue_size = output_queue_size
+        self.worker = ThreadPoolExecutor(max_workers=1, thread_name_prefix="mini-pd-gpu")
+        self.lock = asyncio.Lock()
+        self.wake = asyncio.Event()
+        self.epoch = uuid4().hex
+        self.attempts: dict[tuple[str, str], Attempt] = {}
+        self.by_local: dict[str, Attempt] = {}
+        self.stats = RuntimeStats(0, 0, 0, 0, 0, 0, 0)
+        self.pump: asyncio.Task[None] | None = None
+
+    async def gpu(self, action: Callable[[], T]) -> T:
+        return await asyncio.get_running_loop().run_in_executor(self.worker, action)
+
+    def _load(self) -> None:
+        model, self.eos = self.loader()
+        self.device = model.device
+        self.vocab_size = model.config.vocab_size
+        self.engine = SharedExecutor(model)
+
+    async def start(self) -> None:
+        await self.gpu(self._load)
+        self.pump = asyncio.create_task(self._pump())
+
+    async def close(self) -> None:
+        if self.pump is not None:
+            self.pump.cancel()
+            await asyncio.gather(self.pump, return_exceptions=True)
+            async with self.lock:
+                for attempt in tuple(self.by_local.values()):
+                    await self._cancel(attempt, Failure(grpc.StatusCode.UNAVAILABLE, "executor stopped"))
+        await asyncio.to_thread(self.worker.shutdown)
+
+    @staticmethod
+    async def _version(version: int, context: grpc.aio.ServicerContext) -> None:
+        if version != VERSION:
+            await context.abort(grpc.StatusCode.FAILED_PRECONDITION, "unsupported protocol version")
+
+    async def _key(self, key: pb.AttemptKey, context: grpc.aio.ServicerContext) -> tuple[str, str]:
+        await self._version(key.protocol_version, context)
+        if key.executor_epoch != self.epoch:
+            await context.abort(grpc.StatusCode.FAILED_PRECONDITION, "stale executor epoch")
+        if any(not 1 <= len(value) <= 128 for value in (key.request_id, key.attempt_id)):
+            await context.abort(grpc.StatusCode.INVALID_ARGUMENT, "invalid request or attempt ID")
+        return key.request_id, key.attempt_id
+
+    async def Describe(self, request: pb.DescribeRequest, context: grpc.aio.ServicerContext) -> pb.Descriptor:
+        await self._version(request.protocol_version, context)
+        return pb.Descriptor(
+            executor_id="shared", executor_epoch=self.epoch, model_revision=self.model_revision,
+            role="hybrid", **asdict(self.stats),
+        )
+
+    def _submit(self, attempt: Attempt) -> tuple[str, RuntimeStats]:
+        ids, limit, _, _ = attempt.fingerprint
+        tensor = torch.tensor([ids], dtype=torch.long, device=self.device)
+        local_id = self.engine.submit(tensor, max_new_tokens=limit, eos_token_ids=self.eos, defer_decode=True)
+        return local_id, self.engine.stats()
+
+    async def SubmitPrefill(self, request: pb.PrefillRequest, context: grpc.aio.ServicerContext) -> pb.PrefillResult:
+        key = await self._key(request.key, context)
+        ids = tuple(request.prompt_ids)
+        fingerprint = ids, request.max_new_tokens, request.budget_ms, request.deadline_unix_ms
+        remaining = request.deadline_unix_ms / 1000 - time()
+        if remaining <= 0:
+            await context.abort(grpc.StatusCode.DEADLINE_EXCEEDED, "attempt deadline exceeded")
+        if (not 1 <= len(ids) <= 4096 or not 1 <= request.max_new_tokens <= 128
+                or not 1 <= request.budget_ms <= 300_000 or remaining > request.budget_ms / 1000 + 0.25 or max(ids) >= self.vocab_size):
+            await context.abort(grpc.StatusCode.INVALID_ARGUMENT, "invalid prompt, generation limit or deadline")
+        attempt = self.attempts.get(key)
+        owner = attempt is None
+        if attempt is None:
+            if len(self.attempts) >= 256:
+                await context.abort(grpc.StatusCode.RESOURCE_EXHAUSTED, "attempt table is full")
+            loop = asyncio.get_running_loop()
+            attempt = Attempt(
+                fingerprint, loop.time() + min(remaining, request.budget_ms / 1000),
+                loop.create_future(), asyncio.Queue(self.output_queue_size),
+            )
+            self.attempts[key] = attempt
+            admit = asyncio.create_task(self._admit(attempt))
+        elif attempt.fingerprint != fingerprint:
+            await context.abort(grpc.StatusCode.INVALID_ARGUMENT, "attempt already bound to different inputs")
+
+        try:
+            if owner:
+                await asyncio.shield(admit)
+            result = await asyncio.shield(attempt.first)
+        except asyncio.CancelledError:
+            if owner:
+                await self._cancel_rpc(attempt)
+            raise
+        if isinstance(result, Failure):
+            await context.abort(result.code, result.detail)
+        return result
+
+    async def _admit(self, attempt: Attempt) -> None:
+        async with self.lock:
+            if attempt.state != "prefill":
+                return
+            try:
+                attempt.local_id, self.stats = await self.gpu(lambda: self._submit(attempt))
+            except CapacityError as error:
+                self._fail(attempt, Failure(grpc.StatusCode.RESOURCE_EXHAUSTED, str(error)), "failed")
+            except ValueError as error:
+                self._fail(attempt, Failure(grpc.StatusCode.INVALID_ARGUMENT, str(error)), "failed")
+            except Exception:
+                logging.exception("failed to admit inference request")
+                self._fail(attempt, Failure(grpc.StatusCode.INTERNAL, "executor failed to admit request"), "failed")
+            else:
+                self.by_local[attempt.local_id] = attempt
+                self.wake.set()
+
+    async def SubmitDecode(
+        self, request: pb.DecodeRequest, context: grpc.aio.ServicerContext,
+    ) -> AsyncIterator[pb.TokenEvent]:
+        key = await self._key(request.key, context)
+        attempt = self.attempts.get(key)
+        if attempt is None:
+            await context.abort(grpc.StatusCode.NOT_FOUND, "unknown attempt")
+        if not attempt.first.done():
+            await context.abort(grpc.StatusCode.FAILED_PRECONDITION, "prefill is pending")
+        first = attempt.first.result()
+        if isinstance(first, Failure):
+            yield pb.TokenEvent(status=attempt.state)
+            return
+        if request.cache_ref != first.cache_ref or request.first_token_id != first.first_token.token_id:
+            await context.abort(grpc.StatusCode.INVALID_ARGUMENT, "attempt does not match the committed cache and T1")
+        if attempt.state == "decode":
+            await context.abort(grpc.StatusCode.ALREADY_EXISTS, "already_started")
+        if attempt.state != "ready":
+            yield pb.TokenEvent(status=attempt.state)
+            return
+        attempt.state = "decode"
+        try:
+            async with self.lock:
+                if attempt.state == "decode":
+                    await self.gpu(lambda: self.engine.resume_decode(attempt.local_id))
+                    self.wake.set()
+            while True:
+                event = await attempt.output.get()
+                if isinstance(event, Failure):
+                    await context.abort(event.code, event.detail)
+                yield event
+                if event.finish_reason:
+                    return
+        finally:
+            if attempt.state == "decode":
+                await self._cancel_rpc(attempt)
+
+    async def Cancel(self, request: pb.CancelRequest, context: grpc.aio.ServicerContext) -> pb.CancelResult:
+        attempt = self.attempts.get(await self._key(request.key, context))
+        if attempt is None:
+            await context.abort(grpc.StatusCode.NOT_FOUND, "unknown attempt")
+        await self._cancel_rpc(attempt)
+        return pb.CancelResult(status=attempt.state)
+
+    def _fail(self, attempt: Attempt, error: Failure, state: str) -> None:
+        attempt.state = state
+        self.by_local.pop(attempt.local_id, None)
+        if not attempt.first.done():
+            attempt.first.set_result(error)
+        while not attempt.output.empty():
+            attempt.output.get_nowait()
+        attempt.output.put_nowait(error)
+
+    def _cancel_local(self, request_id: str) -> RuntimeStats:
+        self.engine.cancel(request_id)
+        return self.engine.stats()
+
+    async def _cancel(self, attempt: Attempt, error: Failure, state: str = "cancelled") -> None:
+        if attempt.state in {"prefill", "ready", "decode"}:
+            if attempt.local_id:
+                self.stats = await self.gpu(lambda: self._cancel_local(attempt.local_id))
+            self._fail(attempt, error, state)
+
+    async def _cancel_rpc(self, attempt: Attempt) -> None:
+        async with self.lock:
+            await self._cancel(attempt, Failure(grpc.StatusCode.CANCELLED, "attempt cancelled"))
+
+    def _step(self) -> tuple[TokenEvent | None, pb.CacheRef | None, RuntimeStats]:
+        event = self.engine.step()
+        ref = None
+        if event is not None and event.token_index == 1 and event.finish_reason is None:
+            cached = self.engine.parked_ref(event.request_id)
+            ref = pb.CacheRef(
+                local_request_id=cached.request_id, local_attempt_id=cached.attempt_id,
+                cache_id=cached.cache_id, executor_id=cached.executor_id,
+                executor_epoch=self.epoch, owner=cached.owner, version=cached.version,
+            )
+        return event, ref, self.engine.stats()
+
+    async def _pump(self) -> None:
+        while True:
+            try:
+                await asyncio.wait_for(self.wake.wait(), timeout=0.05)
+            except TimeoutError:
+                pass
+            self.wake.clear()
+            async with self.lock:
+                now = asyncio.get_running_loop().time()
+                for key, attempt in tuple(self.attempts.items()):
+                    if now >= attempt.deadline:
+                        await self._cancel(
+                            attempt, Failure(grpc.StatusCode.DEADLINE_EXCEEDED, "attempt deadline exceeded"),
+                            "timed_out",
+                        )
+                    if now >= attempt.deadline + 5:
+                        del self.attempts[key]
+                if not any(a.state in {"prefill", "decode"} for a in self.by_local.values()):
+                    continue
+                try:
+                    event, ref, self.stats = await self.gpu(self._step)
+                except Exception:
+                    logging.exception("executor step failed")
+                    for attempt in tuple(self.by_local.values()):
+                        await self._cancel(attempt, Failure(grpc.StatusCode.INTERNAL, "model step failed"), "failed")
+                    continue
+                if event is None:
+                    continue
+                self.wake.set()
+                attempt = self.by_local[event.request_id]
+                if asyncio.get_running_loop().time() >= attempt.deadline:
+                    await self._cancel(
+                        attempt, Failure(grpc.StatusCode.DEADLINE_EXCEEDED, "attempt deadline exceeded"),
+                        "timed_out",
+                    )
+                    continue
+                reply = pb.TokenEvent(
+                    token_id=event.token_id, token_index=event.token_index,
+                    finish_reason=event.finish_reason or "",
+                )
+                if event.token_index == 1:
+                    attempt.first.set_result(pb.PrefillResult(first_token=reply, cache_ref=ref))
+                    attempt.state = "finished" if event.finish_reason else "ready"
+                elif attempt.output.full():
+                    await self._cancel(
+                        attempt, Failure(grpc.StatusCode.RESOURCE_EXHAUSTED, "client stream too slow"),
+                        "failed",
+                    )
+                    continue
+                else:
+                    attempt.output.put_nowait(reply)
+                    if event.finish_reason:
+                        attempt.state = "finished"
+                if attempt.state == "finished":
+                    del self.by_local[event.request_id]
+
+
+@dataclass(frozen=True)
+class Endpoint:
+    address: str
+
+
+@asynccontextmanager
+async def serve(
+    address: str,
+    loader: Callable[[], tuple[Qwen2ForCausalLM, tuple[int, ...]]],
+    *,
+    model_revision: str,
+    output_queue_size: int = 8,
+) -> AsyncIterator[Endpoint]:
+    host, colon, _ = address.rpartition(":")
+    if not colon or host not in {"127.0.0.1", "[::1]"}:
+        raise ValueError("the M3 executor requires a loopback address")
+    service = ExecutorService(loader, model_revision, output_queue_size)
+    server = grpc.aio.server(options=(("grpc.max_receive_message_length", 65536),), maximum_concurrent_rpcs=64)
+    rpc.add_ExecutorServicer_to_server(service, server)
+    try:
+        port = server.add_insecure_port(address)
+        await service.start()
+        await server.start()
+        yield Endpoint(f"{host}:{port}")
+    finally:
+        await server.stop(0)
+        await service.close()

@@ -33,22 +33,33 @@ def load_model(
     else:
         raise ValueError(f"unsupported device: {device}")
 
-    if model_dir is None:
-        model_dir = snapshot_download(
-            MODEL_ID, revision=MODEL_REVISION, allow_patterns=list(MODEL_FILES)
-        )
-    source = Path(model_dir)
-    for filename, expected in MODEL_FILES.items():
-        with (source / filename).open("rb") as stream:
-            digest = file_digest(stream, "sha256").hexdigest()
-        if digest != expected:
-            raise ValueError(f"{filename} does not match pinned revision {MODEL_REVISION}")
-
+    source = _verified_snapshot(model_dir, tuple(MODEL_FILES))
     tokenizer = AutoTokenizer.from_pretrained(source, local_files_only=True)
     model = Qwen2ForCausalLM.from_pretrained(
         source, local_files_only=True, use_safetensors=True, dtype=dtype
     )
     return model.to(target).eval(), tokenizer
+
+
+def _verified_snapshot(model_dir: str | None, filenames: tuple[str, ...]) -> Path:
+    if model_dir is None:
+        model_dir = snapshot_download(
+            MODEL_ID, revision=MODEL_REVISION, allow_patterns=list(filenames)
+        )
+    source = Path(model_dir)
+    for filename in filenames:
+        expected = MODEL_FILES[filename]
+        with (source / filename).open("rb") as stream:
+            digest = file_digest(stream, "sha256").hexdigest()
+        if digest != expected:
+            raise ValueError(f"{filename} does not match pinned revision {MODEL_REVISION}")
+
+    return source
+
+
+def load_tokenizer(model_dir: str | None) -> PreTrainedTokenizerBase:
+    files = tuple(name for name in MODEL_FILES if name not in {"model.safetensors", "generation_config.json"})
+    return AutoTokenizer.from_pretrained(_verified_snapshot(model_dir, files), local_files_only=True)
 
 
 def encode_prompt(

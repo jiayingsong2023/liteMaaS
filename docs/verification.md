@@ -23,3 +23,9 @@ The AMD attention backends that PyTorch marked experimental were left at their d
 The locked environment passed 26 regression tests. They check bounded Decode priority, same-model execution, preservation of the original KV Tensor storage through Handle commit, old reference rejection, termination under both first-token policies, and admission and cache cleanup after cancellation or a forward failure.
 
 On Radeon 8060S, a single Shared Executor interleaved two prompts with the pinned BF16 Qwen model and a maximum of eight output tokens per prompt. All 15 generated tokens matched the Hugging Face reference. The largest observed raw-logit absolute difference was zero for both prompts. The run executed two Prefill steps, two Handle commits, and 13 Decode steps. The first four events belonged to requests A, A, A, and B. At completion there were zero active requests, zero active caches, zero KV bytes reserved, and zero KV bytes transferred over a network.
+
+## M3 Remote Runtime verification
+
+The locked environment passed 45 tests. The gRPC tests cover phase and token parity, first-token termination, repeat Prefill, competing Decode submissions after T2, conflicting T1, explicit cancel, stream disconnect, parked-cache deadline, stale epoch, and Controller lease expiry after shutdown.
+
+A standalone loopback ROCm Executor and an independent Controller process ran the two archived BF16 Qwen reference prompts. All 13 token IDs and both finish reasons matched the saved Hugging Face reference. After both streams drained, the active request count, live cache count, reserved KV bytes, and network KV bytes were all zero. The remote CLI returned `Hello! How can I assist you today?` for `Hello`.

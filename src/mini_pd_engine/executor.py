@@ -42,6 +42,8 @@ class _Request:
     reserved_bytes: int
     stop_on: Callable[[tuple[int, ...]], bool] | None
     on_logits: LogitsCallback | None
+    defer_decode: bool
+    parked: bool = False
     tokens: list[int] = field(default_factory=list)
     ref: CacheRef | None = None
 
@@ -104,6 +106,7 @@ class SharedExecutor:
         eos_token_ids: Collection[int],
         stop_on: Callable[[tuple[int, ...]], bool] | None = None,
         on_logits: LogitsCallback | None = None,
+        defer_decode: bool = False,
     ) -> str:
         self._require_owner()
         validate_request(self._model, input_ids, max_new_tokens, self._max_model_len)
@@ -117,7 +120,7 @@ class SharedExecutor:
         request_id = uuid4().hex
         self._requests[request_id] = _Request(
             input_ids.clone(), max_new_tokens, frozenset(eos_token_ids),
-            reservation, stop_on, on_logits,
+            reservation, stop_on, on_logits, defer_decode,
         )
         self._reserved += reservation
         self._prefill.append(request_id)
@@ -134,13 +137,31 @@ class SharedExecutor:
         request.ref = self._cache.handoff(request.ref, transfer_id=request_id)
         self._handoffs += 1
 
+    def parked_ref(self, request_id: str) -> CacheRef:
+        """Return the committed handle while the decode task remains parked."""
+        self._require_owner()
+        request = self._requests.get(request_id)
+        if request is None or not request.parked or request.ref is None:
+            raise ValueError("request is not waiting to resume decode")
+        return request.ref
+
+    def resume_decode(self, request_id: str) -> None:
+        """Publish the decode task for a request parked after prefill."""
+        self._require_owner()
+        request = self._requests.get(request_id)
+        if request is None or not request.parked:
+            raise ValueError("request is not waiting to resume decode")
+        self._decode.append(request_id)
+        request.parked = False
+
     def cancel(self, request_id: str) -> bool:
         self._require_owner()
         request = self._requests.get(request_id)
         if request is None:
             return False
-        queue = self._prefill if request.ref is None else self._decode
-        queue.remove(request_id)
+        if not request.parked:
+            queue = self._prefill if request.ref is None else self._decode
+            queue.remove(request_id)
         self._release(request_id)
         return True
 
@@ -198,6 +219,9 @@ class SharedExecutor:
             event = TokenEvent(request_id, token, len(request.tokens), reason)
             if reason is not None:
                 self._release(request_id)
+            elif not decode and request.defer_decode:
+                self._handoff(request_id, request)
+                request.parked = True
             else:
                 if not decode and not self._eager_first_token:
                     self._handoff(request_id, request)

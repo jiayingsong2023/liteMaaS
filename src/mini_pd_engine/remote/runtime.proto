@@ -1,0 +1,64 @@
+syntax = "proto3";
+
+package mini_pd.v1;
+
+service Executor {
+  rpc Describe(DescribeRequest) returns (Descriptor);
+  rpc SubmitPrefill(PrefillRequest) returns (PrefillResult);
+  rpc SubmitDecode(DecodeRequest) returns (stream TokenEvent);
+  rpc Cancel(CancelRequest) returns (CancelResult);
+}
+
+message DescribeRequest { uint32 protocol_version = 1; }
+message Descriptor {
+  string executor_id = 1;
+  string executor_epoch = 2;
+  string model_revision = 3;
+  string role = 4;
+  uint32 active_requests = 5;
+  uint32 active_caches = 6;
+  uint64 reserved_kv_bytes = 7;
+  uint64 prefill_steps = 8;
+  uint64 decode_steps = 9;
+  uint64 handoffs = 10;
+  uint64 network_kv_bytes = 11;
+}
+message AttemptKey {
+  uint32 protocol_version = 1;
+  string executor_epoch = 2;
+  string request_id = 3;
+  string attempt_id = 4;
+}
+message PrefillRequest {
+  AttemptKey key = 1;
+  repeated uint32 prompt_ids = 2;
+  uint32 max_new_tokens = 3;
+  uint32 budget_ms = 4;
+  uint64 deadline_unix_ms = 5;
+}
+message CacheRef {
+  string local_request_id = 1;
+  string local_attempt_id = 2;
+  string cache_id = 3;
+  string executor_id = 4;
+  string executor_epoch = 5;
+  string owner = 6;
+  uint64 version = 7;
+}
+message PrefillResult {
+  TokenEvent first_token = 1;
+  CacheRef cache_ref = 2;
+}
+message DecodeRequest {
+  AttemptKey key = 1;
+  CacheRef cache_ref = 2;
+  uint32 first_token_id = 3;
+}
+message TokenEvent {
+  uint32 token_id = 1;
+  uint32 token_index = 2;
+  string finish_reason = 3;
+  string status = 4;
+}
+message CancelRequest { AttemptKey key = 1; }
+message CancelResult { string status = 1; }

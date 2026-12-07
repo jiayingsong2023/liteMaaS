@@ -1,6 +1,6 @@
 [project]
 name = "mini-pd-engine"
-version = "0.0.2"
+version = "0.0.3"
 description = "Single-device prefill and decode runtime"
 readme = "README.md"
 requires-python = "==3.12.*"
@@ -9,10 +9,13 @@ dependencies = [
     "triton==3.5.1+rocm7.1.0.gita272dfa8",
     "transformers==4.57.3",
     "huggingface-hub>=0.34,<1",
+    "grpcio==1.78.0",
+    "protobuf>=6.31.1,<7",
 ]
 
 [project.scripts]
 mini-pd-engine = "mini_pd_engine.cli:main"
+mini-pd-remote = "mini_pd_engine.remote.cli:main"
 
 [dependency-groups]
 dev = ["pytest==9.0.2"]
@@ -23,6 +26,9 @@ build-backend = "setuptools.build_meta"
 
 [tool.setuptools.packages.find]
 where = ["src"]
+
+[tool.setuptools.package-data]
+"mini_pd_engine.remote" = ["*.proto"]
 
 [tool.uv]
 environments = ["sys_platform == 'linux' and platform_machine == 'x86_64' and platform_python_implementation == 'CPython'"]
