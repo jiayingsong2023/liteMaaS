@@ -1,0 +1,39 @@
+apiVersion: apps/v1
+kind: DaemonSet
+metadata:
+  name: amd-device-plugin
+spec:
+  selector:
+    matchLabels:
+      app: amd-device-plugin
+  template:
+    metadata:
+      labels:
+        app: amd-device-plugin
+    spec:
+      nodeSelector:
+        mini-pd-engine.io/role: gpu
+      automountServiceAccountToken: false
+      containers:
+        - name: plugin
+          image: rocm/k8s-device-plugin:1.31.0.10
+          imagePullPolicy: IfNotPresent
+          securityContext:
+            allowPrivilegeEscalation: false
+            capabilities:
+              drop: ["ALL"]
+          volumeMounts:
+            - name: registration
+              mountPath: /var/lib/kubelet/device-plugins
+            - name: sys
+              mountPath: /sys
+              readOnly: true
+      volumes:
+        - name: registration
+          hostPath:
+            path: /var/lib/kubelet/device-plugins
+            type: Directory
+        - name: sys
+          hostPath:
+            path: /sys
+            type: Directory

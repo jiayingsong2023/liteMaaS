@@ -1,0 +1,4 @@
+# Label the server control, and label the three agents gpu, gateway, and spare.
+gateway:
+  nodeSelector:
+    mini-pd-engine.io/role: gateway

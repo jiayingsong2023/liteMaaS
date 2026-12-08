@@ -15,10 +15,10 @@ import torch
 from transformers import Qwen2ForCausalLM
 
 from ..executor import CapacityError, RuntimeStats, SharedExecutor, TokenEvent
+from . import VERSION
 from . import runtime_pb2 as pb
 from . import runtime_pb2_grpc as rpc
 
-VERSION = 1
 T = TypeVar("T")
 
 
@@ -341,10 +341,12 @@ async def serve(
     data_address: str = "127.0.0.1:0",
     cache_budget_bytes: int | None = None,
     staging_limit_bytes: int = 64 * 1024 * 1024,
+    allow_pod_ingress: bool = False,
 ) -> AsyncIterator[Endpoint]:
     host, colon, _ = address.rpartition(":")
-    if not colon or host not in {"127.0.0.1", "[::1]"}:
-        raise ValueError("the M3 executor requires a loopback address")
+    pod_bind = allow_pod_ingress and host == "0.0.0.0" and role == "hybrid"
+    if not colon or (host not in {"127.0.0.1", "[::1]"} and not pod_bind):
+        raise ValueError("use loopback or explicitly enable IPv4 Pod ingress for a hybrid executor")
     from .transfer import TransferService
 
     service = ExecutorService(

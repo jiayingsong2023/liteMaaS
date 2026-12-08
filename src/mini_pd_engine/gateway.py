@@ -1,0 +1,223 @@
+"""OpenAI-compatible HTTP gateway for a shared executor."""
+
+import argparse
+import asyncio
+import json
+import os
+from collections.abc import AsyncIterator
+from contextlib import aclosing, asynccontextmanager
+from dataclasses import dataclass, field
+from time import time
+from typing import Literal
+from uuid import uuid4
+
+import grpc
+import uvicorn
+from fastapi import FastAPI, HTTPException
+from fastapi.responses import PlainTextResponse, StreamingResponse
+from pydantic import BaseModel, ConfigDict, Field
+from transformers import PreTrainedTokenizerBase
+
+from .tokenizer import MODEL_ID, MODEL_REVISION, load_tokenizer
+from .remote import VERSION
+from .remote.controller import Controller
+from .remote.runtime_pb2 import DescribeRequest, TokenEvent
+
+
+class Message(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    role: Literal["system", "user", "assistant"]
+    content: str = Field(max_length=32768)
+
+
+class ChatRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    model: str
+    messages: list[Message] = Field(min_length=1, max_length=32)
+    stream: bool = False
+    max_tokens: int | None = Field(default=None, ge=1, le=128)
+    max_completion_tokens: int | None = Field(default=None, ge=1, le=128)
+    temperature: Literal[0] | None = None
+    n: Literal[1] = 1
+
+
+@dataclass
+class TextOutput:
+    tokenizer: PreTrainedTokenizerBase
+    tokens: list[int] = field(default_factory=list)
+    text: str = ""
+
+    def add(self, event: TokenEvent) -> str:
+        self.tokens.append(event.token_id)
+        decoded = self.tokenizer.decode(
+            self.tokens, skip_special_tokens=True, clean_up_tokenization_spaces=False,
+        )
+        # Byte-level tokenizers may emit a replacement character until the next token completes UTF-8.
+        if not event.finish_reason:
+            decoded = decoded.rstrip("\ufffd")
+        if not decoded.startswith(self.text):
+            raise RuntimeError("tokenizer changed text already published")
+        delta = decoded[len(self.text):]
+        self.text = decoded
+        return delta
+
+
+def frame(value: object) -> str:
+    return f"data: {json.dumps(value, ensure_ascii=False)}\n\n"
+
+
+def rpc_http_error(error: grpc.aio.AioRpcError) -> HTTPException:
+    status = {
+        grpc.StatusCode.INVALID_ARGUMENT: 400,
+        grpc.StatusCode.RESOURCE_EXHAUSTED: 429,
+        grpc.StatusCode.DEADLINE_EXCEEDED: 504,
+        grpc.StatusCode.UNAVAILABLE: 503,
+        grpc.StatusCode.FAILED_PRECONDITION: 503,
+    }.get(error.code(), 502)
+    return HTTPException(status, error.details() if status in {400, 429} else "executor call failed")
+
+
+def create_app(model_dir: str | None, executor: str) -> FastAPI:
+    @asynccontextmanager
+    async def lifespan(app: FastAPI) -> AsyncIterator[None]:
+        app.state.tokenizer = await asyncio.to_thread(load_tokenizer, model_dir)
+        async with Controller(executor, require_ready=False) as controller:
+            app.state.controller = controller
+            yield
+
+    app = FastAPI(lifespan=lifespan)
+
+    def available() -> bool:
+        descriptor = app.state.controller.descriptor
+        return (
+            descriptor is not None and descriptor.model_revision == MODEL_REVISION
+            and descriptor.role == "hybrid"
+        )
+
+    @app.get("/healthz")
+    async def health() -> dict[str, str]:
+        return {"status": "alive"}
+
+    @app.get("/readyz")
+    async def ready() -> dict[str, str]:
+        if not available():
+            raise HTTPException(503, "executor is unavailable")
+        return {"status": "ready"}
+
+    @app.get("/metrics", response_class=PlainTextResponse)
+    async def metrics() -> PlainTextResponse:
+        if not available():
+            raise HTTPException(503, "executor is unavailable")
+        try:
+            stats = await app.state.controller.stub.Describe(DescribeRequest(protocol_version=VERSION), timeout=1)
+        except grpc.aio.AioRpcError as error:
+            raise rpc_http_error(error) from error
+        values = {
+            "active_requests": stats.active_requests,
+            "active_caches": stats.active_caches,
+            "reserved_kv_bytes": stats.reserved_kv_bytes,
+            "prefill_steps_total": stats.prefill_steps,
+            "decode_steps_total": stats.decode_steps,
+            "handoffs_total": stats.handoffs,
+            "network_kv_bytes_total": stats.network_kv_bytes,
+        }
+        return PlainTextResponse(
+            "".join(f"mini_pd_{name} {value}\n" for name, value in values.items()),
+            media_type="text/plain; version=0.0.4",
+        )
+
+    @app.post("/v1/chat/completions", response_model=None)
+    async def chat(body: ChatRequest) -> StreamingResponse | dict[str, object]:
+        if body.model != MODEL_ID:
+            raise HTTPException(404, "unknown model")
+        if not available():
+            raise HTTPException(503, "executor is unavailable")
+        if body.max_tokens is not None and body.max_completion_tokens is not None:
+            raise HTTPException(400, "specify only one token limit")
+        limit = body.max_completion_tokens or body.max_tokens or 16
+        tokenizer = app.state.tokenizer
+        try:
+            ids = await asyncio.to_thread(
+                tokenizer.apply_chat_template,
+                [message.model_dump() for message in body.messages],
+                tokenize=True, add_generation_prompt=True, return_dict=False,
+            )
+        except ValueError as error:
+            raise HTTPException(400, str(error)) from error
+        if not ids or len(ids) + limit > 4096:
+            raise HTTPException(400, "prompt plus output limit exceeds the model context budget")
+        events = app.state.controller.generate(ids, max_new_tokens=limit)
+        try:
+            first = await anext(events)
+        except grpc.aio.AioRpcError as error:
+            raise rpc_http_error(error) from error
+        except (RuntimeError, TimeoutError) as error:
+            raise HTTPException(503, "executor is unavailable") from error
+
+        base = {"id": f"chatcmpl-{uuid4().hex}", "created": int(time()), "model": MODEL_ID}
+        output = TextOutput(tokenizer)
+
+        if body.stream:
+            def chunk(delta: dict[str, str], reason: str | None = None) -> str:
+                return frame({
+                    **base, "object": "chat.completion.chunk",
+                    "choices": [{"index": 0, "delta": delta, "finish_reason": reason}],
+                })
+
+            async def stream() -> AsyncIterator[str]:
+                async with aclosing(events):
+                    try:
+                        yield chunk({"role": "assistant"})
+                        event = first
+                        while True:
+                            text = output.add(event)
+                            if text:
+                                yield chunk({"content": text})
+                            if event.finish_reason:
+                                yield chunk({}, event.finish_reason)
+                                yield "data: [DONE]\n\n"
+                                return
+                            event = await anext(events)
+                    except (grpc.aio.AioRpcError, RuntimeError, TimeoutError, StopAsyncIteration):
+                        yield frame({"error": {"message": "executor stream interrupted", "type": "server_error"}})
+
+            return StreamingResponse(
+                stream(), media_type="text/event-stream",
+                headers={"Cache-Control": "no-cache", "X-Accel-Buffering": "no"},
+            )
+
+        async with aclosing(events):
+            try:
+                event = first
+                output.add(event)
+                while not event.finish_reason:
+                    event = await anext(events)
+                    output.add(event)
+            except grpc.aio.AioRpcError as error:
+                raise rpc_http_error(error) from error
+            except (RuntimeError, StopAsyncIteration, TimeoutError) as error:
+                raise HTTPException(502, "executor stream interrupted") from error
+        return {
+            **base, "object": "chat.completion",
+            "choices": [{"index": 0, "message": {"role": "assistant", "content": output.text},
+                         "finish_reason": event.finish_reason}],
+            "usage": {"prompt_tokens": len(ids), "completion_tokens": len(output.tokens),
+                      "total_tokens": len(ids) + len(output.tokens)},
+        }
+
+    return app
+
+
+def main() -> int:
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--model-dir", default=os.environ.get("MINI_PD_MODEL_DIR"))
+    parser.add_argument("--executor", default="127.0.0.1:50051")
+    parser.add_argument("--listen", default="127.0.0.1")
+    parser.add_argument("--port", type=int, default=8080)
+    args = parser.parse_args()
+    uvicorn.run(create_app(args.model_dir, args.executor), host=args.listen, port=args.port)
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

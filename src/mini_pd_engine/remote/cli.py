@@ -9,6 +9,7 @@ import grpc
 import torch
 from transformers import Qwen2ForCausalLM
 
+from ..engine import generate
 from ..model import MODEL_REVISION, encode_prompt, load_model, load_tokenizer
 from .controller import Controller
 from .distributed import DeviceBudget, DistributedController
@@ -22,14 +23,18 @@ async def _serve(args: argparse.Namespace) -> None:
         loop.add_signal_handler(sig, stop.set)
 
     def loader() -> tuple[Qwen2ForCausalLM, tuple[int, ...]]:
-        model, _ = load_model(args.model_dir, args.device)
-        return model, tuple(model.generation_config.eos_token_id)
+        model, tokenizer = load_model(args.model_dir, args.device)
+        eos = tuple(model.generation_config.eos_token_id)
+        if args.allow_pod_ingress:
+            prompt = encode_prompt(tokenizer, "Hello", model.device)
+            generate(model, prompt, max_new_tokens=1, eos_token_ids=eos)
+        return model, eos
 
     async with serve(
         args.listen, loader, model_revision=MODEL_REVISION, role=args.role,
         executor_id=args.executor_id or args.role, data_address=args.data_listen,
         cache_budget_bytes=None if args.kv_mib is None else args.kv_mib * 1024**2,
-        staging_limit_bytes=args.staging_mib * 1024**2,
+        staging_limit_bytes=args.staging_mib * 1024**2, allow_pod_ingress=args.allow_pod_ingress,
     ) as endpoint:
         print(endpoint.address, flush=True)
         await stop.wait()
@@ -65,6 +70,7 @@ def main() -> int:
     commands = parser.add_subparsers(dest="command", required=True)
     server = commands.add_parser("serve")
     server.add_argument("--listen", default="127.0.0.1:50051")
+    server.add_argument("--allow-pod-ingress", action="store_true")
     server.add_argument("--device", choices=("rocm", "cpu"), default="rocm")
     client = commands.add_parser("generate")
     server.add_argument("--role", choices=("hybrid", "prefill", "decode"), default="hybrid")

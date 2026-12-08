@@ -1,0 +1,29 @@
+model:
+  revision: 7ae557604adf67be50417f59c2c2f167def9a775
+  # Path inside each Kubernetes node container when using k3d.
+  hostPath: /models/qwen
+
+executor:
+  image: mini-pd-engine:m5-rocm
+  imagePullPolicy: Never
+  device: rocm
+  kvMiB: 128
+  gpu:
+    enabled: true
+    resourceName: amd.com/gpu
+  nodeSelector:
+    mini-pd-engine.io/role: gpu
+  resources: {}
+  podSecurityContext:
+    supplementalGroups: [992]
+
+gateway:
+  image: mini-pd-engine:m5-cpu
+  imagePullPolicy: Never
+  nodeSelector:
+    mini-pd-engine.io/role: control
+  resources: {}
+  podSecurityContext: {}
+
+networkPolicy:
+  enabled: true

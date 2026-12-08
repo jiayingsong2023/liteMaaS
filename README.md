@@ -1,6 +1,6 @@
 # mini-pd-engine
 
-V0.0.4 interleaves chat requests on a single device through separate local Prefill and Decode queues. The model is Qwen2.5-0.5B-Instruct at revision `7ae557604adf67be50417f59c2c2f167def9a775`. The default backend uses BF16 on ROCm. The explicit CPU mode uses FP32.
+V0.0.5 interleaves chat requests on a single device through separate local Prefill and Decode queues. The model is Qwen2.5-0.5B-Instruct at revision `7ae557604adf67be50417f59c2c2f167def9a775`. The default backend uses BF16 on ROCm. The explicit CPU mode uses FP32.
 
 ## Run on Linux x86-64
 
@@ -62,6 +62,35 @@ uv run mini-pd-remote distribute --prefill 127.0.0.1:50051 \
 ```
 
 The Controller checks both endpoints' device, model revision and layout, then reserves destination and staging capacity before submitting Prefill. The source holds its local cache while streaming 64 KiB chunks. The destination checks the raw bytes using CRC32C and SHA-256, then commits a new destination-bound reference. A lost Commit ACK triggers a status query. After confirming the commit, the Controller releases the source and starts Decode from T1. The Controller and the destination enforce independent staging limits. The destination currently stages the full received cache in CPU memory before moving it to the device.
+
+## M5 Docker and K3d
+
+The HTTP Gateway accepts greedy, single-choice text requests at `POST /v1/chat/completions`. Set `stream: true` for SSE. The Gateway exposes `/healthz`, `/readyz` and `/metrics`. The deployment exposes the Gateway through a ClusterIP Service. The Executor uses a separate ClusterIP Service, and its ingress policy permits gRPC from this release's Gateway Pods.
+
+Build the two images with Docker. The Gateway image runs tokenization and HTTP on CPU without PyTorch. The Executor image installs the pinned ROCm runtime packages and requires additional build disk space.
+
+```bash
+docker build -f deploy/docker/Dockerfile -t mini-pd-engine:m5-rocm .
+docker build -f deploy/docker/Dockerfile.gateway -t mini-pd-engine:m5-cpu .
+```
+
+On a Radeon 8060S lab host, export the path to a verified local model snapshot. The cluster script creates either two or four nodes and keeps a separate kubeconfig. Only the GPU agent receives the device mounts. The device plugin exposes one AMD GPU for the Executor to request.
+
+```bash
+export MINI_PD_MODEL_DIR=/path/to/Qwen2.5-0.5B-Instruct
+export KUBECONFIG=/tmp/mini-pd-demo.kubeconfig
+deploy/k3d/create.sh mini-pd-demo "$MINI_PD_MODEL_DIR" "$KUBECONFIG" 2 32952
+
+# Import only into the nodes that run each workload.
+docker save mini-pd-engine:m5-rocm | docker exec -i k3d-mini-pd-demo-agent-0 ctr -n k8s.io images import -
+docker save mini-pd-engine:m5-cpu | docker exec -i k3d-mini-pd-demo-server-0 ctr -n k8s.io images import -
+
+helm upgrade --install mini-pd-engine deploy/helm/mini-pd-engine \
+  --namespace mini-pd --wait --timeout 180s
+kubectl -n mini-pd port-forward service/mini-pd-engine-gateway 8080:8080
+```
+
+In a second terminal run `python3 deploy/k3d/verify_http.py` to check health, JSON completion and SSE parity. Match the Executor supplemental group in Helm values to the group owning your AMD device nodes. For four-node placement, use node count `4`, import the CPU image into `agent-1`, and apply `values-k3d-four-node.yaml` when installing the chart.
 
 ## Verify
 

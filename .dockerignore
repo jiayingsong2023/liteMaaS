@@ -1,0 +1,9 @@
+# Only files needed to install the project are sent to the image builder.
+*
+!pyproject.toml
+!uv.lock
+!README.md
+!src/
+!src/**
+**/__pycache__/
+**/*.py[cod]

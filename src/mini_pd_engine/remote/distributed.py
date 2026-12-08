@@ -13,7 +13,7 @@ from ..executor import CapacityError
 from . import runtime_pb2 as pb
 from . import runtime_pb2_grpc as rpc
 from .controller import Controller
-from .service import VERSION
+from . import VERSION
 from .transfer import STAGING_OVERHEAD
 
 

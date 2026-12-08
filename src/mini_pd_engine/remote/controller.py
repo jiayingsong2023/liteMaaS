@@ -10,16 +10,17 @@ import grpc
 from . import runtime_pb2 as pb
 from . import runtime_pb2_grpc as rpc
 from .registry import ExecutorDescriptor, Registry
-from .service import VERSION
+from . import VERSION
 
 
 class Controller:
     """Discover a known executor, submit Prefill, then consume its Decode stream."""
 
-    def __init__(self, address: str, *, heartbeat_seconds: float = 1) -> None:
+    def __init__(self, address: str, *, heartbeat_seconds: float = 1, require_ready: bool = True) -> None:
         if not 0 < heartbeat_seconds <= 10:
             raise ValueError("heartbeat interval must be in (0, 10]")
         self.address = address
+        self.require_ready = require_ready
         self.heartbeat_seconds = heartbeat_seconds
         self.registry = Registry(lease_seconds=3 * heartbeat_seconds)
         self.executor_id = ""
@@ -30,7 +31,8 @@ class Controller:
         )
         self.stub = rpc.ExecutorStub(self.channel)
         try:
-            await self._refresh(timeout=5)
+            if self.require_ready:
+                await self._refresh(timeout=5)
         except BaseException:
             await self.channel.close()
             raise

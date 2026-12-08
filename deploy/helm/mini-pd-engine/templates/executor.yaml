@@ -1,0 +1,109 @@
+{{- $resources := deepCopy .Values.executor.resources -}}
+{{- if .Values.executor.gpu.enabled -}}
+{{- $resource := required "executor.gpu.resourceName is required when GPU is enabled" .Values.executor.gpu.resourceName -}}
+{{- $requests := set (default (dict) (get $resources "requests")) $resource 1 -}}
+{{- $limits := set (default (dict) (get $resources "limits")) $resource 1 -}}
+{{- $_ := set $resources "requests" $requests -}}
+{{- $_ := set $resources "limits" $limits -}}
+{{- end -}}
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: {{ include "mini-pd-engine.fullname" . }}-executor
+  labels:
+    {{- include "mini-pd-engine.selector" . | nindent 4 }}
+    app.kubernetes.io/component: executor
+spec:
+  replicas: 1
+  strategy:
+    type: Recreate
+  selector:
+    matchLabels:
+      {{- include "mini-pd-engine.selector" . | nindent 6 }}
+      app.kubernetes.io/component: executor
+  template:
+    metadata:
+      labels:
+        {{- include "mini-pd-engine.selector" . | nindent 8 }}
+        app.kubernetes.io/component: executor
+    spec:
+      automountServiceAccountToken: false
+      {{- with .Values.executor.nodeSelector }}
+      nodeSelector:
+        {{- toYaml . | nindent 8 }}
+      {{- end }}
+      {{- with .Values.executor.podSecurityContext }}
+      securityContext:
+        {{- toYaml . | nindent 8 }}
+      {{- end }}
+      containers:
+        - name: executor
+          image: {{ .Values.executor.image | quote }}
+          imagePullPolicy: {{ .Values.executor.imagePullPolicy }}
+          command:
+            - mini-pd-remote
+          args:
+            - --model-dir
+            - /models/qwen
+            - serve
+            - --listen
+            - 0.0.0.0:50051
+            - --allow-pod-ingress
+            - --device
+            - {{ .Values.executor.device | quote }}
+            - --kv-mib
+            - {{ .Values.executor.kvMiB | quote }}
+          env:
+            - name: MINI_PD_MODEL_REVISION
+              value: {{ .Values.model.revision | quote }}
+          securityContext:
+            allowPrivilegeEscalation: false
+            capabilities:
+              drop: ["ALL"]
+            seccompProfile:
+              type: RuntimeDefault
+          ports:
+            - name: grpc
+              containerPort: 50051
+          {{- with $resources }}
+          resources:
+            {{- toYaml . | nindent 12 }}
+          {{- end }}
+          startupProbe:
+            exec:
+              {{- include "mini-pd-engine.executorProbe" . | nindent 14 }}
+            periodSeconds: 2
+            timeoutSeconds: 3
+            failureThreshold: 90
+          readinessProbe:
+            exec:
+              {{- include "mini-pd-engine.executorProbe" . | nindent 14 }}
+            periodSeconds: 5
+            timeoutSeconds: 3
+          livenessProbe:
+            tcpSocket:
+              port: grpc
+            periodSeconds: 10
+          volumeMounts:
+            - name: model
+              mountPath: /models/qwen
+              readOnly: true
+      volumes:
+        {{- include "mini-pd-engine.modelVolume" . | nindent 8 }}
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: {{ include "mini-pd-engine.fullname" . }}-executor
+  labels:
+    {{- include "mini-pd-engine.selector" . | nindent 4 }}
+    app.kubernetes.io/component: executor
+spec:
+  type: ClusterIP
+  selector:
+    {{- include "mini-pd-engine.selector" . | nindent 4 }}
+    app.kubernetes.io/component: executor
+  ports:
+    - name: grpc
+      port: 50051
+      targetPort: grpc
