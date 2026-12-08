@@ -74,6 +74,8 @@ docker build -f deploy/docker/Dockerfile -t mini-pd-engine:m5-rocm .
 docker build -f deploy/docker/Dockerfile.gateway -t mini-pd-engine:m5-cpu .
 ```
 
+If the AMD mirror is unreliable, download the pinned ROCm APT archives separately and pass `--build-context rocm_packages=/path/to/debs` to the Executor build. The Dockerfile checks each archive against SHA-256 from the signed APT index before installation. Pass `--build-context rocm_wheels=/path/to/wheels` to use downloaded AMD PyTorch and Triton wheels. The build checks their hashes against `uv.lock`.
+
 On a Radeon 8060S lab host, export the path to a verified local model snapshot. The cluster script creates either two or four nodes and keeps a separate kubeconfig. Only the GPU agent receives the device mounts. The device plugin exposes one AMD GPU for the Executor to request.
 
 ```bash
