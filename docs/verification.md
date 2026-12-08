@@ -29,3 +29,11 @@ On Radeon 8060S, a single Shared Executor interleaved two prompts with the pinne
 The locked environment passed 45 tests. The gRPC tests cover phase and token parity, first-token termination, repeat Prefill, competing Decode submissions after T2, conflicting T1, explicit cancel, stream disconnect, parked-cache deadline, stale epoch, and Controller lease expiry after shutdown.
 
 A standalone loopback ROCm Executor and an independent Controller process ran the two archived BF16 Qwen reference prompts. All 13 token IDs and both finish reasons matched the saved Hugging Face reference. After both streams drained, the active request count, live cache count, reserved KV bytes, and network KV bytes were all zero. The remote CLI returned `Hello! How can I assist you today?` for `Hello`.
+
+## M4 TCP KV transfer verification
+
+The locked environment passed 74 tests. CPU tests verified real loopback TCP, byte-level BF16/FP16/FP32 round trips, logits and token parity, zero destination Prefill, a stable destination handle after lost Commit ACK, duplicate Decode rejection, cancellation, a truncated frame, and Prefill, Decode and staging quota exhaustion and recovery.
+
+Two independently launched ROCm Executor processes used Radeon 8060S device UUID `58580000-0000-0000-0000-000000000000` and the pinned BF16 Qwen model. The two archived reference prompts produced 10 and 3 tokens with the original token IDs and finish reasons. The sender and receiver each counted the same 897,024 payload bytes for those transfers. One Commit ACK was discarded after commit and recovered through status query. The destination ran zero Prompt Prefill steps and 11 Decode steps for these two requests. Both executors reported zero active requests, zero caches and zero reserved KV bytes after draining.
+
+Before generation, AMD DRM fdinfo reported about 1.11 GiB resident VRAM and 8 MiB resident GTT per worker. The host reported about 24 GiB available RAM at the preflight. The run used an 8 GiB combined admission budget, a 5 GiB allowance for the two runtimes, workspaces and margin, 128 MiB KV per executor, and 128 MiB shared staging. Those settings are experiment limits. The measurements cover this model and the tested workload.

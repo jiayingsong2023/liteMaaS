@@ -1,6 +1,6 @@
 # mini-pd-engine
 
-V0.0.3 interleaves chat requests on a single device through separate local Prefill and Decode queues. The model is Qwen2.5-0.5B-Instruct at revision `7ae557604adf67be50417f59c2c2f167def9a775`. The default backend uses BF16 on ROCm. The explicit CPU mode uses FP32.
+V0.0.4 interleaves chat requests on a single device through separate local Prefill and Decode queues. The model is Qwen2.5-0.5B-Instruct at revision `7ae557604adf67be50417f59c2c2f167def9a775`. The default backend uses BF16 on ROCm. The explicit CPU mode uses FP32.
 
 ## Run on Linux x86-64
 
@@ -43,6 +43,25 @@ To regenerate checked-in gRPC bindings after editing the schema:
 uv run --with grpcio-tools==1.78.0 python -m grpc_tools.protoc -Isrc \
   --python_out=src --grpc_python_out=src src/mini_pd_engine/remote/runtime.proto
 ```
+
+## M4 TCP KV transfer
+
+Run a Prefill Executor, a Decode Executor, and one Controller on the same host. The verified workstation settings below use one Radeon 8060S, with two model copies and a combined physical-device budget of 8,192 MiB. The service uses loopback for both gRPC and TCP. Adjust the budget and device limits for the machine before running.
+
+```bash
+export MINI_PD_MODEL_DIR=/path/to/Qwen2.5-0.5B-Instruct
+
+# Terminal 1
+uv run mini-pd-remote serve --role prefill --listen 127.0.0.1:50051 --kv-mib 128
+# Terminal 2
+uv run mini-pd-remote serve --role decode --listen 127.0.0.1:50052 --kv-mib 128
+# Terminal 3
+uv run mini-pd-remote distribute --prefill 127.0.0.1:50051 \
+  --decode 127.0.0.1:50052 --total-mib 8192 --fixed-mib 5120 \
+  --prefill-kv-mib 128 --decode-kv-mib 128 --staging-mib 128 --prompt "Hello"
+```
+
+The Controller checks both endpoints' device, model revision and layout, then reserves destination and staging capacity before submitting Prefill. The source holds its local cache while streaming 64 KiB chunks. The destination checks the raw bytes using CRC32C and SHA-256, then commits a new destination-bound reference. A lost Commit ACK triggers a status query. After confirming the commit, the Controller releases the source and starts Decode from T1. The Controller and the destination enforce independent staging limits. The destination currently stages the full received cache in CPU memory before moving it to the device.
 
 ## Verify
 

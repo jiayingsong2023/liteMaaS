@@ -6,7 +6,7 @@ from time import time
 from collections.abc import AsyncIterator, Callable
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import asynccontextmanager
-from dataclasses import asdict, dataclass
+from dataclasses import asdict, dataclass, replace
 from typing import TypeVar
 from uuid import uuid4
 
@@ -36,15 +36,28 @@ class Attempt:
     output: asyncio.Queue[pb.TokenEvent | Failure]
     local_id: str = ""
     state: str = "prefill"
+    export_binding: tuple[str, str, str] | None = None
+    exported_bytes: int = 0
 
 
 class ExecutorService(rpc.ExecutorServicer):
     def __init__(
         self, loader: Callable[[], tuple[Qwen2ForCausalLM, tuple[int, ...]]],
-        model_revision: str, output_queue_size: int,
+        model_revision: str, output_queue_size: int, *, role: str = "hybrid",
+        executor_id: str = "shared", cache_budget_bytes: int | None = None,
+        staging_limit_bytes: int = 64 * 1024 * 1024,
     ) -> None:
         if output_queue_size < 1:
             raise ValueError("output queue size must be positive")
+        if role not in {"hybrid", "prefill", "decode"} or not executor_id or staging_limit_bytes < 1:
+            raise ValueError("invalid executor descriptor")
+        if role != "hybrid" and cache_budget_bytes is None:
+            raise ValueError("distributed executors require an explicit KV budget")
+        self.role = role
+        self.executor_id = executor_id
+        self.cache_budget_bytes = cache_budget_bytes
+        self.staging_limit_bytes = staging_limit_bytes
+        self.network_bytes = 0
         self.loader = loader
         self.model_revision = model_revision
         self.output_queue_size = output_queue_size
@@ -64,7 +77,16 @@ class ExecutorService(rpc.ExecutorServicer):
         model, self.eos = self.loader()
         self.device = model.device
         self.vocab_size = model.config.vocab_size
-        self.engine = SharedExecutor(model)
+        self.engine = SharedExecutor(
+            model, cache_budget_bytes=self.cache_budget_bytes, prefill_only=self.role == "prefill",
+        )
+        layout = self.engine.kv_layout
+        self.layout_id = f"bhsd-v1:{layout.num_layers}:{layout.num_key_value_heads}:{layout.head_dim}:{layout.dtype}"
+        if self.device.type == "cuda":
+            props = torch.cuda.get_device_properties(self.device)
+            self.physical_device_id = str(props.uuid)
+        else:
+            self.physical_device_id = "cpu"
 
     async def start(self) -> None:
         await self.gpu(self._load)
@@ -95,8 +117,11 @@ class ExecutorService(rpc.ExecutorServicer):
     async def Describe(self, request: pb.DescribeRequest, context: grpc.aio.ServicerContext) -> pb.Descriptor:
         await self._version(request.protocol_version, context)
         return pb.Descriptor(
-            executor_id="shared", executor_epoch=self.epoch, model_revision=self.model_revision,
-            role="hybrid", **asdict(self.stats),
+            executor_id=self.executor_id, executor_epoch=self.epoch, model_revision=self.model_revision,
+            role=self.role, layout_id=self.layout_id, cache_budget_bytes=self.cache_budget_bytes or 0,
+            staging_limit_bytes=self.staging_limit_bytes, physical_device_id=self.physical_device_id,
+            kv_bytes_per_token=self.engine.kv_bytes_per_token,
+            **asdict(replace(self.stats, network_kv_bytes=self.network_bytes)),
         )
 
     def _submit(self, attempt: Attempt) -> tuple[str, RuntimeStats]:
@@ -107,6 +132,8 @@ class ExecutorService(rpc.ExecutorServicer):
 
     async def SubmitPrefill(self, request: pb.PrefillRequest, context: grpc.aio.ServicerContext) -> pb.PrefillResult:
         key = await self._key(request.key, context)
+        if self.role == "decode":
+            await context.abort(grpc.StatusCode.FAILED_PRECONDITION, "decode executor does not run prompt prefill")
         ids = tuple(request.prompt_ids)
         fingerprint = ids, request.max_new_tokens, request.budget_ms, request.deadline_unix_ms
         remaining = request.deadline_unix_ms / 1000 - time()
@@ -163,6 +190,8 @@ class ExecutorService(rpc.ExecutorServicer):
         self, request: pb.DecodeRequest, context: grpc.aio.ServicerContext,
     ) -> AsyncIterator[pb.TokenEvent]:
         key = await self._key(request.key, context)
+        if self.role == "prefill":
+            await context.abort(grpc.StatusCode.FAILED_PRECONDITION, "prefill executor does not run decode")
         attempt = self.attempts.get(key)
         if attempt is None:
             await context.abort(grpc.StatusCode.NOT_FOUND, "unknown attempt")
@@ -233,7 +262,7 @@ class ExecutorService(rpc.ExecutorServicer):
             cached = self.engine.parked_ref(event.request_id)
             ref = pb.CacheRef(
                 local_request_id=cached.request_id, local_attempt_id=cached.attempt_id,
-                cache_id=cached.cache_id, executor_id=cached.executor_id,
+                cache_id=cached.cache_id, executor_id=self.executor_id,
                 executor_epoch=self.epoch, owner=cached.owner, version=cached.version,
             )
         return event, ref, self.engine.stats()
@@ -307,18 +336,34 @@ async def serve(
     *,
     model_revision: str,
     output_queue_size: int = 8,
+    role: str = "hybrid",
+    executor_id: str = "shared",
+    data_address: str = "127.0.0.1:0",
+    cache_budget_bytes: int | None = None,
+    staging_limit_bytes: int = 64 * 1024 * 1024,
 ) -> AsyncIterator[Endpoint]:
     host, colon, _ = address.rpartition(":")
     if not colon or host not in {"127.0.0.1", "[::1]"}:
         raise ValueError("the M3 executor requires a loopback address")
-    service = ExecutorService(loader, model_revision, output_queue_size)
+    from .transfer import TransferService
+
+    service = ExecutorService(
+        loader, model_revision, output_queue_size, role=role, executor_id=executor_id,
+        cache_budget_bytes=cache_budget_bytes, staging_limit_bytes=staging_limit_bytes,
+    )
+    transfer = TransferService(service)
     server = grpc.aio.server(options=(("grpc.max_receive_message_length", 65536),), maximum_concurrent_rpcs=64)
     rpc.add_ExecutorServicer_to_server(service, server)
+    if role != "hybrid":
+        rpc.add_KVTransferServicer_to_server(transfer, server)
     try:
         port = server.add_insecure_port(address)
         await service.start()
+        if role == "decode":
+            await transfer.start(data_address)
         await server.start()
         yield Endpoint(f"{host}:{port}")
     finally:
         await server.stop(0)
+        await transfer.close()
         await service.close()

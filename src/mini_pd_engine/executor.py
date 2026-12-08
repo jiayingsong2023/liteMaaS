@@ -34,6 +34,21 @@ class RuntimeStats:
     network_kv_bytes: int
 
 
+@dataclass(frozen=True)
+class KVLayout:
+    num_layers: int
+    num_key_value_heads: int
+    head_dim: int
+    dtype: torch.dtype
+
+
+@dataclass(frozen=True)
+class _ImportReservation:
+    prompt_len: int
+    max_new_tokens: int
+    reserved_bytes: int
+
+
 @dataclass
 class _Request:
     input_ids: torch.Tensor
@@ -60,14 +75,19 @@ class SharedExecutor:
         max_model_len: int = 4096,
         cache_budget_bytes: int | None = None,
         eager_first_token: bool = False,
+        prefill_only: bool = False,
     ) -> None:
         if min(max_active_requests, max_decode_burst, max_model_len) < 1:
             raise ValueError("queue, scheduling and context limits must be positive")
         config = model.config
         head_dim = getattr(config, "head_dim", None) or config.hidden_size // config.num_attention_heads
+        parameter = next(model.parameters())
+        self._kv_layout = KVLayout(
+            config.num_hidden_layers, config.num_key_value_heads, head_dim, parameter.dtype
+        )
         self._bytes_per_token = (
             2 * config.num_hidden_layers * config.num_key_value_heads * head_dim
-            * next(model.parameters()).element_size()
+            * parameter.element_size()
         )
         self._model = model.eval()
         self._max_active_requests = max_active_requests
@@ -80,10 +100,12 @@ class SharedExecutor:
             raise ValueError("cache_budget_bytes must be positive")
 
         self._eager_first_token = eager_first_token
+        self._prefill_only = prefill_only
         self._owner_thread = get_ident()
         self._in_step = False
         self._cache = CacheManager("shared")
         self._requests: dict[str, _Request] = {}
+        self._pending_imports: dict[str, _ImportReservation] = {}
         self._prefill: deque[str] = deque()
         self._decode: deque[str] = deque()
         self._reserved = 0
@@ -98,6 +120,99 @@ class SharedExecutor:
         if self._in_step:
             raise RuntimeError("SharedExecutor cannot be re-entered during a model step")
 
+    @property
+    def kv_bytes_per_token(self) -> int:
+        return self._bytes_per_token
+
+    @property
+    def max_model_len(self) -> int:
+        return self._max_model_len
+
+    @property
+    def kv_layout(self) -> KVLayout:
+        return self._kv_layout
+
+    def _check_capacity(self, requested_bytes: int) -> None:
+        if len(self._requests) + len(self._pending_imports) >= self._max_active_requests:
+            raise CapacityError("the active request limit has been reached")
+        if self._reserved + requested_bytes > self._budget:
+            raise CapacityError("the KV cache budget would be exceeded")
+
+    def reserve_import(self, prompt_len: int, max_new_tokens: int) -> str:
+        """Reserve room for one incoming cache and its subsequent Decode steps."""
+        self._require_owner()
+        if prompt_len < 1 or not 2 <= max_new_tokens <= 128:
+            raise ValueError("an import requires a non-empty prompt and at least two output tokens")
+        if prompt_len + max_new_tokens > self._max_model_len:
+            raise ValueError("prompt plus output limit exceeds the model context budget")
+        reserved_bytes = (prompt_len + max_new_tokens) * self._bytes_per_token
+        self._check_capacity(reserved_bytes)
+        reservation_id = uuid4().hex
+        self._pending_imports[reservation_id] = _ImportReservation(
+            prompt_len, max_new_tokens, reserved_bytes
+        )
+        self._reserved += reserved_bytes
+        return reservation_id
+
+    def cancel_import(self, reservation_id: str) -> bool:
+        self._require_owner()
+        reservation = self._pending_imports.pop(reservation_id, None)
+        if reservation is None:
+            return False
+        self._reserved -= reservation.reserved_bytes
+        return True
+
+    def install_import(
+        self,
+        reservation_id: str,
+        cache: DynamicCache,
+        first_token_id: int,
+        eos_token_ids: Collection[int],
+    ) -> CacheRef:
+        """Commit a materialized destination cache as a parked Decode request."""
+        self._require_owner()
+        reservation = self._pending_imports.get(reservation_id)
+        if reservation is None:
+            raise ValueError("cache import reservation is not active")
+        eos = frozenset(eos_token_ids)
+        if not 0 <= first_token_id < self._model.config.vocab_size or first_token_id in eos:
+            raise ValueError("import requires a valid, nonterminal first token")
+        layout = self._kv_layout
+        shape = (1, layout.num_key_value_heads, reservation.prompt_len, layout.head_dim)
+        device = self._model.device
+        if (not isinstance(cache, DynamicCache) or len(cache.layers) != layout.num_layers
+                or any(tensor is None or tensor.shape != shape or tensor.dtype != layout.dtype
+                       or tensor.device != device
+                       for layer in cache.layers for tensor in (layer.keys, layer.values))):
+            raise ValueError("imported cache does not match the reservation or executor KV layout")
+
+        request = _Request(
+            input_ids=torch.tensor([[first_token_id]], dtype=torch.long, device=device),
+            max_new_tokens=reservation.max_new_tokens,
+            eos_token_ids=eos,
+            reserved_bytes=reservation.reserved_bytes,
+            stop_on=None,
+            on_logits=None,
+            defer_decode=False,
+            parked=True,
+            tokens=[first_token_id],
+        )
+        source = self._cache.store(reservation_id, uuid4().hex, cache)
+        try:
+            destination = self._cache.handoff(source, transfer_id=reservation_id)
+        except BaseException:
+            self._cache.release(source)
+            raise
+        request.ref = destination
+        self._requests[reservation_id] = request
+        del self._pending_imports[reservation_id]
+        return destination
+
+    def export_cache(self, request_id: str) -> DynamicCache:
+        """Borrow a parked source allocation while its Decode task is suspended."""
+        ref = self.parked_ref(request_id)
+        return self._cache.get(ref, owner=ref.owner)
+
     def submit(
         self,
         input_ids: torch.Tensor,
@@ -109,14 +224,13 @@ class SharedExecutor:
         defer_decode: bool = False,
     ) -> str:
         self._require_owner()
+        if self._prefill_only and not defer_decode:
+            raise ValueError("a prefill-only executor requires a deferred request")
         validate_request(self._model, input_ids, max_new_tokens, self._max_model_len)
         if input_ids.device != self._model.device:
             raise ValueError("prompt and model must be on the same device")
         reservation = (input_ids.shape[1] + max_new_tokens) * self._bytes_per_token
-        if len(self._requests) >= self._max_active_requests:
-            raise CapacityError("the active request limit has been reached")
-        if self._reserved + reservation > self._budget:
-            raise CapacityError("the KV cache budget would be exceeded")
+        self._check_capacity(reservation)
         request_id = uuid4().hex
         self._requests[request_id] = _Request(
             input_ids.clone(), max_new_tokens, frozenset(eos_token_ids),
@@ -138,7 +252,7 @@ class SharedExecutor:
         self._handoffs += 1
 
     def parked_ref(self, request_id: str) -> CacheRef:
-        """Return the committed handle while the decode task remains parked."""
+        """Return the handle while the request is parked after prefill or import."""
         self._require_owner()
         request = self._requests.get(request_id)
         if request is None or not request.parked or request.ref is None:
@@ -149,7 +263,8 @@ class SharedExecutor:
         """Publish the decode task for a request parked after prefill."""
         self._require_owner()
         request = self._requests.get(request_id)
-        if request is None or not request.parked:
+        if (request is None or not request.parked or request.ref is None
+                or request.ref.owner != "decode"):
             raise ValueError("request is not waiting to resume decode")
         self._decode.append(request_id)
         request.parked = False
@@ -168,8 +283,9 @@ class SharedExecutor:
     def stats(self) -> RuntimeStats:
         self._require_owner()
         return RuntimeStats(
-            self._prefill_steps, self._decode_steps, self._handoffs, len(self._requests),
-            self._cache.active_count, self._reserved, network_kv_bytes=0,
+            self._prefill_steps, self._decode_steps, self._handoffs,
+            len(self._requests) + len(self._pending_imports), self._cache.active_count,
+            self._reserved, network_kv_bytes=0,
         )
 
     @torch.inference_mode()
@@ -220,7 +336,8 @@ class SharedExecutor:
             if reason is not None:
                 self._release(request_id)
             elif not decode and request.defer_decode:
-                self._handoff(request_id, request)
+                if not self._prefill_only:
+                    self._handoff(request_id, request)
                 request.parked = True
             else:
                 if not decode and not self._eager_first_token:

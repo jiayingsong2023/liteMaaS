@@ -224,3 +224,247 @@ class Executor(object):
             timeout,
             metadata,
             _registered_method=True)
+
+
+class KVTransferStub(object):
+    """Missing associated documentation comment in .proto file."""
+
+    def __init__(self, channel):
+        """Constructor.
+
+        Args:
+            channel: A grpc.Channel.
+        """
+        self.PrepareImport = channel.unary_unary(
+                '/mini_pd.v1.KVTransfer/PrepareImport',
+                request_serializer=mini__pd__engine_dot_remote_dot_runtime__pb2.PrepareImportRequest.SerializeToString,
+                response_deserializer=mini__pd__engine_dot_remote_dot_runtime__pb2.TransferStatus.FromString,
+                _registered_method=True)
+        self.ExportCache = channel.unary_unary(
+                '/mini_pd.v1.KVTransfer/ExportCache',
+                request_serializer=mini__pd__engine_dot_remote_dot_runtime__pb2.ExportCacheRequest.SerializeToString,
+                response_deserializer=mini__pd__engine_dot_remote_dot_runtime__pb2.ExportResult.FromString,
+                _registered_method=True)
+        self.CommitImport = channel.unary_unary(
+                '/mini_pd.v1.KVTransfer/CommitImport',
+                request_serializer=mini__pd__engine_dot_remote_dot_runtime__pb2.CommitImportRequest.SerializeToString,
+                response_deserializer=mini__pd__engine_dot_remote_dot_runtime__pb2.TransferStatus.FromString,
+                _registered_method=True)
+        self.QueryTransfer = channel.unary_unary(
+                '/mini_pd.v1.KVTransfer/QueryTransfer',
+                request_serializer=mini__pd__engine_dot_remote_dot_runtime__pb2.TransferQuery.SerializeToString,
+                response_deserializer=mini__pd__engine_dot_remote_dot_runtime__pb2.TransferStatus.FromString,
+                _registered_method=True)
+        self.AbortTransfer = channel.unary_unary(
+                '/mini_pd.v1.KVTransfer/AbortTransfer',
+                request_serializer=mini__pd__engine_dot_remote_dot_runtime__pb2.TransferQuery.SerializeToString,
+                response_deserializer=mini__pd__engine_dot_remote_dot_runtime__pb2.TransferStatus.FromString,
+                _registered_method=True)
+
+
+class KVTransferServicer(object):
+    """Missing associated documentation comment in .proto file."""
+
+    def PrepareImport(self, request, context):
+        """Missing associated documentation comment in .proto file."""
+        context.set_code(grpc.StatusCode.UNIMPLEMENTED)
+        context.set_details('Method not implemented!')
+        raise NotImplementedError('Method not implemented!')
+
+    def ExportCache(self, request, context):
+        """Missing associated documentation comment in .proto file."""
+        context.set_code(grpc.StatusCode.UNIMPLEMENTED)
+        context.set_details('Method not implemented!')
+        raise NotImplementedError('Method not implemented!')
+
+    def CommitImport(self, request, context):
+        """Missing associated documentation comment in .proto file."""
+        context.set_code(grpc.StatusCode.UNIMPLEMENTED)
+        context.set_details('Method not implemented!')
+        raise NotImplementedError('Method not implemented!')
+
+    def QueryTransfer(self, request, context):
+        """Missing associated documentation comment in .proto file."""
+        context.set_code(grpc.StatusCode.UNIMPLEMENTED)
+        context.set_details('Method not implemented!')
+        raise NotImplementedError('Method not implemented!')
+
+    def AbortTransfer(self, request, context):
+        """Missing associated documentation comment in .proto file."""
+        context.set_code(grpc.StatusCode.UNIMPLEMENTED)
+        context.set_details('Method not implemented!')
+        raise NotImplementedError('Method not implemented!')
+
+
+def add_KVTransferServicer_to_server(servicer, server):
+    rpc_method_handlers = {
+            'PrepareImport': grpc.unary_unary_rpc_method_handler(
+                    servicer.PrepareImport,
+                    request_deserializer=mini__pd__engine_dot_remote_dot_runtime__pb2.PrepareImportRequest.FromString,
+                    response_serializer=mini__pd__engine_dot_remote_dot_runtime__pb2.TransferStatus.SerializeToString,
+            ),
+            'ExportCache': grpc.unary_unary_rpc_method_handler(
+                    servicer.ExportCache,
+                    request_deserializer=mini__pd__engine_dot_remote_dot_runtime__pb2.ExportCacheRequest.FromString,
+                    response_serializer=mini__pd__engine_dot_remote_dot_runtime__pb2.ExportResult.SerializeToString,
+            ),
+            'CommitImport': grpc.unary_unary_rpc_method_handler(
+                    servicer.CommitImport,
+                    request_deserializer=mini__pd__engine_dot_remote_dot_runtime__pb2.CommitImportRequest.FromString,
+                    response_serializer=mini__pd__engine_dot_remote_dot_runtime__pb2.TransferStatus.SerializeToString,
+            ),
+            'QueryTransfer': grpc.unary_unary_rpc_method_handler(
+                    servicer.QueryTransfer,
+                    request_deserializer=mini__pd__engine_dot_remote_dot_runtime__pb2.TransferQuery.FromString,
+                    response_serializer=mini__pd__engine_dot_remote_dot_runtime__pb2.TransferStatus.SerializeToString,
+            ),
+            'AbortTransfer': grpc.unary_unary_rpc_method_handler(
+                    servicer.AbortTransfer,
+                    request_deserializer=mini__pd__engine_dot_remote_dot_runtime__pb2.TransferQuery.FromString,
+                    response_serializer=mini__pd__engine_dot_remote_dot_runtime__pb2.TransferStatus.SerializeToString,
+            ),
+    }
+    generic_handler = grpc.method_handlers_generic_handler(
+            'mini_pd.v1.KVTransfer', rpc_method_handlers)
+    server.add_generic_rpc_handlers((generic_handler,))
+    server.add_registered_method_handlers('mini_pd.v1.KVTransfer', rpc_method_handlers)
+
+
+ # This class is part of an EXPERIMENTAL API.
+class KVTransfer(object):
+    """Missing associated documentation comment in .proto file."""
+
+    @staticmethod
+    def PrepareImport(request,
+            target,
+            options=(),
+            channel_credentials=None,
+            call_credentials=None,
+            insecure=False,
+            compression=None,
+            wait_for_ready=None,
+            timeout=None,
+            metadata=None):
+        return grpc.experimental.unary_unary(
+            request,
+            target,
+            '/mini_pd.v1.KVTransfer/PrepareImport',
+            mini__pd__engine_dot_remote_dot_runtime__pb2.PrepareImportRequest.SerializeToString,
+            mini__pd__engine_dot_remote_dot_runtime__pb2.TransferStatus.FromString,
+            options,
+            channel_credentials,
+            insecure,
+            call_credentials,
+            compression,
+            wait_for_ready,
+            timeout,
+            metadata,
+            _registered_method=True)
+
+    @staticmethod
+    def ExportCache(request,
+            target,
+            options=(),
+            channel_credentials=None,
+            call_credentials=None,
+            insecure=False,
+            compression=None,
+            wait_for_ready=None,
+            timeout=None,
+            metadata=None):
+        return grpc.experimental.unary_unary(
+            request,
+            target,
+            '/mini_pd.v1.KVTransfer/ExportCache',
+            mini__pd__engine_dot_remote_dot_runtime__pb2.ExportCacheRequest.SerializeToString,
+            mini__pd__engine_dot_remote_dot_runtime__pb2.ExportResult.FromString,
+            options,
+            channel_credentials,
+            insecure,
+            call_credentials,
+            compression,
+            wait_for_ready,
+            timeout,
+            metadata,
+            _registered_method=True)
+
+    @staticmethod
+    def CommitImport(request,
+            target,
+            options=(),
+            channel_credentials=None,
+            call_credentials=None,
+            insecure=False,
+            compression=None,
+            wait_for_ready=None,
+            timeout=None,
+            metadata=None):
+        return grpc.experimental.unary_unary(
+            request,
+            target,
+            '/mini_pd.v1.KVTransfer/CommitImport',
+            mini__pd__engine_dot_remote_dot_runtime__pb2.CommitImportRequest.SerializeToString,
+            mini__pd__engine_dot_remote_dot_runtime__pb2.TransferStatus.FromString,
+            options,
+            channel_credentials,
+            insecure,
+            call_credentials,
+            compression,
+            wait_for_ready,
+            timeout,
+            metadata,
+            _registered_method=True)
+
+    @staticmethod
+    def QueryTransfer(request,
+            target,
+            options=(),
+            channel_credentials=None,
+            call_credentials=None,
+            insecure=False,
+            compression=None,
+            wait_for_ready=None,
+            timeout=None,
+            metadata=None):
+        return grpc.experimental.unary_unary(
+            request,
+            target,
+            '/mini_pd.v1.KVTransfer/QueryTransfer',
+            mini__pd__engine_dot_remote_dot_runtime__pb2.TransferQuery.SerializeToString,
+            mini__pd__engine_dot_remote_dot_runtime__pb2.TransferStatus.FromString,
+            options,
+            channel_credentials,
+            insecure,
+            call_credentials,
+            compression,
+            wait_for_ready,
+            timeout,
+            metadata,
+            _registered_method=True)
+
+    @staticmethod
+    def AbortTransfer(request,
+            target,
+            options=(),
+            channel_credentials=None,
+            call_credentials=None,
+            insecure=False,
+            compression=None,
+            wait_for_ready=None,
+            timeout=None,
+            metadata=None):
+        return grpc.experimental.unary_unary(
+            request,
+            target,
+            '/mini_pd.v1.KVTransfer/AbortTransfer',
+            mini__pd__engine_dot_remote_dot_runtime__pb2.TransferQuery.SerializeToString,
+            mini__pd__engine_dot_remote_dot_runtime__pb2.TransferStatus.FromString,
+            options,
+            channel_credentials,
+            insecure,
+            call_credentials,
+            compression,
+            wait_for_ready,
+            timeout,
+            metadata,
+            _registered_method=True)

@@ -22,6 +22,11 @@ message Descriptor {
   uint64 decode_steps = 9;
   uint64 handoffs = 10;
   uint64 network_kv_bytes = 11;
+  string layout_id = 12;
+  uint64 cache_budget_bytes = 13;
+  uint64 staging_limit_bytes = 14;
+  string physical_device_id = 15;
+  uint32 kv_bytes_per_token = 16;
 }
 message AttemptKey {
   uint32 protocol_version = 1;
@@ -62,3 +67,48 @@ message TokenEvent {
 }
 message CancelRequest { AttemptKey key = 1; }
 message CancelResult { string status = 1; }
+
+service KVTransfer {
+  rpc PrepareImport(PrepareImportRequest) returns (TransferStatus);
+  rpc ExportCache(ExportCacheRequest) returns (ExportResult);
+  rpc CommitImport(CommitImportRequest) returns (TransferStatus);
+  rpc QueryTransfer(TransferQuery) returns (TransferStatus);
+  rpc AbortTransfer(TransferQuery) returns (TransferStatus);
+}
+message PrepareImportRequest {
+  AttemptKey key = 1;
+  string transfer_id = 2;
+  string source_epoch = 3;
+  string model_revision = 4;
+  string layout_id = 5;
+  uint32 prompt_len = 6;
+  uint32 max_new_tokens = 7;
+  uint32 budget_ms = 8;
+  uint64 deadline_unix_ms = 9;
+}
+message ExportCacheRequest {
+  AttemptKey key = 1;
+  CacheRef cache_ref = 2;
+  string transfer_id = 3;
+  string secret = 4;
+  string data_address = 5;
+  string layout_id = 6;
+}
+message ExportResult { uint64 payload_bytes = 1; }
+message CommitImportRequest {
+  AttemptKey key = 1;
+  string transfer_id = 2;
+  uint32 first_token_id = 3;
+}
+message TransferQuery {
+  AttemptKey key = 1;
+  string transfer_id = 2;
+}
+message TransferStatus {
+  string status = 1;
+  string transfer_id = 2;
+  string secret = 3;
+  string data_address = 4;
+  CacheRef cache_ref = 5;
+  uint64 payload_bytes = 6;
+}

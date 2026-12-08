@@ -11,6 +11,7 @@ from transformers import Qwen2ForCausalLM
 
 from ..model import MODEL_REVISION, encode_prompt, load_model, load_tokenizer
 from .controller import Controller
+from .distributed import DeviceBudget, DistributedController
 from .service import serve
 
 
@@ -24,7 +25,12 @@ async def _serve(args: argparse.Namespace) -> None:
         model, _ = load_model(args.model_dir, args.device)
         return model, tuple(model.generation_config.eos_token_id)
 
-    async with serve(args.listen, loader, model_revision=MODEL_REVISION) as endpoint:
+    async with serve(
+        args.listen, loader, model_revision=MODEL_REVISION, role=args.role,
+        executor_id=args.executor_id or args.role, data_address=args.data_listen,
+        cache_budget_bytes=None if args.kv_mib is None else args.kv_mib * 1024**2,
+        staging_limit_bytes=args.staging_mib * 1024**2,
+    ) as endpoint:
         print(endpoint.address, flush=True)
         await stop.wait()
 
@@ -33,8 +39,17 @@ async def _generate(args: argparse.Namespace) -> None:
     tokenizer = await asyncio.to_thread(load_tokenizer, args.model_dir)
     prompt_ids = encode_prompt(tokenizer, args.prompt, torch.device("cpu"))[0].tolist()
     tokens = []
-    async with Controller(args.endpoint) as controller:
-        if controller.descriptor is None or controller.descriptor.model_revision != MODEL_REVISION:
+    if args.command == "distribute":
+        budget = DeviceBudget(*(value * 1024**2 for value in (
+            args.total_mib, args.fixed_mib, args.prefill_kv_mib, args.decode_kv_mib, args.staging_mib,
+        )))
+        runtime = DistributedController(args.prefill, args.decode, budget=budget, model_revision=MODEL_REVISION)
+    else:
+        runtime = Controller(args.endpoint)
+    async with runtime as controller:
+        if isinstance(controller, Controller) and (
+            controller.descriptor is None or controller.descriptor.model_revision != MODEL_REVISION
+        ):
             raise RuntimeError("executor model revision does not match the controller tokenizer")
         async with aclosing(
             controller.generate(prompt_ids, max_new_tokens=args.max_new_tokens, timeout=args.timeout)
@@ -52,10 +67,21 @@ def main() -> int:
     server.add_argument("--listen", default="127.0.0.1:50051")
     server.add_argument("--device", choices=("rocm", "cpu"), default="rocm")
     client = commands.add_parser("generate")
+    server.add_argument("--role", choices=("hybrid", "prefill", "decode"), default="hybrid")
+    server.add_argument("--executor-id")
+    server.add_argument("--data-listen", default="127.0.0.1:0")
+    server.add_argument("--kv-mib", type=int)
+    server.add_argument("--staging-mib", type=int, default=64)
     client.add_argument("--endpoint", default="127.0.0.1:50051")
-    client.add_argument("--prompt", required=True)
-    client.add_argument("--max-new-tokens", type=int, default=16)
-    client.add_argument("--timeout", type=float, default=30)
+    distributed = commands.add_parser("distribute")
+    distributed.add_argument("--prefill", required=True)
+    distributed.add_argument("--decode", required=True)
+    for budget in ("total", "fixed", "prefill-kv", "decode-kv", "staging"):
+        distributed.add_argument(f"--{budget}-mib", type=int, required=True)
+    for command in (client, distributed):
+        command.add_argument("--prompt", required=True)
+        command.add_argument("--max-new-tokens", type=int, default=16)
+        command.add_argument("--timeout", type=float, default=30)
     args = parser.parse_args()
     try:
         asyncio.run(_serve(args) if args.command == "serve" else _generate(args))
