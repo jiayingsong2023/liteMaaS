@@ -189,6 +189,47 @@ def test_cancelling_a_remote_partial_prefill_drains_cache_and_reservation(
     assert cache_lengths == [2]
 
 
+def test_decode_backpressure_releases_a_chunked_request(
+    model: Qwen2ForCausalLM, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    async def scenario() -> None:
+        read_allowed = asyncio.Event()
+
+        class PausedOutput(asyncio.Queue[pb.TokenEvent | service.Failure]):
+            async def get(self) -> pb.TokenEvent | service.Failure:
+                await read_allowed.wait()
+                return await super().get()
+
+        class PausedService(service.ExecutorService):
+            async def _admit(self, attempt: service.Attempt) -> None:
+                attempt.output = PausedOutput(maxsize=self.output_queue_size)
+                await super()._admit(attempt)
+
+        monkeypatch.setattr(service, "ExecutorService", PausedService)
+        async with stub_for(model, prefill_chunk_tokens=2) as stub:
+            key = await new_key(stub)
+            first = await prefill(stub, key, 8)
+            assert (await describe(stub)).prefill_chunks == 2
+            call = stub.SubmitDecode(decode_request(key, first), timeout=RPC_TIMEOUT)
+            try:
+                async with asyncio.timeout(RPC_TIMEOUT):
+                    while (snapshot := await describe(stub)).active_requests:
+                        await asyncio.sleep(0.01)
+                assert_idle(snapshot)
+                assert snapshot.decode_steps == 2
+            finally:
+                read_allowed.set()
+            with pytest.raises(grpc.aio.AioRpcError) as error:
+                await call.read()
+            assert error.value.code() == grpc.StatusCode.RESOURCE_EXHAUSTED
+            assert "client stream too slow" in error.value.details()
+            terminal = await prefill(stub, await new_key(stub, "after-backpressure"), 1)
+            assert terminal.first_token.finish_reason == "length"
+            assert_idle(await describe(stub))
+
+    asyncio.run(scenario())
+
+
 def test_remote_tokens_match_local_and_finished_attempt_does_not_restart(
     model: Qwen2ForCausalLM,
 ) -> None:
