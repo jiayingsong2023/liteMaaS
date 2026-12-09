@@ -13,9 +13,11 @@ import grpc
 import pytest
 import torch
 from transformers import Qwen2Config, Qwen2ForCausalLM
+from transformers.modeling_outputs import BaseModelOutputWithPast
 
 from mini_pd_engine.engine import generate
 from mini_pd_engine.remote import runtime_pb2 as pb
+from mini_pd_engine.remote import service
 from mini_pd_engine.remote.runtime_pb2_grpc import ExecutorStub
 from mini_pd_engine.remote.service import serve
 
@@ -42,10 +44,12 @@ def model() -> Qwen2ForCausalLM:
 
 @asynccontextmanager
 async def stub_for(
-    model: Qwen2ForCausalLM, eos_ids: tuple[int, ...] = ()
+    model: Qwen2ForCausalLM, eos_ids: tuple[int, ...] = (),
+    *, prefill_chunk_tokens: int | None = None,
 ) -> AsyncIterator[ExecutorStub]:
     async with serve(
-        "127.0.0.1:0", lambda: (model, eos_ids), model_revision="test", output_queue_size=1
+        "127.0.0.1:0", lambda: (model, eos_ids), model_revision="test", output_queue_size=1,
+        prefill_chunk_tokens=prefill_chunk_tokens,
     ) as endpoint:
         async with grpc.aio.insecure_channel(endpoint.address) as channel:
             yield ExecutorStub(channel)
@@ -63,10 +67,12 @@ async def new_key(stub: ExecutorStub, name: str = "request") -> pb.AttemptKey:
     )
 
 
-async def prefill(stub: ExecutorStub, key: pb.AttemptKey, limit: int) -> pb.PrefillResult:
+async def prefill(
+    stub: ExecutorStub, key: pb.AttemptKey, limit: int, *, prompt_ids: tuple[int, ...] = PROMPT,
+) -> pb.PrefillResult:
     return await stub.SubmitPrefill(
         pb.PrefillRequest(
-            key=key, prompt_ids=PROMPT, max_new_tokens=limit,
+            key=key, prompt_ids=prompt_ids, max_new_tokens=limit,
             budget_ms=10_000, deadline_unix_ms=int(time.time() * 1000) + 10_000,
         ),
         timeout=RPC_TIMEOUT,
@@ -81,6 +87,106 @@ def decode_request(key: pb.AttemptKey, result: pb.PrefillResult) -> pb.DecodeReq
 
 def assert_idle(desc: pb.Descriptor) -> None:
     assert (desc.active_requests, desc.active_caches, desc.reserved_kv_bytes) == (0, 0, 0)
+
+
+def test_chunked_prefill_keeps_the_remote_pump_runnable_and_matches_local(
+    model: Qwen2ForCausalLM, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    prompt = (1, 5, 7, 9, 11, 13, 15)
+    expected = generate(model, torch.tensor([prompt]), max_new_tokens=4, eos_token_ids=())
+    wake_checks: list[tuple[int, bool]] = []
+
+    class ObservedWake(asyncio.Event):
+        def __init__(self, executor: service.ExecutorService) -> None:
+            super().__init__()
+            self.executor = executor
+
+        async def wait(self) -> bool:
+            stats = self.executor.stats
+            if stats.active_requests and stats.prefill_chunks and not stats.prefill_steps:
+                # A non-final chunk leaves work queued. The next wait should
+                # consume a published wake, without waiting for the reaper poll.
+                wake_checks.append((stats.prefill_chunks, self.is_set()))
+            return await super().wait()
+
+    class ObservedService(service.ExecutorService):
+        def __init__(self, *args: Any, **kwargs: Any) -> None:
+            super().__init__(*args, **kwargs)
+            self.wake = ObservedWake(self)
+
+    monkeypatch.setattr(service, "ExecutorService", ObservedService)
+
+    async def scenario() -> None:
+        async with stub_for(model, prefill_chunk_tokens=2) as stub:
+            key = await new_key(stub)
+            first = await prefill(stub, key, 4, prompt_ids=prompt)
+            snapshot = await describe(stub)
+            assert snapshot.prefill_chunk_limit == 2
+            assert (snapshot.prefill_chunks, snapshot.prefill_steps) == (4, 1)
+            assert snapshot.decode_steps == 0
+
+            request = decode_request(key, first)
+            events = [first.first_token]
+            events.extend([event async for event in stub.SubmitDecode(request, timeout=RPC_TIMEOUT)])
+            assert [event.token_index for event in events] == [1, 2, 3, 4]
+            assert tuple(event.token_id for event in events) == expected.token_ids
+            assert events[-1].finish_reason == expected.finish_reason
+            snapshot = await describe(stub)
+            assert (snapshot.prefill_chunks, snapshot.prefill_steps, snapshot.decode_steps) == (4, 1, 3)
+            assert_idle(snapshot)
+
+    asyncio.run(scenario())
+    assert wake_checks == [(1, True), (2, True), (3, True)]
+
+
+def test_cancelling_a_remote_partial_prefill_drains_cache_and_reservation(
+    model: Qwen2ForCausalLM, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    prompt = (1, 5, 7, 9, 11, 13, 15)
+    completed_slice = Event()
+    release_worker = Event()
+    cache_lengths: list[int] = []
+
+    def hold_slice(
+        module: torch.nn.Module, args: tuple[Any, ...], output: BaseModelOutputWithPast,
+    ) -> None:
+        cache_lengths.append(int(output.past_key_values.get_seq_length()))
+        completed_slice.set()
+        if not release_worker.wait(RPC_TIMEOUT + 2):
+            raise TimeoutError("test did not release the prefill worker")
+
+    original_cancel = service.ExecutorService._cancel_rpc
+
+    async def scenario() -> None:
+        cancel_arrived = asyncio.Event()
+
+        async def observe_cancel(executor: service.ExecutorService, attempt: service.Attempt) -> None:
+            cancel_arrived.set()
+            await original_cancel(executor, attempt)
+
+        monkeypatch.setattr(service.ExecutorService, "_cancel_rpc", observe_cancel)
+        async with stub_for(model, prefill_chunk_tokens=2) as stub:
+            key = await new_key(stub)
+            pending = asyncio.create_task(prefill(stub, key, 4, prompt_ids=prompt))
+            try:
+                assert await asyncio.to_thread(completed_slice.wait, RPC_TIMEOUT)
+                cancel = stub.Cancel(pb.CancelRequest(key=key), timeout=RPC_TIMEOUT)
+                await asyncio.wait_for(cancel_arrived.wait(), timeout=RPC_TIMEOUT)
+            finally:
+                release_worker.set()
+
+            assert (await cancel).status == "cancelled"
+            with pytest.raises(grpc.aio.AioRpcError) as error:
+                await pending
+            assert error.value.code() == grpc.StatusCode.CANCELLED
+
+            snapshot = await describe(stub)
+            assert (snapshot.prefill_chunks, snapshot.prefill_steps, snapshot.decode_steps) == (1, 0, 0)
+            assert_idle(snapshot)
+
+    with model.model.register_forward_hook(hold_slice):
+        asyncio.run(scenario())
+    assert cache_lengths == [2]
 
 
 def test_remote_tokens_match_local_and_finished_attempt_does_not_restart(
