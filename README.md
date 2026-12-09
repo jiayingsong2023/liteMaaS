@@ -94,6 +94,51 @@ kubectl -n mini-pd port-forward service/mini-pd-engine-gateway 8080:8080
 
 In a second terminal run `python3 deploy/k3d/verify_http.py` to check health, JSON completion and SSE parity. Match the Executor supplemental group in Helm values to the group owning your AMD device nodes. For four-node placement, use node count `4`, import the CPU image into `agent-1`, and apply `values-k3d-four-node.yaml` when installing the chart.
 
+## M6 baseline benchmark
+
+Run the same fixed closed-loop workload through the K3d Gateway and the local Shared Executor. Use the pinned model snapshot on both paths. Run the two backends sequentially on the same GPU, with no other inference clients during measurement. The local run leaves the K3d model resident and idle.
+
+```bash
+MODEL_DIR=/path/to/Qwen2.5-0.5B-Instruct
+VRAM_FILE=/sys/bus/pci/devices/0000:c4:00.0/mem_info_vram_used
+
+# In a separate terminal, start forwarding the HTTP Gateway.
+kubectl -n mini-pd port-forward service/mini-pd-engine-gateway 38890:8080
+
+uv run --locked --offline python benchmarks/run_baseline.py gateway \
+  --model-dir "$MODEL_DIR" --output /tmp/m6-gateway.json --vram-file "$VRAM_FILE"
+```
+
+For the direct Executor baseline, run in the same ROCm image as the deployed Executor. From the repository root, set `MODEL_DIR` and `VRAM_FILE` as above, using an absolute model path. Set the image and render node to match the deployment and select the PCI VRAM file for that device.
+
+```bash
+IMAGE=mini-pd-engine:m5-rocm-clean
+RENDER_NODE=/dev/dri/renderD128
+RESULT_DIR=$(mktemp -d)
+docker run --rm --pull=never --network=none --user "$(id -u):$(id -g)" \
+  --group-add "$(stat -c %g /dev/kfd)" --group-add "$(stat -c %g "$RENDER_NODE")" \
+  --device /dev/kfd --device "$RENDER_NODE" \
+  --mount "type=bind,src=$PWD,dst=/bench/repo,readonly" \
+  --mount "type=bind,src=$MODEL_DIR,dst=/models/qwen,readonly" \
+  --mount "type=bind,src=$RESULT_DIR,dst=/results" \
+  -w /bench/repo "$IMAGE" python benchmarks/run_baseline.py local \
+  --source-commit "$(git rev-parse HEAD)" --model-dir /models/qwen \
+  --output /results/local-container.json --vram-file "$VRAM_FILE"
+```
+
+The host ROCm environment can also run the direct Executor with its pinned Python dependencies.
+
+```bash
+uv run --locked --offline python benchmarks/run_baseline.py local \
+  --model-dir "$MODEL_DIR" --output /tmp/m6-local-native.json --vram-file "$VRAM_FILE"
+```
+
+The defaults use seed `261209`, two rounds, and one request per slot per round. Use `--profile smoke --rounds 1` for a short check. The recorded workloads include prompt token IDs after chat templating, fixed generation limits and the actual finish reason. EOS may end generation early. The long-context concurrency-4 probe exercises the existing 128 MiB Executor KV budget. Capacity and context rejections run outside the performance matrix.
+
+TTFT measures the first nonempty text increment in both backends. The Gateway reports SSE text-chunk intervals. The local path also records model token IDs, token ITL, T1→T2 and TPOT. Throughput counts model-generated tokens, including EOS, from executor counter deltas after clean trials. Results include raw monotonic timestamps and 50 ms AMD VRAM samples when `--vram-file` is supplied. Those samples describe the whole device. A run produces a complete JSON report with warmup records, raw requests, resource counters and separate trial summaries.
+
+[M6 baseline results and raw data](docs/verification.md#m6-baseline-verification)
+
 ## Verify
 
 ```bash
@@ -104,4 +149,4 @@ uv run python tests/verify_reference.py --device rocm --output /tmp/mini-pd-rocm
 The unit tests use a seeded model with small random weights. The reference script compares the pinned pretrained model against Hugging Face on each generated token and records the raw logits errors and the reference configuration.
 
 [Design v1.2](docs/design.md)
-[M0 and M1 verification](docs/verification.md)
+[Milestone verification](docs/verification.md)

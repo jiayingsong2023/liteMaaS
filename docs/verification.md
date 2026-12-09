@@ -53,3 +53,23 @@ The Executor Dockerfile was rebuilt from the pinned upstream ROCm dev image and 
 The clean Docker image ID is `sha256:03300986470c92ce083ffa1245e014a6078670157d689bce9be3416ad878b1cd`. The four-node cluster imported manifest `sha256:09eb1f074abab812cd14ca2c76fdb5a97d4f215bff89b430e111e5eb5d98b35e` as `mini-pd-engine:m5-rocm-clean`. Helm revision 2 rolled out that image.
 
 Ordinary Docker reproduced BF16 matrix multiplication and the pinned model's first token `9707` on Radeon 8060S. The new Executor Pod also passed BF16 matrix multiplication and readiness. Through the separate Gateway Pod, JSON and 11 SSE chunks produced the same reference answer and finish reason `stop`; SSE ended with `[DONE]`. After those requests, active requests, active caches, KV reservation bytes, and network KV bytes were all zero.
+
+## M6 baseline verification
+
+On 2026-12-09, the pinned BF16 Qwen2.5-0.5B-Instruct snapshot ran on one Radeon 8060S through the four-node K3d Gateway (E4), through a direct Shared Executor in the deployed ROCm image (E1), and through a direct Shared Executor in the host ROCm environment. The runs were sequential. K3d remained resident and its Executor counters stayed constant during both direct runs. The Gateway Pod tokenizer reproduced all six archived input token sequences.
+
+Each run used seed `261209` and two closed-loop rounds with one request per concurrent slot. All 24 scenarios passed on each path. The 21 performance scenarios accounted for 98 completed requests per path, plus two warmup requests. The two context-limit probes ran without a model forward and received HTTP 400 on the Gateway. The 3968+128 concurrency-4 capacity probe admitted four requests and rejected four under the 128 MiB KV budget, with HTTP 429 on the Gateway. Both kinds of probe are excluded from the performance figures. All rounds drained their active requests, caches, and KV reservations.
+
+The two direct runs each agreed with the Gateway on visible text, finish reason and total model tokens for eight of the 21 performance scenarios. These are the six 1024-token prompt scenarios and the two homogeneous 3968-token prompt scenarios. The 128- and 512-token prompts and the mixed scenario produced different output lengths. For example, at 128+32 with concurrency 1 the Gateway produced 64 tokens across two requests, while the direct Executor produced 42. The discrepancy persisted in the same ROCm image. Its cause is unresolved. Compare throughput across paths for the eight matched scenarios. Use the other results as individual baselines for each path.
+
+| Matched workload | Direct container P95 TTFT (ms) | K3d P95 TTFT (ms) | Direct container P95 visible chunk ITL (ms) | K3d P95 visible chunk ITL (ms) | Direct container tokens/s | K3d tokens/s |
+|---|---:|---:|---:|---:|---:|---:|
+| 1024+128, concurrency 1 | 199.38 | 187.02 | 27.60 | 27.10 | 29.38 | 30.11 |
+| 1024+128, concurrency 4 | 1088.19 | 934.47 | 294.64 | 273.93 | 26.63 | 27.09 |
+| 3968+128, concurrency 2 | 5278.41 | 4301.45 | 1244.12 | 1069.23 | 3.35 | 3.95 |
+
+The table uses client-observed text increments and model counters that include EOS. HTTP chunk timing and local model token timing are recorded separately. These percentiles summarize two small rounds per scenario. The whole-device sampled VRAM peaks were 4.67 GiB for K3d, 8.17 GiB for the direct container and 8.20 GiB for the direct host process. Both direct measurements include the idle K3d deployment. PyTorch peak allocated and reserved memory for each direct process reached 3.09 GiB and 3.25 GiB, respectively.
+
+The reports include full request traces, prompt IDs, warmups, counters, VRAM samples and deployment metadata. The Gateway and host runs used runner commit `74b53a4`. The direct container used `0ef2586`, which adds a source revision argument for images that omit Git. The locked test suite passed 82 tests.
+
+[K3d Gateway raw report](../benchmarks/results/2026-12-09/gateway.json) · [Direct container raw report](../benchmarks/results/2026-12-09/local-container.json) · [Direct host raw report](../benchmarks/results/2026-12-09/local-native.json)
