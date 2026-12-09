@@ -27,6 +27,9 @@ message Descriptor {
   uint64 staging_limit_bytes = 14;
   string physical_device_id = 15;
   uint32 kv_bytes_per_token = 16;
+  uint64 prefill_chunks = 17;
+  uint32 prefill_chunk_limit = 18;
+  uint32 decode_burst_limit = 19;
 }
 message AttemptKey {
   uint32 protocol_version = 1;

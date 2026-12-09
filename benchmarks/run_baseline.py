@@ -177,10 +177,14 @@ class Gateway:
 
 
 class Local:
-    def __init__(self, model_dir: str | None, device: str, budget: int) -> None:
+    def __init__(self, model_dir: str | None, device: str, budget: int, *,
+                 prefill_chunk_tokens: int | None, token_budget: int | None) -> None:
         start = perf_counter_ns()
         self.model, self.tokenizer = load_model(model_dir, device)
-        self.executor = SharedExecutor(self.model, cache_budget_bytes=budget)
+        self.executor = SharedExecutor(
+            self.model, cache_budget_bytes=budget,
+            prefill_chunk_tokens=prefill_chunk_tokens, token_budget=token_budget,
+        )
         self.load_ns = perf_counter_ns() - start
 
     def stats(self) -> dict[str, int]:
@@ -312,6 +316,8 @@ def run_trial(backend: Local | Gateway, scenario: Scenario, rounds: int, slots: 
     window_ns = 0
     for trial_index in range(rounds):
         before = backend.stats()
+        if "prefill_chunks" in before:
+            combined.setdefault("prefill_chunks", 0)
         if any(before[key] for key in IDLE_KEYS):
             raise RuntimeError(f"executor already busy: {before}")
         local_gpu = isinstance(backend, Local) and backend.model.device.type == "cuda"
@@ -389,6 +395,8 @@ def main() -> None:
     parser.add_argument("--vram-file", type=Path)
     parser.add_argument("--metadata-json", type=Path)
     parser.add_argument("--source-commit", help="Git commit of the runner checkout when Git is unavailable")
+    parser.add_argument("--prefill-chunk-tokens", type=int)
+    parser.add_argument("--token-budget", type=int)
     args = parser.parse_args()
     if min(args.rounds, args.requests_per_slot) < 1:
         parser.error("rounds and requests per slot must be positive")
@@ -398,8 +406,24 @@ def main() -> None:
     selected = scenarios(args.profile, args.seed)
     budget = 128 * 1024**2
     backend: Local | Gateway = (
-        Local(args.model_dir, args.device, budget) if args.backend == "local" else Gateway(args.endpoint)
+        Local(args.model_dir, args.device, budget,
+              prefill_chunk_tokens=args.prefill_chunk_tokens, token_budget=args.token_budget)
+        if args.backend == "local" else Gateway(args.endpoint)
     )
+    if isinstance(backend, Local):
+        prefill_limit = backend.executor.prefill_chunk_limit
+        decode_limit = backend.executor.decode_burst_limit
+    else:
+        observed = backend.stats()
+        prefill_limit = observed.get("prefill_chunk_limit") or None
+        decode_limit = observed.get("decode_burst_limit") or None
+        if args.prefill_chunk_tokens is not None or args.token_budget is not None:
+            expected_prefill_limit = min(
+                limit for limit in (CONTEXT, args.prefill_chunk_tokens, args.token_budget) if limit is not None
+            )
+            expected_decode_limit = min(2, args.token_budget) if args.token_budget is not None else 2
+            if (prefill_limit, decode_limit) != (expected_prefill_limit, expected_decode_limit):
+                parser.error(f"Gateway Executor reports chunk/burst limits {prefill_limit}/{decode_limit}")
     tokenizer = backend.tokenizer if isinstance(backend, Local) else load_tokenizer(args.model_dir)
     lengths = {case.prompt_tokens for scenario in selected for case in scenario.cases} | {128, 1024}
     prompts = {length: exact_prompt(tokenizer, length) for length in sorted(lengths)}
@@ -419,7 +443,8 @@ def main() -> None:
         "parameters": {
             "profile": args.profile, "load": "closed_loop", "seed": args.seed, "rounds": args.rounds,
             "requests_per_slot": args.requests_per_slot, "max_model_len": CONTEXT,
-            "max_active_requests": 4, "max_decode_burst": 2, "cache_budget_bytes": budget,
+            "max_active_requests": 4, "decode_burst_limit": decode_limit,
+            "prefill_chunk_limit": prefill_limit, "cache_budget_bytes": budget,
             "vram_sample_interval_ms": SAMPLE_SECONDS * 1000, "vram_path": str(args.vram_file) if args.vram_file else None,
         },
         "prompts": {str(n): {"text": prompt, "input_ids": ids} for n, (prompt, ids) in prompts.items()},

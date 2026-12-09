@@ -46,6 +46,7 @@ class ExecutorService(rpc.ExecutorServicer):
         model_revision: str, output_queue_size: int, *, role: str = "hybrid",
         executor_id: str = "shared", cache_budget_bytes: int | None = None,
         staging_limit_bytes: int = 64 * 1024 * 1024,
+        prefill_chunk_tokens: int | None = None, token_budget: int | None = None,
     ) -> None:
         if output_queue_size < 1:
             raise ValueError("output queue size must be positive")
@@ -57,6 +58,8 @@ class ExecutorService(rpc.ExecutorServicer):
         self.executor_id = executor_id
         self.cache_budget_bytes = cache_budget_bytes
         self.staging_limit_bytes = staging_limit_bytes
+        self.prefill_chunk_tokens = prefill_chunk_tokens
+        self.token_budget = token_budget
         self.network_bytes = 0
         self.loader = loader
         self.model_revision = model_revision
@@ -79,6 +82,7 @@ class ExecutorService(rpc.ExecutorServicer):
         self.vocab_size = model.config.vocab_size
         self.engine = SharedExecutor(
             model, cache_budget_bytes=self.cache_budget_bytes, prefill_only=self.role == "prefill",
+            prefill_chunk_tokens=self.prefill_chunk_tokens, token_budget=self.token_budget,
         )
         layout = self.engine.kv_layout
         self.layout_id = f"bhsd-v1:{layout.num_layers}:{layout.num_key_value_heads}:{layout.head_dim}:{layout.dtype}"
@@ -121,6 +125,7 @@ class ExecutorService(rpc.ExecutorServicer):
             role=self.role, layout_id=self.layout_id, cache_budget_bytes=self.cache_budget_bytes or 0,
             staging_limit_bytes=self.staging_limit_bytes, physical_device_id=self.physical_device_id,
             kv_bytes_per_token=self.engine.kv_bytes_per_token,
+            prefill_chunk_limit=self.engine.prefill_chunk_limit, decode_burst_limit=self.engine.decode_burst_limit,
             **asdict(replace(self.stats, network_kv_bytes=self.network_bytes)),
         )
 
@@ -255,8 +260,8 @@ class ExecutorService(rpc.ExecutorServicer):
         async with self.lock:
             await self._cancel(attempt, Failure(grpc.StatusCode.CANCELLED, "attempt cancelled"))
 
-    def _step(self) -> tuple[TokenEvent | None, pb.CacheRef | None, RuntimeStats]:
-        event = self.engine.step()
+    def _step(self) -> tuple[TokenEvent | None, pb.CacheRef | None, RuntimeStats, bool]:
+        event = self.engine.advance()
         ref = None
         if event is not None and event.token_index == 1 and event.finish_reason is None:
             cached = self.engine.parked_ref(event.request_id)
@@ -265,7 +270,7 @@ class ExecutorService(rpc.ExecutorServicer):
                 cache_id=cached.cache_id, executor_id=self.executor_id,
                 executor_epoch=self.epoch, owner=cached.owner, version=cached.version,
             )
-        return event, ref, self.engine.stats()
+        return event, ref, self.engine.stats(), self.engine.has_work()
 
     async def _pump(self) -> None:
         while True:
@@ -287,15 +292,16 @@ class ExecutorService(rpc.ExecutorServicer):
                 if not any(a.state in {"prefill", "decode"} for a in self.by_local.values()):
                     continue
                 try:
-                    event, ref, self.stats = await self.gpu(self._step)
+                    event, ref, self.stats, runnable = await self.gpu(self._step)
                 except Exception:
                     logging.exception("executor step failed")
                     for attempt in tuple(self.by_local.values()):
                         await self._cancel(attempt, Failure(grpc.StatusCode.INTERNAL, "model step failed"), "failed")
                     continue
+                if runnable:
+                    self.wake.set()
                 if event is None:
                     continue
-                self.wake.set()
                 attempt = self.by_local[event.request_id]
                 if asyncio.get_running_loop().time() >= attempt.deadline:
                     await self._cancel(
@@ -342,6 +348,8 @@ async def serve(
     cache_budget_bytes: int | None = None,
     staging_limit_bytes: int = 64 * 1024 * 1024,
     allow_pod_ingress: bool = False,
+    prefill_chunk_tokens: int | None = None,
+    token_budget: int | None = None,
 ) -> AsyncIterator[Endpoint]:
     host, colon, _ = address.rpartition(":")
     pod_bind = allow_pod_ingress and host == "0.0.0.0" and role == "hybrid"
@@ -352,6 +360,7 @@ async def serve(
     service = ExecutorService(
         loader, model_revision, output_queue_size, role=role, executor_id=executor_id,
         cache_budget_bytes=cache_budget_bytes, staging_limit_bytes=staging_limit_bytes,
+        prefill_chunk_tokens=prefill_chunk_tokens, token_budget=token_budget,
     )
     transfer = TransferService(service)
     server = grpc.aio.server(options=(("grpc.max_receive_message_length", 65536),), maximum_concurrent_rpcs=64)

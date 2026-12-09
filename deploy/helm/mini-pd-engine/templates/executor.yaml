@@ -53,6 +53,14 @@ spec:
             - {{ .Values.executor.device | quote }}
             - --kv-mib
             - {{ .Values.executor.kvMiB | quote }}
+            {{- if ne .Values.executor.prefillChunkTokens nil }}
+            - --prefill-chunk-tokens
+            - {{ .Values.executor.prefillChunkTokens | quote }}
+            {{- end }}
+            {{- if ne .Values.executor.tokenBudget nil }}
+            - --token-budget
+            - {{ .Values.executor.tokenBudget | quote }}
+            {{- end }}
           env:
             - name: MINI_PD_MODEL_REVISION
               value: {{ .Values.model.revision | quote }}

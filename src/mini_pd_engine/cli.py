@@ -12,6 +12,8 @@ def main() -> int:
     parser.add_argument("--max-new-tokens", type=int, default=16)
     parser.add_argument("--device", choices=("rocm", "cpu"), default="rocm")
     parser.add_argument("--model-dir", default=os.environ.get("MINI_PD_MODEL_DIR"))
+    parser.add_argument("--prefill-chunk-tokens", type=int)
+    parser.add_argument("--token-budget", type=int)
     args = parser.parse_args()
     if not args.prompt.strip() or not 1 <= args.max_new_tokens <= 128:
         parser.error("provide a non-empty prompt and a token limit in [1, 128]")
@@ -19,7 +21,9 @@ def main() -> int:
     try:
         model, tokenizer = load_model(args.model_dir, args.device)
         ids = encode_prompt(tokenizer, args.prompt, model.device)
-        executor = SharedExecutor(model)
+        executor = SharedExecutor(
+            model, prefill_chunk_tokens=args.prefill_chunk_tokens, token_budget=args.token_budget,
+        )
         executor.submit(
             ids, max_new_tokens=args.max_new_tokens,
             eos_token_ids=model.generation_config.eos_token_id,

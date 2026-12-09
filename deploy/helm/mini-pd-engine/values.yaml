@@ -8,6 +8,8 @@ executor:
   imagePullPolicy: Never
   device: rocm
   kvMiB: 128
+  prefillChunkTokens: null
+  tokenBudget: null
   gpu:
     enabled: true
     resourceName: amd.com/gpu

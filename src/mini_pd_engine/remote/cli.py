@@ -17,6 +17,11 @@ from .service import serve
 
 
 async def _serve(args: argparse.Namespace) -> None:
+    if args.device == "rocm":
+        if not torch.version.hip or not torch.cuda.is_available():
+            raise RuntimeError("ROCm requires a HIP-enabled PyTorch build and a visible GPU")
+        # Match direct inference's HIP initialization before starting the model worker.
+        torch.cuda.init()
     stop = asyncio.Event()
     loop = asyncio.get_running_loop()
     for sig in (signal.SIGINT, signal.SIGTERM):
@@ -35,6 +40,7 @@ async def _serve(args: argparse.Namespace) -> None:
         executor_id=args.executor_id or args.role, data_address=args.data_listen,
         cache_budget_bytes=None if args.kv_mib is None else args.kv_mib * 1024**2,
         staging_limit_bytes=args.staging_mib * 1024**2, allow_pod_ingress=args.allow_pod_ingress,
+        prefill_chunk_tokens=args.prefill_chunk_tokens, token_budget=args.token_budget,
     ) as endpoint:
         print(endpoint.address, flush=True)
         await stop.wait()
@@ -78,6 +84,8 @@ def main() -> int:
     server.add_argument("--data-listen", default="127.0.0.1:0")
     server.add_argument("--kv-mib", type=int)
     server.add_argument("--staging-mib", type=int, default=64)
+    server.add_argument("--prefill-chunk-tokens", type=int)
+    server.add_argument("--token-budget", type=int)
     client.add_argument("--endpoint", default="127.0.0.1:50051")
     distributed = commands.add_parser("distribute")
     distributed.add_argument("--prefill", required=True)

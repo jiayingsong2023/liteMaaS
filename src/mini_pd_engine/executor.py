@@ -8,7 +8,7 @@ import torch
 from transformers import DynamicCache, Qwen2ForCausalLM
 
 from .cache import CacheManager, CacheRef
-from .engine import FinishReason, LogitsCallback, forward_step, validate_request
+from .engine import FinishReason, LogitsCallback, append_prefill_chunk, forward_step, validate_request
 
 
 class CapacityError(RuntimeError):
@@ -32,6 +32,7 @@ class RuntimeStats:
     active_caches: int
     reserved_kv_bytes: int
     network_kv_bytes: int
+    prefill_chunks: int = 0
 
 
 @dataclass(frozen=True)
@@ -76,6 +77,8 @@ class SharedExecutor:
         cache_budget_bytes: int | None = None,
         eager_first_token: bool = False,
         prefill_only: bool = False,
+        prefill_chunk_tokens: int | None = None,
+        token_budget: int | None = None,
     ) -> None:
         if min(max_active_requests, max_decode_burst, max_model_len) < 1:
             raise ValueError("queue, scheduling and context limits must be positive")
@@ -93,6 +96,16 @@ class SharedExecutor:
         self._max_active_requests = max_active_requests
         self._max_decode_burst = max_decode_burst
         self._max_model_len = min(max_model_len, config.max_position_embeddings)
+        if prefill_chunk_tokens is not None and prefill_chunk_tokens < 1:
+            raise ValueError("prefill_chunk_tokens must be positive")
+        if token_budget is not None and token_budget < 1:
+            raise ValueError("token_budget must be positive")
+        self._prefill_limit = min(
+            value for value in (self._max_model_len, prefill_chunk_tokens, token_budget)
+            if value is not None
+        )
+        if token_budget is not None:
+            self._max_decode_burst = min(max_decode_burst, token_budget)
         self._budget = cache_budget_bytes
         if self._budget is None:
             self._budget = max_active_requests * self._max_model_len * self._bytes_per_token
@@ -111,6 +124,7 @@ class SharedExecutor:
         self._reserved = 0
         self._decode_burst = 0
         self._prefill_steps = 0
+        self._prefill_chunks = 0
         self._decode_steps = 0
         self._handoffs = 0
 
@@ -275,7 +289,7 @@ class SharedExecutor:
         if request is None:
             return False
         if not request.parked:
-            queue = self._prefill if request.ref is None else self._decode
+            queue = self._decode if request.tokens else self._prefill
             queue.remove(request_id)
         self._release(request_id)
         return True
@@ -285,11 +299,33 @@ class SharedExecutor:
         return RuntimeStats(
             self._prefill_steps, self._decode_steps, self._handoffs,
             len(self._requests) + len(self._pending_imports), self._cache.active_count,
-            self._reserved, network_kv_bytes=0,
+            self._reserved, network_kv_bytes=0, prefill_chunks=self._prefill_chunks,
         )
 
-    @torch.inference_mode()
+    def has_work(self) -> bool:
+        """Return whether a prompt slice or decode token is ready to run."""
+        self._require_owner()
+        return bool(self._prefill or self._decode)
+
     def step(self) -> TokenEvent | None:
+        """Advance to the next token event or until no work can run."""
+        while self.has_work():
+            event = self.advance()
+            if event is not None:
+                return event
+        return None
+
+    @property
+    def prefill_chunk_limit(self) -> int:
+        return self._prefill_limit
+
+    @property
+    def decode_burst_limit(self) -> int:
+        return self._max_decode_burst
+
+    @torch.inference_mode()
+    def advance(self) -> TokenEvent | None:
+        """Run one GPU work item. Partial Prefill advances without a token event."""
         self._require_owner()
         if not self._prefill and not self._decode:
             return None
@@ -306,21 +342,38 @@ class SharedExecutor:
 
         self._in_step = True
         try:
-            if request.ref is None:
-                cache = DynamicCache(config=self._model.config)
-            else:
+            if decode:
+                assert request.ref is not None
                 if request.ref.owner == "prefill":
                     self._handoff(request_id, request)
                 cache = self._cache.get(request.ref, owner="decode")
+                step_input = request.input_ids
+                start = int(cache.get_seq_length())
+            else:
+                if request.ref is None:
+                    cache = DynamicCache(config=self._model.config)
+                    request.ref = self._cache.store(request_id, uuid4().hex, cache)
+                else:
+                    cache = self._cache.get(request.ref, owner="prefill")
+                start = int(cache.get_seq_length())
+                end = start + self._prefill_limit
+                step_input = request.input_ids[:, start:end]
+                if end < request.input_ids.shape[1]:
+                    append_prefill_chunk(self._model, step_input, cache, start)
+                    if step_input.is_cuda:
+                        torch.cuda.current_stream(step_input.device).synchronize()
+                    self._prefill_chunks += 1
+                    self._prefill.append(request_id)
+                    return None
             request.input_ids, logits = forward_step(
-                self._model, request.input_ids, cache, int(cache.get_seq_length())
+                self._model, step_input, cache, start
             )
             token = int(request.input_ids.item())
             if decode:
                 self._decode_steps += 1
             else:
                 self._prefill_steps += 1
-                request.ref = self._cache.store(request_id, uuid4().hex, cache)
+                self._prefill_chunks += 1
 
             request.tokens.append(token)
             if request.on_logits is not None:
