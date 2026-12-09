@@ -73,3 +73,33 @@ The table uses client-observed text increments and model counters that include E
 The reports include full request traces, prompt IDs, warmups, counters, VRAM samples and deployment metadata. The Gateway and host runs used runner commit `74b53a4`. The direct container used `0ef2586`, which adds a source revision argument for images that omit Git. The locked test suite passed 82 tests.
 
 [K3d Gateway raw report](../benchmarks/results/2026-12-09/gateway.json) · [Direct container raw report](../benchmarks/results/2026-12-09/local-container.json) · [Direct host raw report](../benchmarks/results/2026-12-09/local-native.json)
+
+### M6 scheduling acceptance
+
+The Shared Executor now runs bounded Prefill slices and alternates queued Prefill requests at slice boundaries. The Decode burst remains bounded while Prefill is waiting. A prompt keeps one Prefill-owned KV cache and a reservation for its full admitted length. Only the final slice samples T1 and can hand the cache to Decode.
+
+The locked suite passed 92 tests. The scheduler and loopback gRPC cases verify KV identity and accumulated positions, one T1, greedy token parity on the seeded CPU reference, bounded Decode priority, cancellation during partial Prefill, release after an injected model failure, and recovery after a blocked stream exhausts its output queue. Helm lint passed with both the default and four-node settings.
+
+The K3d matrix used one GPU, the same M6 Executor and Gateway images, and sequential runs with the default full-prompt limit and a 512-token Prefill chunk and budget. Both matrices passed all 24 scenarios. All 21 performance scenarios agreed on visible text, finish reason and model token totals with the switch off and on. The 102 admitted requests, including four in the capacity probe, used 102 and 228 Prefill forwards, respectively. The two invalid contexts were rejected without a model forward.
+
+| K3d workload | P95 TTFT, full / chunked (ms) | P95 visible chunk ITL, full / chunked (ms) | Output tokens/s, full / chunked |
+|---|---:|---:|---:|
+| 1024+128, concurrency 4 | 959.03 / 1045.16 | 281.70 / 183.14 | 26.42 / 27.37 |
+| 3968+128, concurrency 2 | 4340.39 / 2830.48 | 1081.58 / 218.31 | 3.91 / 5.57 |
+| Mixed, concurrency 4 | 4496.62 / 4152.38 | 2225.43 / 353.88 | 12.29 / 14.72 |
+
+The whole-device sampled VRAM peaks were 4.67 GiB with full Prefill and 3.38 GiB with 512-token chunks. The closed-loop figures are two measured rounds per scenario and describe this deployment and load.
+
+The direct Shared Executor ran both configurations in the same ROCm image while K3d was resident and idle. All 24 scenarios passed in both runs. All 21 performance scenarios had identical token ID sequences and finish reasons across the toggle. In the direct mixed concurrency-4 workload, P95 model-token ITL fell from 2667.06 to 399.56 ms and throughput increased from 8.76 to 11.24 tokens/s. Peak PyTorch allocated memory fell from 3.09 to 1.35 GiB.
+
+The 13 previously observed direct-versus-K3d differences persisted for both scheduling settings. The first short-prompt difference arises at token 21, where the K3d Executor picks the space token `220` and direct execution picks EOS `151645`. Controlled BF16 measurements found these logits tied or separated by one representable step. In a fresh loopback server in the Executor Pod, main-thread HIP initialization changed the result from space to EOS. The deployed Executor already initializes HIP on its main thread, and the live service still produced space. Both Docker worker variants in the saved logit probe also produced space. The source of the remaining difference is unresolved. The performance comparisons above are within each execution path.
+
+All closed-loop reports used source commit `5991824`. The lab images were built by installing that wheel on the verified M5 runtime images without changing their locked dependencies. The Executor config digest was `sha256:13cad13ff371b4640f316352de624317f099de22c3e5755eb3b1a174d1d66828` and the Gateway config digest was `sha256:f01bc3c4af1f63b9a0d2f88dfceedfd1e746fff8e97666f85dcbc66e56e3a134`. Helm revision 4 left the four-node lab running with a 512-token chunk and budget.
+
+[K3d full Prefill](../benchmarks/results/2026-12-09/m6-acceptance/gateway-unchunked.json) · [K3d chunked Prefill](../benchmarks/results/2026-12-09/m6-acceptance/gateway-chunked.json) · [Direct full Prefill](../benchmarks/results/2026-12-09/m6-acceptance/local-unchunked.json) · [Direct chunked Prefill](../benchmarks/results/2026-12-09/m6-acceptance/local-chunked.json)
+
+The open-loop stability run paced 1,000 mixed requests at 3.5 requests/s. All completed, generating 5,972 tokens in 285.58 seconds. P95 dispatch delay was 0.97 ms, P95 TTFT was 71.96 ms, and P95 completion latency was 269.13 ms. With the same mix at 5 requests/s, 973 completed and 27 received HTTP 429 from the four-request admission limit. Both runs finished with zero active requests, zero live KV caches and zero reserved KV bytes. The open-loop workload used 128- and 512-token prompts and output caps of 4 and 8. The closed-loop matrix measured long-prompt interference separately.
+
+[3.5 requests/s stability trace](../benchmarks/results/2026-12-09/m6-acceptance/gateway-open-loop-3.5rps.json) · [5 requests/s backpressure trace](../benchmarks/results/2026-12-09/m6-acceptance/gateway-open-loop-5rps.json)
+
+A live gRPC probe from the Gateway Pod cancelled a 3968-token prompt after its first Prefill slice. The request was holding a 48 MiB KV reservation. Prefill returned `CANCELLED`, the completed-prompt counter did not advance, and the Executor returned to zero active requests, live caches and KV reservation. Seven subsequent serial requests completed. The probe captured their exact token IDs and finish reasons. [Live gRPC trace](../benchmarks/results/2026-12-09/m6-acceptance/gateway-grpc-probe.json)

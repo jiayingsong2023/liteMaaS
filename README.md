@@ -139,6 +139,23 @@ TTFT measures the first nonempty text increment in both backends. The Gateway re
 
 [M6 baseline results and raw data](docs/verification.md#m6-baseline-verification)
 
+### Chunked Prefill and stability
+
+The local CLI and `mini-pd-remote serve` accept `--prefill-chunk-tokens` and `--token-budget`. The runtime keeps one KV allocation per prompt. It rotates unfinished Prefill requests between slices and samples T1 when the final slice completes. The budget caps input tokens per Forward and also caps the Decode burst while Prefill is waiting. Full-prompt Prefill is the default when both flags are omitted.
+
+In Helm, set `executor.prefillChunkTokens=512,executor.tokenBudget=512` on an Executor image built with M6 support. Use an M6 Gateway image to expose the effective limits and Prefill slice count in `/metrics`. The benchmark's corresponding flags configure the local Executor and verify the running settings for a Gateway run. Run the closed-loop benchmark for each configuration and execution path in isolation.
+
+```bash
+uv run --locked --offline python benchmarks/run_baseline.py gateway \
+  --model-dir "$MODEL_DIR" --output /tmp/m6-gateway-chunked.json --vram-file "$VRAM_FILE" \
+  --prefill-chunk-tokens 512 --token-budget 512
+uv run --locked --offline python benchmarks/run_stability.py \
+  --model-dir "$MODEL_DIR" --output /tmp/m6-gateway-open-loop.json --vram-file "$VRAM_FILE" \
+  --requests 1000 --rate 3.5
+```
+
+The open-loop run sends a seeded mix independently of request completion. It records planned and actual dispatch times, responses, resource counters and device VRAM samples. Run it against an idle Gateway with the M6 metrics enabled. The strict completion check records rejections in the report and exits nonzero if a request is rejected.
+
 ## Verify
 
 ```bash
