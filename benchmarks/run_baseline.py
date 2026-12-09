@@ -388,9 +388,13 @@ def main() -> None:
     parser.add_argument("--seed", type=int, default=261209)
     parser.add_argument("--vram-file", type=Path)
     parser.add_argument("--metadata-json", type=Path)
+    parser.add_argument("--source-commit", help="Git commit of the runner checkout when Git is unavailable")
     args = parser.parse_args()
     if min(args.rounds, args.requests_per_slot) < 1:
         parser.error("rounds and requests per slot must be positive")
+    source_commit = args.source_commit
+    if source_commit is None:
+        source_commit = subprocess.check_output(["git", "rev-parse", "HEAD"], text=True).strip()
     selected = scenarios(args.profile, args.seed)
     budget = 128 * 1024**2
     backend: Local | Gateway = (
@@ -404,9 +408,8 @@ def main() -> None:
         "environment": {
             "model": MODEL_ID, "revision": MODEL_REVISION, "python": platform.python_version(),
             "kernel": platform.release(), "torch_client": torch.__version__, "transformers": transformers.__version__,
-            "hip_client": torch.version.hip, "source_commit": subprocess.check_output(
-                ["git", "rev-parse", "HEAD"], text=True,
-            ).strip(), "runner_sha256": hashlib.sha256(Path(__file__).read_bytes()).hexdigest(),
+            "hip_client": torch.version.hip, "source_commit": source_commit,
+            "runner_sha256": hashlib.sha256(Path(__file__).read_bytes()).hexdigest(),
             "executor_model_load_ns": backend.load_ns if isinstance(backend, Local) else None,
             "device": str(backend.model.device) if isinstance(backend, Local) else "see deployment metadata",
             "dtype": str(backend.model.dtype) if isinstance(backend, Local) else "see deployment metadata",
