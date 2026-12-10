@@ -6,15 +6,14 @@ import asyncio
 import time
 from collections.abc import AsyncIterator
 from contextlib import AsyncExitStack, asynccontextmanager
-from typing import Any
+from typing import Any, Never
 
 import grpc
 import pytest
 import torch
-from transformers import Qwen2Config, Qwen2ForCausalLM
-from transformers.modeling_outputs import CausalLMOutputWithPast
+from transformers import GenerationConfig, Qwen2Config, Qwen2ForCausalLM
 
-from mini_pd_engine.engine import generate
+from mini_pd_engine import executor as executor_module
 from mini_pd_engine.executor import CapacityError
 from mini_pd_engine.paged_cache import PagedCache
 from mini_pd_engine.remote import runtime_pb2 as pb
@@ -40,10 +39,29 @@ def tiny_model() -> Qwen2ForCausalLM:
         num_attention_heads=2,
         num_key_value_heads=1,
         max_position_embeddings=32,
+        bos_token_id=1,
+        pad_token_id=0,
+        eos_token_id=None,
     )
     with torch.random.fork_rng(devices=[]):
         torch.manual_seed(17)
         return Qwen2ForCausalLM(config).eval()
+
+
+@torch.inference_mode()
+def hf_reference(
+    model: Qwen2ForCausalLM, limit: int = OUTPUT_LIMIT,
+) -> tuple[tuple[int, ...], tuple[torch.Tensor, ...]]:
+    prompt = torch.tensor([PROMPT])
+    output = model.generate(
+        input_ids=prompt,
+        attention_mask=torch.ones_like(prompt),
+        generation_config=GenerationConfig(
+            do_sample=False, max_new_tokens=limit, pad_token_id=0,
+            output_logits=True, return_dict_in_generate=True,
+        ),
+    )
+    return tuple(output.sequences[0, len(PROMPT):].tolist()), output.logits
 
 
 async def describe(stub: ExecutorStub) -> pb.Descriptor:
@@ -82,7 +100,7 @@ async def endpoints(
     budget: DeviceBudget,
     eos_ids: tuple[int, ...] = (),
     *,
-    block_sizes: tuple[int | None, int | None] = (None, None),
+    block_sizes: tuple[int, int] = (1, 1),
 ) -> AsyncIterator[tuple[str, str, ExecutorStub, ExecutorStub, KVTransferStub]]:
     async with AsyncExitStack() as stack:
         source = await stack.enter_async_context(serve(
@@ -139,9 +157,8 @@ def test_failed_paged_commit_releases_partial_pages_and_allows_retry(monkeypatch
                 )
                 assert end_d.decode_steps == 0
                 events = await generate_remote(controller)
-                expected = generate(source_model, torch.tensor([PROMPT]), max_new_tokens=OUTPUT_LIMIT,
-                                    eos_token_ids=())
-                assert tuple(event.token_id for event in events) == expected.token_ids
+                expected, _ = hf_reference(source_model)
+                assert tuple(event.token_id for event in events) == expected
                 end_p, end_d = await await_idle(source, target)
                 assert (end_p.free_kv_blocks, end_d.free_kv_blocks) == (
                     start_p.free_kv_blocks, start_d.free_kv_blocks,
@@ -150,32 +167,30 @@ def test_failed_paged_commit_releases_partial_pages_and_allows_retry(monkeypatch
     asyncio.run(run())
 
 
-@pytest.mark.parametrize("block_sizes", [(None, None), (2, 3), (None, 2), (2, None)])
+@pytest.mark.parametrize("block_sizes", [(16, 16), (2, 3), (16, 2), (2, 16)])
 def test_commit_ack_loss_recovers_target_handle_and_decodes_once(
-    block_sizes: tuple[int | None, int | None],
+    block_sizes: tuple[int, int], monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     source_model, target_model = tiny_model(), tiny_model()
-    reference_logits: list[torch.Tensor] = []
-
-    def record_logits(index: int, logits: torch.Tensor) -> None:
-        reference_logits.append(logits.detach().clone())
-
-    expected = generate(
-        source_model, torch.tensor([PROMPT]), max_new_tokens=OUTPUT_LIMIT,
-        eos_token_ids=(), on_logits=record_logits,
-    )
-    target_inputs: list[tuple[list[int], list[int]]] = []
+    expected, reference_logits = hf_reference(source_model)
+    target_inputs: list[tuple[int, int]] = []
     target_logits: list[torch.Tensor] = []
+    paged_decode = executor_module.paged_decode_step
 
     def record_target(
-        module: torch.nn.Module, args: tuple[Any, ...], kwargs: dict[str, Any],
-        output: CausalLMOutputWithPast,
-    ) -> None:
-        target_inputs.append((
-            kwargs["input_ids"].flatten().tolist(),
-            kwargs["cache_position"].flatten().tolist(),
-        ))
-        target_logits.append(output.logits[:, -1, :].detach().clone())
+        model: Qwen2ForCausalLM, input_ids: torch.Tensor, cache: PagedCache, start: int,
+    ) -> tuple[torch.Tensor, torch.Tensor]:
+        token, logits = paged_decode(model, input_ids, cache, start)
+        if model is target_model:
+            assert isinstance(cache, PagedCache)
+            target_inputs.append((int(input_ids.item()), start))
+            target_logits.append(logits.detach().clone())
+        return token, logits
+
+    monkeypatch.setattr(executor_module, "paged_decode_step", record_target)
+
+    def reject_target_hf_forward(module: torch.nn.Module, args: tuple[Any, ...]) -> Never:
+        pytest.fail("the target must decode directly from imported pages")
 
     async def scenario() -> None:
         budget = budget_for()
@@ -218,17 +233,18 @@ def test_commit_ack_loss_recovers_target_handle_and_decodes_once(
             replay = [event async for event in target.SubmitDecode(duplicate_decode, timeout=RPC_TIMEOUT)]
             assert [event.status for event in replay] == ["finished"]
             assert [event.token_index for event in events] == [1, 2, 3, 4]
-            assert tuple(event.token_id for event in events) == expected.token_ids
-            assert events[-1].finish_reason == expected.finish_reason
+            assert tuple(event.token_id for event in events) == expected
+            assert events[-1].finish_reason == "length"
             p_desc, d_desc = await await_idle(source, target)
             assert (p_desc.prefill_steps, p_desc.decode_steps) == (1, 0)
             assert (d_desc.prefill_steps, d_desc.decode_steps) == (0, 3)
+            assert d_desc.paged_decode_steps == d_desc.decode_steps
             assert p_desc.network_kv_bytes == d_desc.network_kv_bytes == PAYLOAD_BYTES
             for desc, width, quota in zip(
                 (p_desc, d_desc), block_sizes, (budget.prefill_kv_bytes, budget.decode_kv_bytes), strict=True,
             ):
-                assert desc.kv_block_size == (width or 0)
-                assert desc.free_kv_blocks == (quota // (BYTES_PER_TOKEN * width) if width else 0)
+                assert desc.kv_block_size == width
+                assert desc.free_kv_blocks == quota // (BYTES_PER_TOKEN * width)
 
         async with endpoints(source_model, target_model, budget) as restarted:
             _, _, _, new_target, _ = restarted
@@ -238,11 +254,11 @@ def test_commit_ack_loss_recovers_target_handle_and_decodes_once(
             assert error.value.code() == grpc.StatusCode.FAILED_PRECONDITION
             assert_idle(await describe(new_target))
 
-    with target_model.register_forward_hook(record_target, with_kwargs=True):
+    with target_model.register_forward_pre_hook(reject_target_hf_forward):
         asyncio.run(scenario())
     assert target_inputs == [
-        ([token], [len(PROMPT) + offset])
-        for offset, token in enumerate(expected.token_ids[:-1])
+        (token, len(PROMPT) + offset)
+        for offset, token in enumerate(expected[:-1])
     ]
     for actual, expected_logits in zip(target_logits, reference_logits[1:], strict=True):
         torch.testing.assert_close(actual, expected_logits, rtol=1e-5, atol=1e-6)
@@ -251,18 +267,19 @@ def test_commit_ack_loss_recovers_target_handle_and_decodes_once(
 @pytest.mark.parametrize(("limit", "force_eos"), [(1, False), (OUTPUT_LIMIT, True)])
 def test_terminal_first_token_skips_tcp(limit: int, force_eos: bool) -> None:
     source_model, target_model = tiny_model(), tiny_model()
-    expected = generate(source_model, torch.tensor([PROMPT]), max_new_tokens=1, eos_token_ids=())
-    eos = expected.token_ids if force_eos else ()
+    expected, _ = hf_reference(source_model, limit=1)
+    eos = expected if force_eos else ()
 
     async def scenario() -> None:
-        # A known single-token request can run even when the destination has no usable KV quota.
-        budget = budget_for() if force_eos else budget_for(decode=1)
+        # A known single-token request needs no destination reservation, even if its quota
+        # can only hold one token and therefore cannot import this prompt.
+        budget = budget_for() if force_eos else budget_for(decode=BYTES_PER_TOKEN)
         async with endpoints(source_model, target_model, budget, eos) as pair:
             p_addr, d_addr, source, target, _ = pair
             async with DistributedController(p_addr, d_addr, budget=budget) as controller:
                 events = await generate_remote(controller, limit)
             assert [(e.token_id, e.token_index, e.finish_reason) for e in events] == [
-                (expected.token_ids[0], 1, "stop" if force_eos else "length"),
+                (expected[0], 1, "stop" if force_eos else "length"),
             ]
             p_desc, d_desc = await await_idle(source, target)
             assert (p_desc.prefill_steps, d_desc.prefill_steps, d_desc.decode_steps) == (1, 0, 0)

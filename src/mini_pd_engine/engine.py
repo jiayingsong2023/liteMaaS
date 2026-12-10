@@ -3,7 +3,7 @@ from dataclasses import dataclass
 from typing import Literal
 
 import torch
-from transformers import Cache, DynamicCache, Qwen2ForCausalLM
+from transformers import Cache, Qwen2ForCausalLM
 from transformers.models.qwen2.modeling_qwen2 import apply_rotary_pos_emb
 
 from .paged_cache import PagedCache
@@ -36,7 +36,7 @@ def validate_request(
 
 
 @torch.inference_mode()
-def forward_step(
+def finish_prefill(
     model: Qwen2ForCausalLM,
     input_ids: torch.Tensor,
     cache: Cache,
@@ -113,17 +113,18 @@ def generate(
     on_logits: LogitsCallback | None = None,
 ) -> GenerationResult:
     """Run prefill followed by single-token decode for one unpadded request."""
+    from .executor import SharedExecutor
+
     validate_request(model, input_ids, max_new_tokens, max_model_len)
-    cache = DynamicCache(config=model.config)
+    executor = SharedExecutor(
+        model, max_active_requests=1, max_model_len=input_ids.shape[1] + max_new_tokens,
+    )
+    executor.submit(
+        input_ids, max_new_tokens=max_new_tokens, eos_token_ids=eos_token_ids, on_logits=on_logits,
+    )
     tokens: list[int] = []
-    step_input = input_ids
-    for index in range(max_new_tokens):
-        start = int(cache.get_seq_length())
-        step_input, logits = forward_step(model, step_input, cache, start)
-        token = int(step_input.item())
-        tokens.append(token)
-        if on_logits is not None:
-            on_logits(index, logits)
-        if token in eos_token_ids:
-            return GenerationResult(tuple(tokens), "stop")
-    return GenerationResult(tuple(tokens), "length")
+    while (event := executor.step()) is not None:
+        tokens.append(event.token_id)
+        if event.finish_reason is not None:
+            return GenerationResult(tuple(tokens), event.finish_reason)
+    raise RuntimeError("generation ended before a terminal token")

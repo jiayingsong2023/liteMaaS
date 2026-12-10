@@ -136,7 +136,7 @@ Gather accounted for 1.7% to 7.2% of the joint timings. The direct path therefor
 | 3968 | 790.05 | 72.16 |
 | 3969 | 801.91 | 71.95 |
 
-The result is specific to the pinned PyTorch ROCm SDPA path and these synthetic single-layer inputs. The GPU tests compare fragmented pages and masked tails against an independent FP32 PyTorch reference and assert that the real executor goes through Prefill and then completes Decode without gathering. With pretrained BF16 Qwen, all four sampled prompts preserved greedy IDs and finish reasons. The largest raw-logit difference was 0.4375 and some logits exceeded the existing M1 tolerance. The runtime keeps the direct path opt-in for this reason.
+The result is specific to the pinned PyTorch ROCm SDPA path and these synthetic single-layer inputs. The GPU tests compare fragmented pages and masked tails against an independent FP32 PyTorch reference and assert that the real executor goes through Prefill and then completes Decode without gathering. With pretrained BF16 Qwen, all four sampled prompts preserved greedy IDs and finish reasons. The largest raw-logit difference was 0.4375 and some logits exceeded the existing M1 tolerance. These measurements were taken when the kernel was opt-in. The current runtime uses paged Decode by default on ROCm and CPU.
 
 On the local closed-loop ROCm matrix, both modes passed all 24 scenarios. All 21 performance scenarios preserved exact greedy token IDs and finish reasons across the two modes. The direct kernel handled every Decode step of its matrix, and all rounds returned the 682 physical pages to the pool. Peak PyTorch allocated memory was 1.39 GiB in both runs. The examples below report actual model token timing.
 

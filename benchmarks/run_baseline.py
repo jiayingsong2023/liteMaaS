@@ -25,6 +25,7 @@ import transformers
 from mini_pd_engine.executor import SharedExecutor
 from mini_pd_engine.gateway import TextOutput
 from mini_pd_engine.model import load_model
+from mini_pd_engine.paged_cache import DEFAULT_BLOCK_SIZE
 from mini_pd_engine.tokenizer import MODEL_ID, MODEL_REVISION, load_tokenizer
 
 
@@ -178,14 +179,13 @@ class Gateway:
 
 class Local:
     def __init__(self, model_dir: str | None, device: str, budget: int, *,
-                 prefill_chunk_tokens: int | None, token_budget: int | None, kv_block_size: int | None,
-                 paged_decode: bool) -> None:
+                 prefill_chunk_tokens: int | None, token_budget: int | None, kv_block_size: int) -> None:
         start = perf_counter_ns()
         self.model, self.tokenizer = load_model(model_dir, device)
         self.executor = SharedExecutor(
             self.model, cache_budget_bytes=budget,
             prefill_chunk_tokens=prefill_chunk_tokens, token_budget=token_budget,
-            kv_block_size=kv_block_size, paged_decode=paged_decode,
+            kv_block_size=kv_block_size,
         )
         self.load_ns = perf_counter_ns() - start
 
@@ -402,7 +402,6 @@ def main() -> None:
     parser.add_argument("--prefill-chunk-tokens", type=int)
     parser.add_argument("--token-budget", type=int)
     parser.add_argument("--kv-block-size", type=int)
-    parser.add_argument("--paged-decode", action="store_true")
     args = parser.parse_args()
     if min(args.rounds, args.requests_per_slot) < 1:
         parser.error("rounds and requests per slot must be positive")
@@ -416,22 +415,20 @@ def main() -> None:
     backend: Local | Gateway = (
         Local(args.model_dir, args.device, budget,
               prefill_chunk_tokens=args.prefill_chunk_tokens, token_budget=args.token_budget,
-              kv_block_size=args.kv_block_size, paged_decode=args.paged_decode)
+              kv_block_size=args.kv_block_size or DEFAULT_BLOCK_SIZE)
         if args.backend == "local" else Gateway(args.endpoint)
     )
     if isinstance(backend, Local):
         prefill_limit = backend.executor.prefill_chunk_limit
         decode_limit = backend.executor.decode_burst_limit
         block_size = backend.executor.kv_block_size
-        paged_decode = backend.executor.paged_decode_enabled
+        paged_decode = True
     else:
         observed = backend.stats()
         prefill_limit = observed.get("prefill_chunk_limit") or None
         decode_limit = observed.get("decode_burst_limit") or None
         block_size = observed.get("kv_block_size")
         paged_decode = bool(observed.get("paged_decode_enabled"))
-        if args.paged_decode and not paged_decode:
-            parser.error("Gateway Executor did not enable paged Decode")
         if args.kv_block_size is not None and block_size != args.kv_block_size:
             parser.error(f"Gateway Executor reports KV block size {block_size}")
         if args.prefill_chunk_tokens is not None or args.token_budget is not None:

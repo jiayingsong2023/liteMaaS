@@ -9,7 +9,9 @@ from transformers import Qwen2Config, Qwen2ForCausalLM
 from transformers.modeling_outputs import CausalLMOutputWithPast
 
 from mini_pd_engine.engine import generate
+from mini_pd_engine import executor as executor_module
 from mini_pd_engine.executor import CapacityError, SharedExecutor
+from mini_pd_engine.paged_cache import PagedCache
 
 
 @pytest.fixture
@@ -35,7 +37,9 @@ def assert_idle(executor: SharedExecutor) -> None:
     assert stats.network_kv_bytes == 0
 
 
-def test_decode_burst_preserves_prefill_progress_and_m1_parity(model: Qwen2ForCausalLM) -> None:
+def test_decode_burst_preserves_prefill_progress_and_matches_sequential_generation(
+    model: Qwen2ForCausalLM, monkeypatch: pytest.MonkeyPatch,
+) -> None:
     prompts = [torch.tensor([[1, 5, 7]]), torch.tensor([[1, 4]])]
     expected = [
         generate(model, prompt, max_new_tokens=4, eos_token_ids=()).token_ids
@@ -50,8 +54,8 @@ def test_decode_burst_preserves_prefill_progress_and_m1_parity(model: Qwen2ForCa
 
     model_ids: set[int] = set()
     cache_positions: list[list[int]] = []
-    prefill_storage: list[tuple[int, int]] = []
-    first_decode_storage: dict[int, int] = {}
+    prefill_storage: dict[int, tuple[int, tuple[int, ...]]] = {}
+    first_decode_storage: dict[int, tuple[int, tuple[int, ...]]] = {}
 
     def capture_forward(
         module: torch.nn.Module, args: tuple[Any, ...], kwargs: dict[str, Any]
@@ -59,9 +63,6 @@ def test_decode_burst_preserves_prefill_progress_and_m1_parity(model: Qwen2ForCa
         model_ids.add(id(module))
         positions = kwargs["cache_position"].flatten().tolist()
         cache_positions.append(positions)
-        cache = kwargs["past_key_values"]
-        if cache.get_seq_length():
-            first_decode_storage.setdefault(id(cache), cache.layers[0].keys.data_ptr())
 
     def capture_prefill_storage(
         module: torch.nn.Module,
@@ -69,9 +70,21 @@ def test_decode_burst_preserves_prefill_progress_and_m1_parity(model: Qwen2ForCa
         kwargs: dict[str, Any],
         output: CausalLMOutputWithPast,
     ) -> None:
-        if kwargs["cache_position"][0].item() == 0:
-            cache = output.past_key_values
-            prefill_storage.append((id(cache), cache.layers[0].keys.data_ptr()))
+        cache = output.past_key_values
+        assert isinstance(cache, PagedCache)
+        prefill_storage[id(cache)] = (cache.pool._layer(0).data_ptr(), cache.block_table)
+
+    real_decode = executor_module.paged_decode_step
+
+    def capture_decode(
+        loaded: Qwen2ForCausalLM, inputs: torch.Tensor, cache: PagedCache, start: int,
+    ) -> tuple[torch.Tensor, torch.Tensor]:
+        model_ids.add(id(loaded))
+        cache_positions.append([start])
+        first_decode_storage.setdefault(id(cache), (cache.pool._layer(0).data_ptr(), cache.block_table))
+        return real_decode(loaded, inputs, cache, start)
+
+    monkeypatch.setattr(executor_module, "paged_decode_step", capture_decode)
 
     actual: dict[str, list[int]] = defaultdict(list)
     finishes: list[str] = []
@@ -91,7 +104,7 @@ def test_decode_burst_preserves_prefill_progress_and_m1_parity(model: Qwen2ForCa
     assert cache_positions[:4] == [[0, 1, 2], [3], [4], [0, 1]]
     assert model_ids == {id(model)}
     assert len(prefill_storage) == 2
-    assert first_decode_storage == dict(prefill_storage)
+    assert first_decode_storage == prefill_storage
     assert [tuple(actual[key]) for key in request_ids] == expected
     assert sorted(finishes) == sorted(request_ids)
 
@@ -120,11 +133,9 @@ def test_termination_releases_cache(
     decode_steps: int,
     eager_first_token: bool,
 ) -> None:
-    def force_token(
-        module: torch.nn.Module, args: tuple[Any, ...], output: CausalLMOutputWithPast
-    ) -> None:
-        output.logits.zero_()
-        output.logits[..., forced_token] = 1
+    def force_token(module: torch.nn.Module, args: tuple[Any, ...], output: torch.Tensor) -> None:
+        output.zero_()
+        output[..., forced_token] = 1
 
     executor = SharedExecutor(model, eager_first_token=eager_first_token)
     request_id = executor.submit(
@@ -134,7 +145,7 @@ def test_termination_releases_cache(
         stop_on=(lambda tokens: tokens == stop_sequence) if stop_sequence else None,
     )
     events = []
-    with model.register_forward_hook(force_token):
+    with model.lm_head.register_forward_hook(force_token):
         while (event := executor.step()) is not None:
             events.append(event)
 
@@ -177,7 +188,7 @@ def test_failed_decode_releases_its_own_cache_and_reservation(model: Qwen2ForCau
     def fail_forward(module: torch.nn.Module, args: tuple[Any, ...]) -> None:
         raise RuntimeError("injected decode failure")
 
-    with model.register_forward_pre_hook(fail_forward), pytest.raises(
+    with model.lm_head.register_forward_pre_hook(fail_forward), pytest.raises(
         RuntimeError, match="injected decode failure"
     ):
         executor.step()
@@ -194,10 +205,10 @@ def test_admission_returns_capacity_after_cancel(
 ) -> None:
     prompt = torch.tensor([[1, 5]])
     if limit == "requests":
-        executor = SharedExecutor(model, max_active_requests=1)
+        executor = SharedExecutor(model, max_active_requests=1, kv_block_size=1)
     else:
         # Two FP32 K/V vectors of head_dim=8 per token, three reserved tokens.
-        executor = SharedExecutor(model, cache_budget_bytes=2 * 8 * 4 * 3)
+        executor = SharedExecutor(model, cache_budget_bytes=2 * 8 * 4 * 3, kv_block_size=1)
 
     first = executor.submit(prompt, max_new_tokens=1, eos_token_ids=())
     before = executor.stats()

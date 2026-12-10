@@ -283,9 +283,9 @@ def test_active_decode_attempt_rejects_duplicate_and_conflicting_submissions(
     position = len(PROMPT) + 1
 
     def hold_later_decode(
-        module: torch.nn.Module, args: tuple[Any, ...], kwargs: dict[str, Any]
+        module: torch.nn.Module, args: tuple[Any, ...],
     ) -> None:
-        if kwargs["cache_position"][0].item() == position:
+        if args[1].flatten()[0].item() == position:
             entered_later_decode.set()
             if not allow_later_decode.wait(RPC_TIMEOUT + 2):
                 raise TimeoutError("test did not release the blocked decode")
@@ -321,7 +321,7 @@ def test_active_decode_attempt_rejects_duplicate_and_conflicting_submissions(
             assert desc.decode_steps == 3
             assert_idle(desc)
 
-    with model.register_forward_pre_hook(hold_later_decode, with_kwargs=True):
+    with model.model.rotary_emb.register_forward_pre_hook(hold_later_decode):
         asyncio.run(scenario())
 
 
@@ -330,9 +330,9 @@ def test_disconnected_decode_stream_cancels_and_releases_its_attempt(model: Qwen
     position = len(PROMPT) + 1
 
     def hold_later_decode(
-        module: torch.nn.Module, args: tuple[Any, ...], kwargs: dict[str, Any]
+        module: torch.nn.Module, args: tuple[Any, ...],
     ) -> None:
-        if kwargs["cache_position"][0].item() == position and not allow_later_decode.wait(
+        if args[1].flatten()[0].item() == position and not allow_later_decode.wait(
             RPC_TIMEOUT + 2
         ):
             raise TimeoutError("test did not release the blocked decode")
@@ -358,7 +358,7 @@ def test_disconnected_decode_stream_cancels_and_releases_its_attempt(model: Qwen
             retried = [event async for event in stub.SubmitDecode(request, timeout=RPC_TIMEOUT)]
             assert [event.status for event in retried] == ["cancelled"]
 
-    with model.register_forward_pre_hook(hold_later_decode, with_kwargs=True):
+    with model.model.rotary_emb.register_forward_pre_hook(hold_later_decode):
         asyncio.run(scenario())
 
 

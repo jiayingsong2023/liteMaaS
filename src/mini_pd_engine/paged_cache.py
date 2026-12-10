@@ -8,6 +8,8 @@ from weakref import proxy
 import torch
 from transformers.cache_utils import Cache, CacheLayerMixin
 
+DEFAULT_BLOCK_SIZE = 16
+
 
 class BlockPool:
     """Lease physical slots shared by all layers of an executor."""
@@ -16,8 +18,8 @@ class BlockPool:
         self, *, capacity: int, block_size: int, num_layers: int, num_kv_heads: int,
         head_dim: int, dtype: torch.dtype, device: torch.device,
     ) -> None:
-        if min(capacity, block_size, num_layers, num_kv_heads, head_dim) < 1:
-            raise ValueError("block pool dimensions must be positive")
+        if capacity < 0 or min(block_size, num_layers, num_kv_heads, head_dim) < 1:
+            raise ValueError("block pool capacity must be nonnegative and block dimensions must be positive")
         self.capacity = capacity
         self.block_size = block_size
         self.num_layers = num_layers
@@ -165,11 +167,36 @@ class PagedCache(Cache):
         self, layer: int, query: torch.Tensor, keys: torch.Tensor, values: torch.Tensor, scale: float,
     ) -> torch.Tensor:
         """Append the current token and attend to the resulting full prefix."""
+        self.append_layer(layer, keys, values)
+        length = self.get_seq_length(layer)
+        storage = self.pool._layer(layer)
+        if query.device.type == "cpu":
+            return self._attend_cpu(query, storage, length, scale)
+
         from .paged_attention import paged_decode
 
-        self.append_layer(layer, keys, values)
-        return paged_decode(query, self.pool._layer(layer), self._device_table(),
-                            self.get_seq_length(layer), scale)
+        return paged_decode(query, storage, self._device_table(), length, scale)
+
+    def _attend_cpu(
+        self, query: torch.Tensor, storage: torch.Tensor, length: int, scale: float,
+    ) -> torch.Tensor:
+        """Use online FP32 softmax over valid page slices, with no dense KV gather."""
+        heads = query.shape[1]
+        groups = heads // self.pool.num_kv_heads
+        q = query[0, :, 0].float().reshape(self.pool.num_kv_heads, groups, -1)
+        maximum = q.new_full(q.shape[:-1], -float("inf"))
+        mass = torch.zeros_like(maximum)
+        total = torch.zeros_like(q)
+        for page, start, stop in self._pieces(0, length):
+            keys, values = storage[:, :, page, start:stop].float().unbind(0)
+            scores = (q @ keys.transpose(-1, -2)) * scale
+            updated_max = torch.maximum(maximum, scores.amax(-1))
+            previous_weight = (maximum - updated_max).exp()
+            weights = (scores - updated_max.unsqueeze(-1)).exp()
+            mass = mass * previous_weight + weights.sum(-1)
+            total = total * previous_weight.unsqueeze(-1) + weights @ values
+            maximum = updated_max
+        return (total / mass.unsqueeze(-1)).reshape(1, 1, heads, -1).to(query.dtype)
 
     def read_slice(
         self, layer: int, kind: int, head: int, start: int, stop: int,

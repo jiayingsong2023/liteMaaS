@@ -6,10 +6,10 @@ from typing import Any
 
 import pytest
 import torch
-from transformers import Qwen2Config, Qwen2ForCausalLM
+from transformers import GenerationConfig, Qwen2Config, Qwen2ForCausalLM
 
 from mini_pd_engine.cache import CacheManager
-from mini_pd_engine.engine import GenerationResult, LogitsCallback, generate
+from mini_pd_engine.engine import LogitsCallback
 from mini_pd_engine.executor import CapacityError, SharedExecutor
 from mini_pd_engine.paged_cache import BlockPool, PagedCache
 
@@ -156,8 +156,7 @@ def model() -> Qwen2ForCausalLM:
 
 def test_paged_chunked_requests_match_contiguous_tokens_and_logits(model: Qwen2ForCausalLM) -> None:
     prompts = (torch.tensor([[1, 5, 7, 9, 11, 13, 15]]), torch.tensor([[3, 6, 8, 10, 12, 14]]))
-    expected: list[GenerationResult] = []
-    expected_logits: list[list[torch.Tensor]] = [[], []]
+    expected = []
     actual_logits: list[list[torch.Tensor]] = [[], []]
 
     def record(target: list[torch.Tensor]) -> LogitsCallback:
@@ -167,8 +166,14 @@ def test_paged_chunked_requests_match_contiguous_tokens_and_logits(model: Qwen2F
 
         return callback
 
-    for prompt, logits in zip(prompts, expected_logits, strict=True):
-        expected.append(generate(model, prompt, max_new_tokens=5, eos_token_ids=(), on_logits=record(logits)))
+    for prompt in prompts:
+        expected.append(model.generate(
+            prompt, attention_mask=torch.ones_like(prompt),
+            generation_config=GenerationConfig(
+                max_new_tokens=5, do_sample=False, eos_token_id=None,
+                return_dict_in_generate=True, output_logits=True,
+            ),
+        ))
 
     executor = SharedExecutor(model, kv_block_size=3, prefill_chunk_tokens=2, token_budget=2)
     free_at_start = executor.free_kv_blocks
@@ -186,9 +191,9 @@ def test_paged_chunked_requests_match_contiguous_tokens_and_logits(model: Qwen2F
             finishes[event.request_id] = event.finish_reason
 
     for index, request_id in enumerate(ids):
-        assert tuple(tokens[request_id]) == expected[index].token_ids
-        assert finishes[request_id] == expected[index].finish_reason
-        for observed, reference in zip(actual_logits[index], expected_logits[index], strict=True):
+        assert tokens[request_id] == expected[index].sequences[0, prompts[index].shape[1]:].tolist()
+        assert finishes[request_id] == "length"
+        for observed, reference in zip(actual_logits[index], expected[index].logits, strict=True):
             torch.testing.assert_close(observed, reference, rtol=1e-5, atol=1e-6)
     stats = executor.stats()
     assert (stats.prefill_chunks, stats.prefill_steps, stats.decode_steps) == (7, 2, 8)

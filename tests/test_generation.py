@@ -5,7 +5,6 @@ from typing import Any
 import pytest
 import torch
 from transformers import GenerationConfig, Qwen2Config, Qwen2ForCausalLM
-from transformers.modeling_outputs import CausalLMOutputWithPast
 
 from mini_pd_engine.engine import generate
 
@@ -70,35 +69,25 @@ def test_logits_and_tokens_match_hf_for_independent_requests(model: Qwen2ForCaus
 
 def test_prefill_and_decode_append_only_the_last_sampled_token(model: Qwen2ForCausalLM) -> None:
     inputs: list[list[int]] = []
-    cache_lengths: list[int] = []
+    positions: list[list[int]] = []
     prompt = [1, 5, 9, 11]
 
-    def capture_step(
-        module: torch.nn.Module,
-        args: tuple[Any, ...],
-        kwargs: dict[str, Any],
-        output: CausalLMOutputWithPast,
-    ) -> None:
-        input_ids = kwargs["input_ids"] if "input_ids" in kwargs else args[0]
-        tokens = input_ids[0].tolist()
-        previous_length = cache_lengths[-1] if cache_lengths else 0
-        next_length = previous_length + len(tokens)
-        # HF versions can derive positions from the cache instead of explicit IDs.
-        for name in ("cache_position", "position_ids"):
-            if kwargs.get(name) is not None:
-                assert kwargs[name].flatten().tolist() == list(range(previous_length, next_length))
-        if kwargs.get("attention_mask") is not None:
-            assert kwargs["attention_mask"].shape[-1] == next_length
-        inputs.append(tokens)
-        cache_lengths.append(int(output.past_key_values.get_seq_length()))
+    def capture_input(module: torch.nn.Module, args: tuple[Any, ...]) -> None:
+        inputs.append(args[0].flatten().tolist())
 
-    with model.register_forward_hook(capture_step, with_kwargs=True):
+    def capture_position(module: torch.nn.Module, args: tuple[Any, ...]) -> None:
+        positions.append(args[1].flatten().tolist())
+
+    with (
+        model.model.embed_tokens.register_forward_pre_hook(capture_input),
+        model.model.rotary_emb.register_forward_pre_hook(capture_position),
+    ):
         result = generate(
             model, torch.tensor([prompt]), max_new_tokens=3, eos_token_ids=(), max_model_len=7
         )
     assert result.finish_reason == "length"
     assert inputs == [prompt, [result.token_ids[0]], [result.token_ids[1]]]
-    assert cache_lengths == [4, 5, 6]
+    assert positions == [[0, 1, 2, 3], [4], [5]]
 
 
 @pytest.mark.parametrize(
@@ -111,16 +100,16 @@ def test_eos_and_output_limit(
     calls = 0
 
     def force_logits(
-        module: torch.nn.Module, args: tuple[Any, ...], output: CausalLMOutputWithPast
+        module: torch.nn.Module, args: tuple[Any, ...], output: torch.Tensor
     ) -> None:
         nonlocal calls
         calls += 1
         # A 1.1 repetition penalty would reverse the choice for repeated token 7.
-        output.logits.fill_(0)
-        output.logits[..., 4] = 0.99
-        output.logits[..., forced_token] = 1.0
+        output.fill_(0)
+        output[..., 4] = 0.99
+        output[..., forced_token] = 1.0
 
-    with model.register_forward_hook(force_logits):
+    with model.lm_head.register_forward_hook(force_logits):
         result = generate(
             model, torch.tensor([[1, 7]]), max_new_tokens=limit, eos_token_ids=(2, 3)
         )

@@ -14,6 +14,7 @@ from ..model import MODEL_REVISION, encode_prompt, load_model, load_tokenizer
 from .controller import Controller
 from .distributed import DeviceBudget, DistributedController
 from .service import serve
+from ..paged_cache import DEFAULT_BLOCK_SIZE
 
 
 async def _serve(args: argparse.Namespace) -> None:
@@ -41,7 +42,7 @@ async def _serve(args: argparse.Namespace) -> None:
         cache_budget_bytes=None if args.kv_mib is None else args.kv_mib * 1024**2,
         staging_limit_bytes=args.staging_mib * 1024**2, allow_pod_ingress=args.allow_pod_ingress,
         prefill_chunk_tokens=args.prefill_chunk_tokens, token_budget=args.token_budget,
-        kv_block_size=args.kv_block_size, paged_decode=args.paged_decode,
+        kv_block_size=args.kv_block_size,
     ) as endpoint:
         print(endpoint.address, flush=True)
         await stop.wait()
@@ -87,8 +88,7 @@ def main() -> int:
     server.add_argument("--staging-mib", type=int, default=64)
     server.add_argument("--prefill-chunk-tokens", type=int)
     server.add_argument("--token-budget", type=int)
-    server.add_argument("--kv-block-size", type=int)
-    server.add_argument("--paged-decode", action="store_true")
+    server.add_argument("--kv-block-size", type=int, default=DEFAULT_BLOCK_SIZE)
     client.add_argument("--endpoint", default="127.0.0.1:50051")
     distributed = commands.add_parser("distribute")
     distributed.add_argument("--prefill", required=True)

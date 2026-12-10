@@ -9,7 +9,6 @@ import grpc
 import torch
 from transformers import DynamicCache
 
-from ..paged_cache import PagedCache
 
 from ..cache import CacheRef
 from ..executor import CapacityError, RuntimeStats
@@ -225,23 +224,18 @@ class TransferService(rpc.KVTransferServicer):
                 return pb.ExportResult(payload_bytes=attempt.exported_bytes)
             attempt.export_binding = binding
 
-            async def stage(tensor: torch.Tensor) -> torch.Tensor:
-                return await e.gpu(lambda: tensor.to("cpu").contiguous())
-
             writer = None
             try:
                 async with asyncio.timeout_at(attempt.deadline):
                     cache = await e.gpu(lambda: e.engine.export_cache(attempt.local_id))
 
                     async def stage_paged(layer: int, kind: int, head: int, start: int, stop: int) -> torch.Tensor:
-                        assert isinstance(cache, PagedCache)
                         return await e.gpu(lambda: cache.read_slice(layer, kind, head, start, stop).to("cpu"))
 
-                    assert isinstance(cache, (DynamicCache, PagedCache))
                     _, writer = await asyncio.open_connection(host, port)
                     nbytes = await write_cache(
                         writer, cache, request.transfer_id, request.secret, self.layout,
-                        stage=stage, stage_paged=stage_paged,
+                        stage_paged=stage_paged,
                     )
                     writer.write_eof()
                     await writer.drain()
@@ -261,13 +255,7 @@ class TransferService(rpc.KVTransferServicer):
     def _install(self, item: Import, token: int) -> tuple[CacheRef, RuntimeStats]:
         e = self.executor
         assert item.cache is not None
-        cache = item.cache
-        if e.device.type != "cpu" and not e.engine.paged_kv:
-            device_cache = DynamicCache()
-            for index, layer in enumerate(cache.layers):
-                device_cache.update(layer.keys.to(e.device), layer.values.to(e.device), index)
-            cache = device_cache
-        ref = e.engine.install_import(item.reservation, cache, token, e.eos)
+        ref = e.engine.install_import(item.reservation, item.cache, token, e.eos)
         return ref, e.engine.stats()
 
     async def CommitImport(

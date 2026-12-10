@@ -1,6 +1,6 @@
 import pytest
 import torch
-from transformers import Qwen2Config, Qwen2ForCausalLM
+from transformers import GenerationConfig, Qwen2Config, Qwen2ForCausalLM
 
 from mini_pd_engine.executor import SharedExecutor
 from mini_pd_engine.paged_attention import paged_decode
@@ -11,18 +11,21 @@ rocm = pytest.mark.skipif(not torch.version.hip or not torch.cuda.is_available()
 
 
 @rocm
-@pytest.mark.parametrize("length", [1, 15, 16, 17, 31, 32, 33, 1024, 3969, 4096])
-def test_paged_decode_matches_logical_fp32_reference(length: int) -> None:
+@pytest.mark.parametrize("length,page_size", [
+    (1, 16), (15, 16), (16, 16), (17, 16), (31, 16), (32, 16), (33, 16),
+    (1024, 16), (3969, 16), (4096, 16), (33, 32), (17, 3),
+])
+def test_paged_decode_matches_logical_fp32_reference(length: int, page_size: int) -> None:
     device = torch.device("cuda")
     generator = torch.Generator(device=device).manual_seed(137)
-    pages = (length + 15) // 16
+    pages = (length + page_size - 1) // page_size
     capacity = 2 * pages + 3
-    storage = torch.full((2, 2, capacity, 16, 64), torch.nan, dtype=torch.bfloat16, device=device)
+    storage = torch.full((2, 2, capacity, page_size, 64), torch.nan, dtype=torch.bfloat16, device=device)
     table = torch.arange(1, 2 * pages, 2, dtype=torch.int32, device=device).flip((0,))
     query = torch.randn((1, 64, 1, 14), generator=generator, device=device).to(torch.bfloat16).transpose(1, 3)
     logical = torch.randn((2, 2, length, 64), generator=generator, device=device).to(torch.bfloat16)
-    padded = torch.nn.functional.pad(logical, (0, 0, 0, 16 * pages - length), value=torch.nan)
-    storage.index_copy_(2, table.long(), padded.reshape(2, 2, pages, 16, 64))
+    padded = torch.nn.functional.pad(logical, (0, 0, 0, page_size * pages - length), value=torch.nan)
+    storage.index_copy_(2, table.long(), padded.reshape(2, 2, pages, page_size, 64))
 
     keys, values = (plane.float().repeat_interleave(7, dim=0) for plane in logical)
     scale = 1 / 8
@@ -46,34 +49,39 @@ def test_paged_decode_rejects_empty_and_unreserved_context() -> None:
             paged_decode(q, storage, table, length, 1 / 8)
 
 
-def test_native_decode_requires_compatible_model_and_device() -> None:
+def test_default_page_size_and_reservation_on_cpu() -> None:
     model = Qwen2ForCausalLM(Qwen2Config(
         vocab_size=49, hidden_size=128, num_attention_heads=2, num_key_value_heads=1,
         num_hidden_layers=1, intermediate_size=64,
     ))
-    with pytest.raises(ValueError, match="paged Decode requires"):
-        SharedExecutor(model, kv_block_size=16, paged_decode=True)
+    executor = SharedExecutor(model)
+    assert executor.kv_block_size == 16
+    executor.submit(torch.tensor([[1]]), max_new_tokens=2, eos_token_ids=())
+    assert executor.stats().reserved_kv_bytes == 16 * executor.kv_bytes_per_token
 
 
-@rocm
-def test_executor_prefills_with_sdpa_then_decodes_without_gather(monkeypatch: pytest.MonkeyPatch) -> None:
+@pytest.mark.parametrize("device", ["cpu", pytest.param("cuda", marks=rocm)])
+def test_executor_prefills_with_sdpa_then_decodes_without_gather(
+    monkeypatch: pytest.MonkeyPatch, device: str,
+) -> None:
     config = Qwen2Config(
         vocab_size=49, hidden_size=128, num_attention_heads=2, num_key_value_heads=1,
         num_hidden_layers=2, intermediate_size=64, max_position_embeddings=64,
     )
     with torch.random.fork_rng(devices=[]):
         torch.manual_seed(137)
-        model = Qwen2ForCausalLM(config).to("cuda", dtype=torch.bfloat16).eval()
-    ids = torch.arange(1, 18, device="cuda").unsqueeze(0)
-    reference = SharedExecutor(model, kv_block_size=16, prefill_chunk_tokens=8)
-    expected_logits: list[torch.Tensor] = []
-    reference.submit(
-        ids, max_new_tokens=4, eos_token_ids=(), on_logits=lambda _, logits: expected_logits.append(logits),
+        dtype = torch.bfloat16 if device == "cuda" else torch.float32
+        model = Qwen2ForCausalLM(config).to(device, dtype=dtype).eval()
+    ids = torch.arange(1, 18, device=device).unsqueeze(0)
+    reference = model.generate(
+        ids, attention_mask=torch.ones_like(ids), generation_config=GenerationConfig(
+            max_new_tokens=4, do_sample=False, eos_token_id=None, return_dict_in_generate=True, output_logits=True,
+        ),
     )
-    expected = [event.token_id for event in iter(reference.step, None)]
-    assert reference.stats().paged_decode_steps == 0
+    expected = reference.sequences[0, ids.shape[1]:].tolist()
 
-    native = SharedExecutor(model, kv_block_size=16, prefill_chunk_tokens=8, paged_decode=True)
+    native = SharedExecutor(model, prefill_chunk_tokens=8)
+    free_at_start = native.free_kv_blocks
     actual_logits: list[torch.Tensor] = []
     native.submit(ids, max_new_tokens=4, eos_token_ids=(), on_logits=lambda _, logits: actual_logits.append(logits))
     first = native.step()
@@ -89,6 +97,6 @@ def test_executor_prefills_with_sdpa_then_decodes_without_gather(monkeypatch: py
     assert rest[-1].finish_reason == "length"
     assert native.stats().paged_decode_steps == 3
     assert native.stats().active_caches == 0
-    assert native.free_kv_blocks == reference.free_kv_blocks
-    for actual, expected_step in zip(actual_logits, expected_logits, strict=True):
-        torch.testing.assert_close(actual, expected_step, rtol=0.01, atol=0.01)
+    assert native.free_kv_blocks == free_at_start
+    for actual, expected_step in zip(actual_logits, reference.logits, strict=True):
+        torch.testing.assert_close(actual.float(), expected_step.float(), rtol=0.01, atol=0.01)

@@ -15,6 +15,7 @@ import torch
 from transformers import Qwen2ForCausalLM
 
 from ..executor import CapacityError, RuntimeStats, SharedExecutor, TokenEvent
+from ..paged_cache import DEFAULT_BLOCK_SIZE
 from . import VERSION
 from . import runtime_pb2 as pb
 from . import runtime_pb2_grpc as rpc
@@ -47,8 +48,7 @@ class ExecutorService(rpc.ExecutorServicer):
         executor_id: str = "shared", cache_budget_bytes: int | None = None,
         staging_limit_bytes: int = 64 * 1024 * 1024,
         prefill_chunk_tokens: int | None = None, token_budget: int | None = None,
-        kv_block_size: int | None = None,
-        paged_decode: bool = False,
+        kv_block_size: int = DEFAULT_BLOCK_SIZE,
     ) -> None:
         if output_queue_size < 1:
             raise ValueError("output queue size must be positive")
@@ -63,7 +63,6 @@ class ExecutorService(rpc.ExecutorServicer):
         self.prefill_chunk_tokens = prefill_chunk_tokens
         self.token_budget = token_budget
         self.kv_block_size = kv_block_size
-        self.paged_decode = paged_decode
         self.network_bytes = 0
         self.loader = loader
         self.model_revision = model_revision
@@ -87,7 +86,7 @@ class ExecutorService(rpc.ExecutorServicer):
         self.engine = SharedExecutor(
             model, cache_budget_bytes=self.cache_budget_bytes, prefill_only=self.role == "prefill",
             prefill_chunk_tokens=self.prefill_chunk_tokens, token_budget=self.token_budget,
-            kv_block_size=self.kv_block_size, paged_decode=self.paged_decode,
+            kv_block_size=self.kv_block_size,
         )
         self.stats = self.engine.stats()
         layout = self.engine.kv_layout
@@ -132,7 +131,7 @@ class ExecutorService(rpc.ExecutorServicer):
             staging_limit_bytes=self.staging_limit_bytes, physical_device_id=self.physical_device_id,
             kv_bytes_per_token=self.engine.kv_bytes_per_token,
             kv_block_size=self.engine.kv_block_size,
-            paged_decode_enabled=self.engine.paged_decode_enabled,
+            paged_decode_enabled=True,
             prefill_chunk_limit=self.engine.prefill_chunk_limit, decode_burst_limit=self.engine.decode_burst_limit,
             **asdict(replace(self.stats, network_kv_bytes=self.network_bytes)),
         )
@@ -358,8 +357,7 @@ async def serve(
     allow_pod_ingress: bool = False,
     prefill_chunk_tokens: int | None = None,
     token_budget: int | None = None,
-    kv_block_size: int | None = None,
-    paged_decode: bool = False,
+    kv_block_size: int = DEFAULT_BLOCK_SIZE,
 ) -> AsyncIterator[Endpoint]:
     host, colon, _ = address.rpartition(":")
     pod_bind = allow_pod_ingress and host == "0.0.0.0" and role == "hybrid"
@@ -371,7 +369,7 @@ async def serve(
         loader, model_revision, output_queue_size, role=role, executor_id=executor_id,
         cache_budget_bytes=cache_budget_bytes, staging_limit_bytes=staging_limit_bytes,
         prefill_chunk_tokens=prefill_chunk_tokens, token_budget=token_budget,
-        kv_block_size=kv_block_size, paged_decode=paged_decode,
+        kv_block_size=kv_block_size,
     )
     transfer = TransferService(service)
     server = grpc.aio.server(options=(("grpc.max_receive_message_length", 65536),), maximum_concurrent_rpcs=64)

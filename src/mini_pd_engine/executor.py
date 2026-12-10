@@ -5,13 +5,13 @@ from threading import get_ident
 from uuid import uuid4
 
 import torch
-from transformers import Cache, DynamicCache, Qwen2ForCausalLM
+from transformers import DynamicCache, Qwen2ForCausalLM
 
 from .cache import CacheManager, CacheRef
 from .engine import (
-    FinishReason, LogitsCallback, append_prefill_chunk, forward_step, paged_decode_step, validate_request,
+    FinishReason, LogitsCallback, append_prefill_chunk, finish_prefill, paged_decode_step, validate_request,
 )
-from .paged_cache import BlockPool, PagedCache
+from .paged_cache import DEFAULT_BLOCK_SIZE, BlockPool, PagedCache
 
 
 class CapacityError(RuntimeError):
@@ -84,8 +84,7 @@ class SharedExecutor:
         prefill_only: bool = False,
         prefill_chunk_tokens: int | None = None,
         token_budget: int | None = None,
-        kv_block_size: int | None = None,
-        paged_decode: bool = False,
+        kv_block_size: int = DEFAULT_BLOCK_SIZE,
     ) -> None:
         if min(max_active_requests, max_decode_burst, max_model_len) < 1:
             raise ValueError("queue, scheduling and context limits must be positive")
@@ -103,18 +102,16 @@ class SharedExecutor:
         self._max_active_requests = max_active_requests
         self._max_decode_burst = max_decode_burst
         self._max_model_len = min(max_model_len, config.max_position_embeddings)
-        if kv_block_size is not None:
-            if not 1 <= kv_block_size <= self._max_model_len:
-                raise ValueError("kv_block_size must be within the context limit")
-            if any(layer != "full_attention" for layer in config.layer_types):
-                raise ValueError("paged KV requires full-attention layers")
-        self._kv_block_size = kv_block_size or 1
-        if paged_decode and (
-            kv_block_size != 16 or head_dim != 64 or self._max_model_len > 4096
+        if not 1 <= kv_block_size <= 4096:
+            raise ValueError("kv_block_size must be in [1, 4096]")
+        if any(layer != "full_attention" for layer in config.layer_types):
+            raise ValueError("paged KV requires full-attention layers")
+        self._kv_block_size = kv_block_size
+        if parameter.device.type != "cpu" and (
+            head_dim != 64 or self._max_model_len > 4096
             or not torch.version.hip or parameter.device.type != "cuda" or parameter.dtype != torch.bfloat16
         ):
-            raise ValueError("paged Decode requires ROCm BF16, 16-token pages, 64 channels and context <= 4096")
-        self.paged_decode_enabled = paged_decode
+            raise ValueError("GPU Decode requires ROCm BF16, 64 channels per head and context <= 4096")
         if prefill_chunk_tokens is not None and prefill_chunk_tokens < 1:
             raise ValueError("prefill_chunk_tokens must be positive")
         if token_budget is not None and token_budget < 1:
@@ -130,16 +127,12 @@ class SharedExecutor:
             self._budget = max_active_requests * self._reservation_bytes(self._max_model_len)
         if self._budget < 1:
             raise ValueError("cache_budget_bytes must be positive")
-        self._pool: BlockPool | None = None
-        if kv_block_size is not None:
-            block_bytes = kv_block_size * self._bytes_per_token
-            if self._budget < block_bytes:
-                raise ValueError("KV budget is smaller than one block")
-            self._pool = BlockPool(
-                capacity=self._budget // block_bytes, block_size=kv_block_size,
-                num_layers=config.num_hidden_layers, num_kv_heads=config.num_key_value_heads,
-                head_dim=head_dim, dtype=parameter.dtype, device=parameter.device,
-            )
+        block_bytes = kv_block_size * self._bytes_per_token
+        self._pool = BlockPool(
+            capacity=self._budget // block_bytes, block_size=kv_block_size,
+            num_layers=config.num_hidden_layers, num_kv_heads=config.num_key_value_heads,
+            head_dim=head_dim, dtype=parameter.dtype, device=parameter.device,
+        )
 
         self._eager_first_token = eager_first_token
         self._prefill_only = prefill_only
@@ -155,7 +148,6 @@ class SharedExecutor:
         self._prefill_steps = 0
         self._prefill_chunks = 0
         self._decode_steps = 0
-        self._paged_decode_steps = 0
         self._handoffs = 0
 
     def _require_owner(self) -> None:
@@ -177,17 +169,13 @@ class SharedExecutor:
         return self._kv_layout
 
     @property
-    def free_kv_blocks(self) -> int | None:
+    def free_kv_blocks(self) -> int:
         self._require_owner()
-        return None if self._pool is None else self._pool.free_blocks
-
-    @property
-    def paged_kv(self) -> bool:
-        return self._pool is not None
+        return self._pool.free_blocks
 
     @property
     def kv_block_size(self) -> int:
-        return 0 if self._pool is None else self._pool.block_size
+        return self._pool.block_size
 
     def _reservation_bytes(self, tokens: int) -> int:
         size = self._kv_block_size
@@ -241,7 +229,7 @@ class SharedExecutor:
         layout = self._kv_layout
         shape = (1, layout.num_key_value_heads, reservation.prompt_len, layout.head_dim)
         device = self._model.device
-        allowed_devices = {device} if self._pool is None else {device, torch.device("cpu")}
+        allowed_devices = {device, torch.device("cpu")}
         if (not isinstance(cache, DynamicCache) or len(cache.layers) != layout.num_layers
                 or any(layer.is_sliding for layer in cache.layers)
                 or any(tensor is None or tensor.shape != shape or tensor.dtype != layout.dtype
@@ -260,17 +248,14 @@ class SharedExecutor:
             parked=True,
             tokens=[first_token_id],
         )
-        installed: Cache = cache
-        if self._pool is not None:
-            paged = PagedCache(self._pool, reservation.prompt_len + reservation.max_new_tokens)
-            try:
-                for index, layer in enumerate(cache.layers):
-                    paged.append_layer(index, layer.keys, layer.values)
-            except BaseException:
-                paged.close()
-                raise
-            installed = paged
-        source = self._cache.store(reservation_id, uuid4().hex, installed)
+        paged = PagedCache(self._pool, reservation.prompt_len + reservation.max_new_tokens)
+        try:
+            for index, layer in enumerate(cache.layers):
+                paged.append_layer(index, layer.keys, layer.values)
+        except BaseException:
+            paged.close()
+            raise
+        source = self._cache.store(reservation_id, uuid4().hex, paged)
         try:
             destination = self._cache.handoff(source, transfer_id=reservation_id)
         except BaseException:
@@ -281,10 +266,12 @@ class SharedExecutor:
         del self._pending_imports[reservation_id]
         return destination
 
-    def export_cache(self, request_id: str) -> Cache:
+    def export_cache(self, request_id: str) -> PagedCache:
         """Borrow a parked source allocation while its Decode task is suspended."""
         ref = self.parked_ref(request_id)
-        return self._cache.get(ref, owner=ref.owner)
+        cache = self._cache.get(ref, owner=ref.owner)
+        assert isinstance(cache, PagedCache)
+        return cache
 
     def submit(
         self,
@@ -359,8 +346,8 @@ class SharedExecutor:
             self._prefill_steps, self._decode_steps, self._handoffs,
             len(self._requests) + len(self._pending_imports), self._cache.active_count,
             self._reserved, network_kv_bytes=0, prefill_chunks=self._prefill_chunks,
-            free_kv_blocks=self.free_kv_blocks or 0,
-            paged_decode_steps=self._paged_decode_steps,
+            free_kv_blocks=self.free_kv_blocks,
+            paged_decode_steps=self._decode_steps,
         )
 
     def has_work(self) -> bool:
@@ -412,10 +399,7 @@ class SharedExecutor:
                 start = int(cache.get_seq_length())
             else:
                 if request.ref is None:
-                    cache = (
-                        DynamicCache(config=self._model.config) if self._pool is None
-                        else PagedCache(self._pool, request.input_ids.shape[1] + request.max_new_tokens)
-                    )
+                    cache = PagedCache(self._pool, request.input_ids.shape[1] + request.max_new_tokens)
                     request.ref = self._cache.store(request_id, uuid4().hex, cache)
                 else:
                     cache = self._cache.get(request.ref, owner="prefill")
@@ -429,16 +413,14 @@ class SharedExecutor:
                     self._prefill_chunks += 1
                     self._prefill.append(request_id)
                     return None
-            native_decode = decode and self.paged_decode_enabled
-            if native_decode:
+            if decode:
                 assert isinstance(cache, PagedCache)
                 request.input_ids, logits = paged_decode_step(self._model, step_input, cache, start)
             else:
-                request.input_ids, logits = forward_step(self._model, step_input, cache, start)
+                request.input_ids, logits = finish_prefill(self._model, step_input, cache, start)
             token = int(request.input_ids.item())
             if decode:
                 self._decode_steps += 1
-                self._paged_decode_steps += int(native_decode)
             else:
                 self._prefill_steps += 1
                 self._prefill_chunks += 1

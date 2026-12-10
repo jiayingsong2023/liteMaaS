@@ -1,7 +1,7 @@
 import asyncio
 import hashlib
 import struct
-from typing import cast
+from typing import Never, cast
 
 import pytest
 import torch
@@ -19,6 +19,7 @@ from mini_pd_engine.remote.kv_wire import (
 
 
 def cache_with(layout: KVLayout, length: int) -> DynamicCache:
+    """Build a dense wire-v1 fixture for compatibility and byte-parity checks."""
     cache = DynamicCache()
     count = layout.kv_heads * layout.head_dim * length
     for index in range(layout.layers):
@@ -80,7 +81,14 @@ def test_crc32c_standard_vector() -> None:
     assert crc32c(b"123456789") == 0xE3069283
 
 
-def test_paged_source_matches_canonical_wire_bytes_across_fragmented_pages() -> None:
+def test_paged_source_matches_canonical_wire_bytes_across_fragmented_pages(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    def reject_gather(cache: PagedCache, layer: int, length: int) -> Never:
+        pytest.fail("wire export must read pages without gathering the full KV cache")
+
+    monkeypatch.setattr(PagedCache, "_gather", reject_gather)
+
     class Capture:
         def __init__(self) -> None:
             self.data = bytearray()

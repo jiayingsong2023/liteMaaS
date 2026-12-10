@@ -158,21 +158,21 @@ The open-loop run sends a seeded mix independently of request completion. It rec
 
 ## M7 Paged Cache
 
-Set `--kv-block-size 16` on the local CLI or on `mini-pd-remote serve` to use 16-token KV pages. The Helm setting is `executor.kvBlockSize=16` when using images built with M7 support. Omitting the setting selects the contiguous cache. The Gateway exposes the configured page width and the number of free physical blocks in `/metrics`.
+The local CLI and `mini-pd-remote serve` use 16-token KV pages by default. Use `--kv-block-size` or the Helm override `executor.kvBlockSize` to change the page width. The Gateway exposes the configured page width and the number of free physical blocks in `/metrics`.
 
 ```bash
 uv run --locked --offline python benchmarks/run_baseline.py local \
   --model-dir "$MODEL_DIR" --prefill-chunk-tokens 512 --token-budget 512 \
-  --kv-block-size 16 --output /tmp/m7-paged.json
+  --output /tmp/m7-paged.json
 ```
 
-Run the same command with the block-size option omitted for a contiguous comparison. The page pool allocates a slab on first use and reserves capacity in whole pages. The HF attention adapter gathers contiguous layer tensors for SDPA on each forward. Source paging and destination paging can be configured independently for TCP v1. The wire keeps canonical BHSD frames, and the receiver stages the verified payload in host memory before copying it into the destination cache.
+The page pool allocates a slab on first use and reserves capacity in whole pages. The HF Prefill adapter gathers contiguous layer tensors for SDPA. TCP v1 keeps canonical BHSD frames, and the receiver stages the verified payload in host memory before copying it into destination pages. Peers can use different page widths.
 
 [M7 verification and raw results](docs/verification.md#m7-paged-cache-verification)
 
 ### Direct-page Decode on ROCm
 
-The opt-in `--paged-decode` flag enables the Triton kernel in the local CLI or in `mini-pd-remote serve`. Use 16-token pages with `--kv-block-size 16`. The kernel covers single-token, unpadded Qwen2 BF16 Decode with 64 channels per head and up to 4096 tokens. Prefill continues through the existing PyTorch attention adapter. Helm exposes the option as `executor.pagedDecode=true` on images with the kernel.
+Decode reads the page table directly. The ROCm runtime uses the Triton kernel for single-token, unpadded Qwen2 BF16 Decode with 64 channels per head and up to 4096 tokens. CPU inference uses PyTorch attention over individual pages. Prefill uses the existing PyTorch attention adapter.
 
 ```bash
 uv run --locked --offline python benchmarks/profile_paged_decode.py --direct --output /tmp/paged-decode-layer.json
@@ -180,10 +180,10 @@ uv run --locked --offline python benchmarks/check_paged_decode.py \
   --model-dir "$MODEL_DIR" --output /tmp/paged-decode-logits.json
 uv run --locked --offline python benchmarks/run_baseline.py local \
   --model-dir "$MODEL_DIR" --prefill-chunk-tokens 512 --token-budget 512 \
-  --kv-block-size 16 --paged-decode --output /tmp/paged-decode-matrix.json
+  --output /tmp/paged-decode-matrix.json
 ```
 
-Omit `--direct` in the layer profiler or `--paged-decode` in the matrix runner to collect the reference path. The Gateway exports the selected mode and the number of tokens processed by the direct kernel. The full-model comparisons include a separate BF16 raw-logit tolerance report.
+The layer profiler times gather and SDPA separately, and the model checker compares greedy IDs and raw logits against Hugging Face. The Gateway exposes the number of paged Decode steps. See the verification report for the measured BF16 logit drift.
 
 [Direct-page Decode profiling and verification](docs/verification.md#direct-page-decode-on-rocm)
 

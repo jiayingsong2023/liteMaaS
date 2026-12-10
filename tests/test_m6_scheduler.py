@@ -7,8 +7,10 @@ import torch
 from transformers import Qwen2Config, Qwen2ForCausalLM
 from transformers.modeling_outputs import BaseModelOutputWithPast, CausalLMOutputWithPast
 
+from mini_pd_engine import executor as executor_module
 from mini_pd_engine.engine import generate
 from mini_pd_engine.executor import CapacityError, SharedExecutor, TokenEvent
+from mini_pd_engine.paged_cache import PagedCache
 
 
 @pytest.fixture
@@ -44,8 +46,8 @@ def assert_idle(executor: SharedExecutor) -> None:
     assert executor.step() is None
 
 
-def test_chunked_prefill_reuses_kv_with_correct_positions_and_matches_m1(
-    model: Qwen2ForCausalLM,
+def test_chunked_prefill_reuses_kv_with_correct_positions_and_matches_unchunked(
+    model: Qwen2ForCausalLM, monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     prompt = torch.tensor([[1, 5, 7, 9, 11, 13, 15]])
     reference_logits: list[torch.Tensor] = []
@@ -63,7 +65,7 @@ def test_chunked_prefill_reuses_kv_with_correct_positions_and_matches_m1(
         assert index == len(observed_logits)
         observed_logits.append(logits.detach().clone())
 
-    def observe_forward(
+    def observe_prefill(
         module: torch.nn.Module, args: tuple[Any, ...], kwargs: dict[str, Any],
         output: BaseModelOutputWithPast,
     ) -> None:
@@ -72,12 +74,26 @@ def test_chunked_prefill_reuses_kv_with_correct_positions_and_matches_m1(
         cache_ids.append(id(output.past_key_values))
         cache_lengths.append(int(output.past_key_values.get_seq_length()))
 
+    real_decode = executor_module.paged_decode_step
+
+    def observe_decode(
+        loaded: Qwen2ForCausalLM, inputs: torch.Tensor, cache: PagedCache, start: int,
+    ) -> tuple[torch.Tensor, torch.Tensor]:
+        assert inputs.shape == (1, 1)
+        assert start == cache.get_seq_length()
+        positions.append([start])
+        cache_ids.append(id(cache))
+        result = real_decode(loaded, inputs, cache, start)
+        cache_lengths.append(int(cache.get_seq_length()))
+        return result
+
     expected = generate(
         model, prompt, max_new_tokens=4, eos_token_ids=(), on_logits=record_reference,
     )
+    monkeypatch.setattr(executor_module, "paged_decode_step", observe_decode)
     executor = SharedExecutor(model, prefill_chunk_tokens=3, token_budget=2)
     request_id = executor.submit(prompt, max_new_tokens=4, eos_token_ids=(), on_logits=record_output)
-    with model.model.register_forward_hook(observe_forward, with_kwargs=True):
+    with model.model.register_forward_hook(observe_prefill, with_kwargs=True):
         for done_slices in range(1, 4):
             assert executor.advance() is None
             stats = executor.stats()
@@ -91,8 +107,8 @@ def test_chunked_prefill_reuses_kv_with_correct_positions_and_matches_m1(
     assert tuple(event.token_id for event in remaining) == expected.token_ids
     assert remaining[-1].finish_reason == expected.finish_reason
     assert positions == [[0, 1], [2, 3], [4, 5], [6], [7], [8], [9]]
-    assert mask_lengths == [2, 4, 6, 7, 8, 9, 10]
-    assert cache_lengths == mask_lengths
+    assert mask_lengths == [2, 4, 6, 7]
+    assert cache_lengths == [2, 4, 6, 7, 8, 9, 10]
     assert len(set(cache_ids)) == 1
     for observed, reference in zip(observed_logits, reference_logits, strict=True):
         torch.testing.assert_close(observed, reference, rtol=1e-5, atol=1e-6)
@@ -171,7 +187,7 @@ def test_waiting_prefill_gets_turn_after_bounded_decode_burst(
 def test_cancel_partial_prefill_releases_its_full_reservation(model: Qwen2ForCausalLM) -> None:
     prompt = torch.tensor([[1, 5, 7, 9, 11]])
     cost = 8 * 2 * 4 * (prompt.shape[1] + 2)
-    executor = SharedExecutor(model, prefill_chunk_tokens=2, cache_budget_bytes=cost)
+    executor = SharedExecutor(model, prefill_chunk_tokens=2, cache_budget_bytes=cost, kv_block_size=1)
     first = executor.submit(prompt, max_new_tokens=2, eos_token_ids=())
     assert executor.advance() is None
     stats = executor.stats()
@@ -192,7 +208,7 @@ def test_cancel_partial_prefill_releases_its_full_reservation(model: Qwen2ForCau
 
 
 def test_failed_partial_prefill_leaves_other_queued_work_intact(model: Qwen2ForCausalLM) -> None:
-    executor = SharedExecutor(model, prefill_chunk_tokens=2)
+    executor = SharedExecutor(model, prefill_chunk_tokens=2, kv_block_size=1)
     first = executor.submit(torch.tensor([[1, 5, 7, 9, 11]]), max_new_tokens=2, eos_token_ids=())
     assert executor.advance() is None
     # Queue the second request after the first rotates so the failure always happens next.

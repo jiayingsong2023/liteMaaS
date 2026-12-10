@@ -11,10 +11,10 @@ import triton.language as tl
 def _decode_split(
     Q, KV, TABLE, PARTIAL, OUTPUT, length, splits, scale2,
     Q_HEAD_STRIDE: tl.constexpr, Q_DIM_STRIDE: tl.constexpr,
-    KV_HEADS: tl.constexpr, GROUP: tl.constexpr, CAPACITY: tl.constexpr,
+    KV_HEADS: tl.constexpr, GROUP: tl.constexpr, CAPACITY: tl.constexpr, PAGE: tl.constexpr,
     TILE: tl.constexpr, SINGLE: tl.constexpr,
 ):
-    # KV: [K or V][KV head][physical page][16 tokens][64 channels]
+    # KV: [K or V][KV head][physical page][PAGE tokens][64 channels]
     # CTA (query head, split): [TILE logical tokens] x [64 channels]
     #                 page table --> physical page + slot
     q_head = tl.program_id(0)
@@ -22,10 +22,10 @@ def _decode_split(
     token = split * TILE + tl.arange(0, TILE)
     channel = tl.arange(0, 64)
     live = token < length
-    page = tl.load(TABLE + token // 16, mask=live, other=-1)
+    page = tl.load(TABLE + token // PAGE, mask=live, other=-1)
     live = live & (page >= 0) & (page < CAPACITY)
     kv_head = q_head // GROUP
-    index = ((kv_head.to(tl.int64) * CAPACITY + page.to(tl.int64)) * 16 + token % 16) * 64
+    index = ((kv_head.to(tl.int64) * CAPACITY + page.to(tl.int64)) * PAGE + token % PAGE) * 64
 
     query = tl.load(Q + q_head * Q_HEAD_STRIDE + channel * Q_DIM_STRIDE).to(tl.float32)
     key = tl.load(KV + index[:, None] + channel[None, :], live[:, None], 0).to(tl.float32)
@@ -35,7 +35,7 @@ def _decode_split(
     shift = tl.where(maximum == -float("inf"), 0.0, maximum)
     probability = tl.exp2(score - shift)
     mass = tl.sum(probability, axis=0)
-    value = tl.load(KV + KV_HEADS * CAPACITY * 16 * 64 + index[:, None] + channel[None, :],
+    value = tl.load(KV + KV_HEADS * CAPACITY * PAGE * 64 + index[:, None] + channel[None, :],
                     live[:, None], 0).to(tl.float32)
     weighted = tl.sum(probability[:, None] * value, axis=0)
     normalized = weighted / tl.where(mass > 0, mass, 1.0)
@@ -70,15 +70,15 @@ def paged_decode(
 ) -> torch.Tensor:
     """Attend over a validated pool's initialized prefix. Return [1, 1, Q heads, 64]."""
     if (query.ndim != 4 or query.shape[0] != 1 or query.shape[2:] != (1, 64)
-            or storage.ndim != 5 or storage.shape[0] != 2 or storage.shape[-2:] != (16, 64)
+            or storage.ndim != 5 or storage.shape[0] != 2 or storage.shape[-1] != 64
             or not storage.is_contiguous() or block_table.ndim != 1 or not block_table.is_contiguous()):
-        raise ValueError("expected one query, 16-token KV pages and a contiguous block table")
+        raise ValueError("expected one query, 64-channel KV pages and a contiguous block table")
     if (query.dtype != torch.bfloat16 or storage.dtype != query.dtype
             or block_table.dtype not in (torch.int32, torch.int64)):
         raise ValueError("paged Decode requires BF16 query/KV and integer page indices")
-    heads, kv_heads, capacity = query.shape[1], storage.shape[1], storage.shape[2]
-    if (not kv_heads or not heads or heads % kv_heads or not 1 <= length <= min(4096, capacity * 16)
-            or triton.cdiv(length, 16) > block_table.numel() or not math.isfinite(scale) or scale <= 0):
+    heads, kv_heads, capacity, page = query.shape[1], *storage.shape[1:4]
+    if (not kv_heads or not heads or heads % kv_heads or not 1 <= length <= min(4096, capacity * page)
+            or triton.cdiv(length, page) > block_table.numel() or not math.isfinite(scale) or scale <= 0):
         raise ValueError("invalid GQA layout, attention scale or KV length")
     if not torch.version.hip or not query.is_cuda or storage.device != query.device or block_table.device != query.device:
         raise ValueError("paged Decode requires colocated ROCm tensors")
@@ -89,7 +89,7 @@ def paged_decode(
     partial = output if splits == 1 else torch.empty((heads, splits, 65), device=query.device, dtype=torch.float32)
     _decode_split[(heads, splits)](
         query, storage, block_table, partial, output, length, splits, scale * math.log2(math.e),
-        query.stride(1), query.stride(3), kv_heads, heads // kv_heads, capacity, tile,
+        query.stride(1), query.stride(3), kv_heads, heads // kv_heads, capacity, page, tile,
         splits == 1, num_warps=4,
     )
     if splits > 1:
