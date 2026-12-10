@@ -136,6 +136,28 @@ def _exporter(connection: Connection, request: _Request, peer_pid: int) -> None:
             os.close(peer)
 
 
+def _decode_import(
+    model: Qwen2ForCausalLM, cache: PagedCache, first: int, limit: int, *, cancel_after_t2: bool,
+) -> tuple[list[int], str, int]:
+    output = [first]
+    token = torch.tensor([[first]], dtype=torch.long, device=model.device)
+    second_ns = 0
+    finish = "length"
+    while len(output) < limit:
+        token, _ = paged_decode_step(model, token, cache, int(cache.get_seq_length()))
+        token_id = int(token.item())
+        if not second_ns:
+            second_ns = perf_counter_ns()
+        output.append(token_id)
+        if token_id in model.generation_config.eos_token_id:
+            finish = "stop"
+            break
+        if cancel_after_t2:
+            finish = "cancelled"
+            break
+    return output, finish, second_ns
+
+
 @torch.inference_mode()
 def _importer(connection: Connection, request: _Request) -> None:
     with connection:
@@ -162,19 +184,9 @@ def _importer(connection: Connection, request: _Request) -> None:
             second_ns = None
             finish = "cancelled"
             if action in {"decode", "cancel-after-t2"}:
-                token = torch.tensor([[first]], dtype=torch.long, device=model.device)
-                finish = "length"
-                while len(output) < request.limit:
-                    token, _ = paged_decode_step(model, token, cache, int(cache.get_seq_length()))
-                    token_id = int(token.item())
-                    if second_ns is None:
-                        second_ns = perf_counter_ns()
-                    output.append(token_id)
-                    if action == "cancel-after-t2":
-                        finish = "cancelled"
-                        break
-                    if token_id in eos:
-                        finish = "stop"
+                output, finish, second_ns = _decode_import(
+                    model, cache, first, request.limit, cancel_after_t2=action == "cancel-after-t2",
+                )
             elif action != "cancel":
                 raise ValueError("unexpected action for the IPC importer")
         finally:

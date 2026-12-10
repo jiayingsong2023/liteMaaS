@@ -1,6 +1,8 @@
 import pytest
 import torch
+from transformers import Qwen2Config, Qwen2ForCausalLM
 
+from mini_pd_engine import ipc_experiment
 from mini_pd_engine.hip_ipc import HipIpcSlab
 from mini_pd_engine.ipc_experiment import run_hip_ipc
 from mini_pd_engine.paged_cache import BlockPool, PagedCache
@@ -62,3 +64,37 @@ def test_hip_slab_close_waits_for_last_torch_alias() -> None:
 def test_bad_ipc_request_fails_before_starting_workers(ids: tuple[int, ...], limit: int, mode: str) -> None:
     with pytest.raises(ValueError, match="invalid IPC experiment"):
         run_hip_ipc(None, ids, limit, action=mode)
+
+
+@pytest.mark.parametrize(("planned", "cancel", "expected", "finish"), [
+    ((4, 2, 5), False, [7, 4, 2], "stop"),
+    ((4, 2, 5), True, [7, 4], "cancelled"),
+    ((4, 5, 6), False, [7, 4, 5, 6], "length"),
+])
+def test_ipc_decode_never_appends_after_terminal_event(
+    monkeypatch: pytest.MonkeyPatch, planned: tuple[int, ...], cancel: bool,
+    expected: list[int], finish: str,
+) -> None:
+    model = Qwen2ForCausalLM(Qwen2Config(
+        vocab_size=16, hidden_size=16, intermediate_size=16, num_hidden_layers=1,
+        num_attention_heads=1, num_key_value_heads=1, eos_token_id=2,
+    ))
+    model.generation_config.eos_token_id = [2]
+    pool = BlockPool(
+        capacity=1, block_size=8, num_layers=1, num_kv_heads=1, head_dim=16,
+        dtype=torch.float32, device=torch.device("cpu"),
+    )
+    cache = PagedCache(pool, 8)
+    tokens = iter(planned)
+    inputs = []
+
+    def decode(_model: Qwen2ForCausalLM, token: torch.Tensor, _cache: PagedCache,
+               _start: int) -> tuple[torch.Tensor, torch.Tensor]:
+        inputs.append(int(token.item()))
+        return torch.tensor([[next(tokens)]]), torch.empty(0)
+
+    monkeypatch.setattr(ipc_experiment, "paged_decode_step", decode)
+    output, reason, second = ipc_experiment._decode_import(model, cache, 7, 4, cancel_after_t2=cancel)
+    assert output == expected and reason == finish and second > 0
+    assert inputs == expected[:-1]
+    cache.close()
