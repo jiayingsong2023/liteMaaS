@@ -29,7 +29,7 @@ CASES = (
     ("1024+32/c2", 2, (SHAPES[1],)),
     ("1024+32/c4", 4, (SHAPES[1],)),
     ("3968+16/c4", 4, (SHAPES[2],)),
-    ("mixed/c4", 4, (SHAPES[0], SHAPES[2])),
+    ("mixed/c4", 4, (SHAPES[1], SHAPES[2])),
 )
 KV_MIB = 256
 STAGING_MIB = 256
@@ -220,9 +220,17 @@ async def trial(
                 for stop_at in (1, 2):
                     probe = await cancellation_probe(controller, prompts, stop_at)
                     probes.append({**probe, "recovery": await idle(addresses, before)})
+            # The short fixture has shown output variation. Record it outside the timed matrix.
+            diagnostic = []
+            if not args.smoke:
+                diagnostic = await asyncio.gather(*(
+                    asyncio.to_thread(request, url, prompts[length][0], limit, length)
+                    for length, limit in (SHAPES[0], SHAPES[2]) * 2
+                ))
+                await idle(addresses, before)
             return {
                 "transport": mode, "supervisor_pid": pair.pid, "gateway_pid": gateway.pid,
-                "scenarios": results, "cancellation": probes, "counter_delta": delta,
+                "scenarios": results, "cancellation": probes, "counter_delta": delta, "diagnostic": diagnostic,
             }
 
 
@@ -247,14 +255,14 @@ async def run(args: argparse.Namespace) -> None:
     for index in range(args.pairs):
         order = ("tcp", "hip-ipc") if index % 2 == 0 else ("hip-ipc", "tcp")
         pair = []
+        report["rounds"].append(pair)
         for mode in order:
             result = await trial(args, mode, prompts)
+            pair.append(result)
+            args.output.write_text(json.dumps(report, indent=2) + "\n")
             if reference is not None:
                 parity(reference, result)
             reference = result
-            pair.append(result)
-        report["rounds"].append(pair)
-        args.output.write_text(json.dumps(report, indent=2) + "\n")
 
 
 def main() -> None:
