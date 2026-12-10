@@ -3,7 +3,7 @@ from dataclasses import dataclass
 from typing import Literal
 
 import torch
-from transformers import DynamicCache, Qwen2ForCausalLM
+from transformers import Cache, DynamicCache, Qwen2ForCausalLM
 
 
 FinishReason = Literal["stop", "length"]
@@ -36,7 +36,7 @@ def validate_request(
 def forward_step(
     model: Qwen2ForCausalLM,
     input_ids: torch.Tensor,
-    cache: DynamicCache,
+    cache: Cache,
     start: int,
 ) -> tuple[torch.Tensor, torch.Tensor]:
     end = start + input_ids.shape[1]
@@ -56,7 +56,7 @@ def forward_step(
 
 @torch.inference_mode()
 def append_prefill_chunk(
-    model: Qwen2ForCausalLM, input_ids: torch.Tensor, cache: DynamicCache, start: int
+    model: Qwen2ForCausalLM, input_ids: torch.Tensor, cache: Cache, start: int
 ) -> None:
     """Append a non-final prompt slice without projecting or sampling logits."""
     end = start + input_ids.shape[1]

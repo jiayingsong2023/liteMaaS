@@ -9,6 +9,8 @@ import grpc
 import torch
 from transformers import DynamicCache
 
+from ..paged_cache import PagedCache
+
 from ..cache import CacheRef
 from ..executor import CapacityError, RuntimeStats
 from . import runtime_pb2 as pb
@@ -230,10 +232,16 @@ class TransferService(rpc.KVTransferServicer):
             try:
                 async with asyncio.timeout_at(attempt.deadline):
                     cache = await e.gpu(lambda: e.engine.export_cache(attempt.local_id))
+
+                    async def stage_paged(layer: int, kind: int, head: int, start: int, stop: int) -> torch.Tensor:
+                        assert isinstance(cache, PagedCache)
+                        return await e.gpu(lambda: cache.read_slice(layer, kind, head, start, stop).to("cpu"))
+
+                    assert isinstance(cache, (DynamicCache, PagedCache))
                     _, writer = await asyncio.open_connection(host, port)
                     nbytes = await write_cache(
                         writer, cache, request.transfer_id, request.secret, self.layout,
-                        stage=stage,
+                        stage=stage, stage_paged=stage_paged,
                     )
                     writer.write_eof()
                     await writer.drain()
@@ -254,7 +262,7 @@ class TransferService(rpc.KVTransferServicer):
         e = self.executor
         assert item.cache is not None
         cache = item.cache
-        if e.device.type != "cpu":
+        if e.device.type != "cpu" and not e.engine.paged_kv:
             device_cache = DynamicCache()
             for index, layer in enumerate(cache.layers):
                 device_cache.update(layer.keys.to(e.device), layer.values.to(e.device), index)

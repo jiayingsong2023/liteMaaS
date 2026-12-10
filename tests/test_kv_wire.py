@@ -7,6 +7,7 @@ import pytest
 import torch
 from transformers import DynamicCache
 
+from mini_pd_engine.paged_cache import BlockPool, PagedCache
 from mini_pd_engine.remote.kv_wire import (
     CHUNK_BYTES,
     KVLayout,
@@ -77,6 +78,47 @@ def test_tcp_roundtrip_with_strided_and_multichunk_tensors(dtype: torch.dtype) -
 
 def test_crc32c_standard_vector() -> None:
     assert crc32c(b"123456789") == 0xE3069283
+
+
+def test_paged_source_matches_canonical_wire_bytes_across_fragmented_pages() -> None:
+    class Capture:
+        def __init__(self) -> None:
+            self.data = bytearray()
+
+        def write(self, data: bytes) -> None:
+            self.data.extend(data)
+
+        async def drain(self) -> None:
+            pass
+
+    async def run() -> None:
+        layout = KVLayout(2, 2, 32, torch.bfloat16)
+        length = 1025
+        pool = BlockPool(
+            capacity=37, block_size=31, num_layers=2, num_kv_heads=2,
+            head_dim=32, dtype=layout.dtype, device=torch.device("cpu"),
+        )
+        first, spacer = PagedCache(pool, 93), PagedCache(pool, 62)
+        first.close()
+        paged = PagedCache(pool, length)
+        assert paged.block_table[:2] == (5, 6)
+        assert paged.block_table[-2:] == (0, 1)
+        dense = cache_with(layout, length)
+        for index, layer in enumerate(dense.layers):
+            paged.append_layer(index, layer.keys, layer.values)
+
+        dense_wire, paged_wire = Capture(), Capture()
+        dense_bytes = await write_cache(cast(asyncio.StreamWriter, dense_wire), dense, "transfer", "secret",
+                                        layout)
+        paged_bytes = await write_cache(cast(asyncio.StreamWriter, paged_wire), paged, "transfer", "secret",
+                                        layout)
+        assert paged_bytes == dense_bytes == layout.payload_bytes(length)
+        assert paged_wire.data == dense_wire.data
+        paged.close()
+        spacer.close()
+        assert pool.free_blocks == pool.capacity
+
+    asyncio.run(run())
 
 
 def encoded_example() -> tuple[bytes, bytes, bytes, bytes]:

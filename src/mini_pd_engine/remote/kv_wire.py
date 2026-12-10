@@ -18,6 +18,8 @@ import torch
 from transformers import DynamicCache
 from transformers.cache_utils import DynamicLayer
 
+from ..paged_cache import PagedCache
+
 
 CHUNK_BYTES = 64 * 1024
 MAX_PAYLOAD_BYTES = 2 * 1024**3
@@ -30,6 +32,7 @@ _MANIFEST = struct.Struct("!4sBHHHIIIIQ")
 _FRAME = struct.Struct("!IQII")  # monotonically increasing index, offset, size, CRC32C
 _DTYPE_TAGS = {torch.float16: 1, torch.bfloat16: 2, torch.float32: 3}
 Stage = Callable[[torch.Tensor], Awaitable[torch.Tensor]]
+StagePaged = Callable[[int, int, int, int, int], Awaitable[torch.Tensor]]
 
 
 def _crc_table() -> tuple[int, ...]:
@@ -111,21 +114,30 @@ async def read_header(reader: asyncio.StreamReader) -> tuple[str, str]:
 
 async def write_cache(
     writer: asyncio.StreamWriter,
-    cache: DynamicCache,
+    cache: DynamicCache | PagedCache,
     transfer_id: str,
     secret: str,
     layout: KVLayout,
     *,
     stage: Stage | None = None,
+    stage_paged: StagePaged | None = None,
 ) -> int:
     if len(cache.layers) != layout.layers:
         raise ValueError("KV layer count mismatch")
     prompt_len = cache.get_seq_length()
     manifest = layout.manifest(prompt_len)
     shape = (1, layout.kv_heads, prompt_len, layout.head_dim)
+    if isinstance(cache, PagedCache):
+        pool = cache.pool
+        if (pool.num_kv_heads, pool.head_dim, pool.dtype) != (layout.kv_heads, layout.head_dim, layout.dtype):
+            raise ValueError("KV block pool layout mismatch")
+        if pool.device.type != "cpu" and stage_paged is None:
+            raise ValueError("GPU KV transfer requires an executor-owned page staging callback")
     for layer in cache.layers:
         if layer.is_sliding or layer.get_seq_length() != prompt_len:
             raise ValueError("TCP v1 requires complete, zero-origin KV layers")
+        if isinstance(cache, PagedCache):
+            continue
         for tensor in (layer.keys, layer.values):
             if tensor is None or tuple(tensor.shape) != shape or tensor.dtype != layout.dtype:
                 raise ValueError("KV tensor shape or dtype mismatch")
@@ -135,12 +147,19 @@ async def write_cache(
     writer.write(_credentials(transfer_id, secret) + manifest)
     digest = hashlib.sha256(manifest)
     index = offset = 0
-    for layer in cache.layers:
-        for tensor in (layer.keys, layer.values):
+    for layer_idx, layer in enumerate(cache.layers):
+        for kind, tensor in enumerate((layer.keys, layer.values)):
             for head, start, stop in layout.slices(prompt_len):
-                piece = tensor[:, head : head + 1, start:stop, :]
-                cpu = await stage(piece) if stage is not None else piece
-                if cpu.device.type != "cpu" or cpu.shape != piece.shape or cpu.dtype != layout.dtype:
+                if isinstance(cache, PagedCache):
+                    indices = (layer_idx, kind, head, start, stop)
+                    cpu = (cache.read_slice(*indices) if stage_paged is None
+                           else await stage_paged(*indices))
+                else:
+                    assert tensor is not None
+                    piece = tensor[:, head : head + 1, start:stop, :]
+                    cpu = await stage(piece) if stage is not None else piece
+                if (cpu.device.type != "cpu" or cpu.shape != (1, 1, stop - start, layout.head_dim)
+                        or cpu.dtype != layout.dtype):
                     raise ValueError("staging returned a mismatched tensor")
                 # A singleton last dimension can be contiguous with a non-unit
                 # stride. A same-width integer view also preserves NaNs and BF16.

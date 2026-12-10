@@ -178,12 +178,13 @@ class Gateway:
 
 class Local:
     def __init__(self, model_dir: str | None, device: str, budget: int, *,
-                 prefill_chunk_tokens: int | None, token_budget: int | None) -> None:
+                 prefill_chunk_tokens: int | None, token_budget: int | None, kv_block_size: int | None) -> None:
         start = perf_counter_ns()
         self.model, self.tokenizer = load_model(model_dir, device)
         self.executor = SharedExecutor(
             self.model, cache_budget_bytes=budget,
             prefill_chunk_tokens=prefill_chunk_tokens, token_budget=token_budget,
+            kv_block_size=kv_block_size,
         )
         self.load_ns = perf_counter_ns() - start
 
@@ -397,9 +398,12 @@ def main() -> None:
     parser.add_argument("--source-commit", help="Git commit of the runner checkout when Git is unavailable")
     parser.add_argument("--prefill-chunk-tokens", type=int)
     parser.add_argument("--token-budget", type=int)
+    parser.add_argument("--kv-block-size", type=int)
     args = parser.parse_args()
     if min(args.rounds, args.requests_per_slot) < 1:
         parser.error("rounds and requests per slot must be positive")
+    if args.kv_block_size is not None and not 1 <= args.kv_block_size <= CONTEXT:
+        parser.error("KV block size must be within the context limit")
     source_commit = args.source_commit
     if source_commit is None:
         source_commit = subprocess.check_output(["git", "rev-parse", "HEAD"], text=True).strip()
@@ -407,16 +411,21 @@ def main() -> None:
     budget = 128 * 1024**2
     backend: Local | Gateway = (
         Local(args.model_dir, args.device, budget,
-              prefill_chunk_tokens=args.prefill_chunk_tokens, token_budget=args.token_budget)
+              prefill_chunk_tokens=args.prefill_chunk_tokens, token_budget=args.token_budget,
+              kv_block_size=args.kv_block_size)
         if args.backend == "local" else Gateway(args.endpoint)
     )
     if isinstance(backend, Local):
         prefill_limit = backend.executor.prefill_chunk_limit
         decode_limit = backend.executor.decode_burst_limit
+        block_size = backend.executor.kv_block_size
     else:
         observed = backend.stats()
         prefill_limit = observed.get("prefill_chunk_limit") or None
         decode_limit = observed.get("decode_burst_limit") or None
+        block_size = observed.get("kv_block_size")
+        if args.kv_block_size is not None and block_size != args.kv_block_size:
+            parser.error(f"Gateway Executor reports KV block size {block_size}")
         if args.prefill_chunk_tokens is not None or args.token_budget is not None:
             expected_prefill_limit = min(
                 limit for limit in (CONTEXT, args.prefill_chunk_tokens, args.token_budget) if limit is not None
@@ -445,6 +454,7 @@ def main() -> None:
             "requests_per_slot": args.requests_per_slot, "max_model_len": CONTEXT,
             "max_active_requests": 4, "decode_burst_limit": decode_limit,
             "prefill_chunk_limit": prefill_limit, "cache_budget_bytes": budget,
+            "kv_block_size": block_size or None,
             "vram_sample_interval_ms": SAMPLE_SECONDS * 1000, "vram_path": str(args.vram_file) if args.vram_file else None,
         },
         "prompts": {str(n): {"text": prompt, "input_ids": ids} for n, (prompt, ids) in prompts.items()},

@@ -30,6 +30,8 @@ message Descriptor {
   uint64 prefill_chunks = 17;
   uint32 prefill_chunk_limit = 18;
   uint32 decode_burst_limit = 19;
+  uint32 kv_block_size = 20;
+  uint32 free_kv_blocks = 21;
 }
 message AttemptKey {
   uint32 protocol_version = 1;

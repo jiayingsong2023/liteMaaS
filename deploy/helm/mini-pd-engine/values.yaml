@@ -10,6 +10,7 @@ executor:
   kvMiB: 128
   prefillChunkTokens: null
   tokenBudget: null
+  kvBlockSize: null
   gpu:
     enabled: true
     resourceName: amd.com/gpu

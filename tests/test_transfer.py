@@ -16,6 +16,7 @@ from transformers.modeling_outputs import CausalLMOutputWithPast
 
 from mini_pd_engine.engine import generate
 from mini_pd_engine.executor import CapacityError
+from mini_pd_engine.paged_cache import PagedCache
 from mini_pd_engine.remote import runtime_pb2 as pb
 from mini_pd_engine.remote.distributed import DeviceBudget, DistributedController
 from mini_pd_engine.remote.runtime_pb2_grpc import ExecutorStub, KVTransferStub
@@ -80,6 +81,8 @@ async def endpoints(
     target_model: Qwen2ForCausalLM,
     budget: DeviceBudget,
     eos_ids: tuple[int, ...] = (),
+    *,
+    block_sizes: tuple[int | None, int | None] = (None, None),
 ) -> AsyncIterator[tuple[str, str, ExecutorStub, ExecutorStub, KVTransferStub]]:
     async with AsyncExitStack() as stack:
         source = await stack.enter_async_context(serve(
@@ -87,12 +90,14 @@ async def endpoints(
             model_revision="test", role="prefill", executor_id="p",
             data_address="127.0.0.1:0", cache_budget_bytes=budget.prefill_kv_bytes,
             staging_limit_bytes=budget.staging_bytes,
+            kv_block_size=block_sizes[0],
         ))
         target = await stack.enter_async_context(serve(
             "127.0.0.1:0", lambda: (target_model, eos_ids),
             model_revision="test", role="decode", executor_id="d",
             data_address="127.0.0.1:0", cache_budget_bytes=budget.decode_kv_bytes,
             staging_limit_bytes=budget.staging_bytes,
+            kv_block_size=block_sizes[1],
         ))
         source_channel = await stack.enter_async_context(grpc.aio.insecure_channel(source.address))
         target_channel = await stack.enter_async_context(grpc.aio.insecure_channel(target.address))
@@ -109,7 +114,46 @@ async def generate_remote(
     ]
 
 
-def test_commit_ack_loss_recovers_target_handle_and_decodes_once() -> None:
+def test_failed_paged_commit_releases_partial_pages_and_allows_retry(monkeypatch: pytest.MonkeyPatch) -> None:
+    append = PagedCache.append_layer
+
+    def fail_after_copy(cache: PagedCache, layer: int, keys: torch.Tensor, values: torch.Tensor) -> None:
+        append(cache, layer, keys, values)
+        raise RuntimeError("injected destination page write failure")
+
+    async def run() -> None:
+        source_model, target_model = tiny_model(), tiny_model()
+        budget = budget_for()
+        async with endpoints(source_model, target_model, budget, block_sizes=(2, 3)) as pair:
+            p_addr, d_addr, source, target, _ = pair
+            start_p, start_d = await await_idle(source, target)
+            async with DistributedController(p_addr, d_addr, budget=budget) as controller:
+                with monkeypatch.context() as failure:
+                    failure.setattr(PagedCache, "append_layer", fail_after_copy)
+                    with pytest.raises(grpc.aio.AioRpcError) as error:
+                        await generate_remote(controller)
+                    assert error.value.code() == grpc.StatusCode.FAILED_PRECONDITION
+                end_p, end_d = await await_idle(source, target)
+                assert (end_p.free_kv_blocks, end_d.free_kv_blocks) == (
+                    start_p.free_kv_blocks, start_d.free_kv_blocks,
+                )
+                assert end_d.decode_steps == 0
+                events = await generate_remote(controller)
+                expected = generate(source_model, torch.tensor([PROMPT]), max_new_tokens=OUTPUT_LIMIT,
+                                    eos_token_ids=())
+                assert tuple(event.token_id for event in events) == expected.token_ids
+                end_p, end_d = await await_idle(source, target)
+                assert (end_p.free_kv_blocks, end_d.free_kv_blocks) == (
+                    start_p.free_kv_blocks, start_d.free_kv_blocks,
+                )
+
+    asyncio.run(run())
+
+
+@pytest.mark.parametrize("block_sizes", [(None, None), (2, 3), (None, 2), (2, None)])
+def test_commit_ack_loss_recovers_target_handle_and_decodes_once(
+    block_sizes: tuple[int | None, int | None],
+) -> None:
     source_model, target_model = tiny_model(), tiny_model()
     reference_logits: list[torch.Tensor] = []
 
@@ -135,7 +179,7 @@ def test_commit_ack_loss_recovers_target_handle_and_decodes_once() -> None:
 
     async def scenario() -> None:
         budget = budget_for()
-        async with endpoints(source_model, target_model, budget) as pair:
+        async with endpoints(source_model, target_model, budget, block_sizes=block_sizes) as pair:
             p_addr, d_addr, source, target, target_kv = pair
             commits: list[tuple[pb.CommitImportRequest, pb.TransferStatus]] = []
 
@@ -180,6 +224,11 @@ def test_commit_ack_loss_recovers_target_handle_and_decodes_once() -> None:
             assert (p_desc.prefill_steps, p_desc.decode_steps) == (1, 0)
             assert (d_desc.prefill_steps, d_desc.decode_steps) == (0, 3)
             assert p_desc.network_kv_bytes == d_desc.network_kv_bytes == PAYLOAD_BYTES
+            for desc, width, quota in zip(
+                (p_desc, d_desc), block_sizes, (budget.prefill_kv_bytes, budget.decode_kv_bytes), strict=True,
+            ):
+                assert desc.kv_block_size == (width or 0)
+                assert desc.free_kv_blocks == (quota // (BYTES_PER_TOKEN * width) if width else 0)
 
         async with endpoints(source_model, target_model, budget) as restarted:
             _, _, _, new_target, _ = restarted

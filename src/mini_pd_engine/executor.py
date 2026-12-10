@@ -5,10 +5,11 @@ from threading import get_ident
 from uuid import uuid4
 
 import torch
-from transformers import DynamicCache, Qwen2ForCausalLM
+from transformers import Cache, DynamicCache, Qwen2ForCausalLM
 
 from .cache import CacheManager, CacheRef
 from .engine import FinishReason, LogitsCallback, append_prefill_chunk, forward_step, validate_request
+from .paged_cache import BlockPool, PagedCache
 
 
 class CapacityError(RuntimeError):
@@ -33,6 +34,7 @@ class RuntimeStats:
     reserved_kv_bytes: int
     network_kv_bytes: int
     prefill_chunks: int = 0
+    free_kv_blocks: int = 0
 
 
 @dataclass(frozen=True)
@@ -79,6 +81,7 @@ class SharedExecutor:
         prefill_only: bool = False,
         prefill_chunk_tokens: int | None = None,
         token_budget: int | None = None,
+        kv_block_size: int | None = None,
     ) -> None:
         if min(max_active_requests, max_decode_burst, max_model_len) < 1:
             raise ValueError("queue, scheduling and context limits must be positive")
@@ -96,6 +99,12 @@ class SharedExecutor:
         self._max_active_requests = max_active_requests
         self._max_decode_burst = max_decode_burst
         self._max_model_len = min(max_model_len, config.max_position_embeddings)
+        if kv_block_size is not None:
+            if not 1 <= kv_block_size <= self._max_model_len:
+                raise ValueError("kv_block_size must be within the context limit")
+            if any(layer != "full_attention" for layer in config.layer_types):
+                raise ValueError("paged KV requires full-attention layers")
+        self._kv_block_size = kv_block_size or 1
         if prefill_chunk_tokens is not None and prefill_chunk_tokens < 1:
             raise ValueError("prefill_chunk_tokens must be positive")
         if token_budget is not None and token_budget < 1:
@@ -108,9 +117,19 @@ class SharedExecutor:
             self._max_decode_burst = min(max_decode_burst, token_budget)
         self._budget = cache_budget_bytes
         if self._budget is None:
-            self._budget = max_active_requests * self._max_model_len * self._bytes_per_token
+            self._budget = max_active_requests * self._reservation_bytes(self._max_model_len)
         if self._budget < 1:
             raise ValueError("cache_budget_bytes must be positive")
+        self._pool: BlockPool | None = None
+        if kv_block_size is not None:
+            block_bytes = kv_block_size * self._bytes_per_token
+            if self._budget < block_bytes:
+                raise ValueError("KV budget is smaller than one block")
+            self._pool = BlockPool(
+                capacity=self._budget // block_bytes, block_size=kv_block_size,
+                num_layers=config.num_hidden_layers, num_kv_heads=config.num_key_value_heads,
+                head_dim=head_dim, dtype=parameter.dtype, device=parameter.device,
+            )
 
         self._eager_first_token = eager_first_token
         self._prefill_only = prefill_only
@@ -146,6 +165,23 @@ class SharedExecutor:
     def kv_layout(self) -> KVLayout:
         return self._kv_layout
 
+    @property
+    def free_kv_blocks(self) -> int | None:
+        self._require_owner()
+        return None if self._pool is None else self._pool.free_blocks
+
+    @property
+    def paged_kv(self) -> bool:
+        return self._pool is not None
+
+    @property
+    def kv_block_size(self) -> int:
+        return 0 if self._pool is None else self._pool.block_size
+
+    def _reservation_bytes(self, tokens: int) -> int:
+        size = self._kv_block_size
+        return ((tokens + size - 1) // size) * size * self._bytes_per_token
+
     def _check_capacity(self, requested_bytes: int) -> None:
         if len(self._requests) + len(self._pending_imports) >= self._max_active_requests:
             raise CapacityError("the active request limit has been reached")
@@ -159,7 +195,7 @@ class SharedExecutor:
             raise ValueError("an import requires a non-empty prompt and at least two output tokens")
         if prompt_len + max_new_tokens > self._max_model_len:
             raise ValueError("prompt plus output limit exceeds the model context budget")
-        reserved_bytes = (prompt_len + max_new_tokens) * self._bytes_per_token
+        reserved_bytes = self._reservation_bytes(prompt_len + max_new_tokens)
         self._check_capacity(reserved_bytes)
         reservation_id = uuid4().hex
         self._pending_imports[reservation_id] = _ImportReservation(
@@ -194,9 +230,11 @@ class SharedExecutor:
         layout = self._kv_layout
         shape = (1, layout.num_key_value_heads, reservation.prompt_len, layout.head_dim)
         device = self._model.device
+        allowed_devices = {device} if self._pool is None else {device, torch.device("cpu")}
         if (not isinstance(cache, DynamicCache) or len(cache.layers) != layout.num_layers
+                or any(layer.is_sliding for layer in cache.layers)
                 or any(tensor is None or tensor.shape != shape or tensor.dtype != layout.dtype
-                       or tensor.device != device
+                       or tensor.device not in allowed_devices
                        for layer in cache.layers for tensor in (layer.keys, layer.values))):
             raise ValueError("imported cache does not match the reservation or executor KV layout")
 
@@ -211,7 +249,17 @@ class SharedExecutor:
             parked=True,
             tokens=[first_token_id],
         )
-        source = self._cache.store(reservation_id, uuid4().hex, cache)
+        installed: Cache = cache
+        if self._pool is not None:
+            paged = PagedCache(self._pool, reservation.prompt_len + reservation.max_new_tokens)
+            try:
+                for index, layer in enumerate(cache.layers):
+                    paged.append_layer(index, layer.keys, layer.values)
+            except BaseException:
+                paged.close()
+                raise
+            installed = paged
+        source = self._cache.store(reservation_id, uuid4().hex, installed)
         try:
             destination = self._cache.handoff(source, transfer_id=reservation_id)
         except BaseException:
@@ -222,7 +270,7 @@ class SharedExecutor:
         del self._pending_imports[reservation_id]
         return destination
 
-    def export_cache(self, request_id: str) -> DynamicCache:
+    def export_cache(self, request_id: str) -> Cache:
         """Borrow a parked source allocation while its Decode task is suspended."""
         ref = self.parked_ref(request_id)
         return self._cache.get(ref, owner=ref.owner)
@@ -243,7 +291,7 @@ class SharedExecutor:
         validate_request(self._model, input_ids, max_new_tokens, self._max_model_len)
         if input_ids.device != self._model.device:
             raise ValueError("prompt and model must be on the same device")
-        reservation = (input_ids.shape[1] + max_new_tokens) * self._bytes_per_token
+        reservation = self._reservation_bytes(input_ids.shape[1] + max_new_tokens)
         self._check_capacity(reservation)
         request_id = uuid4().hex
         self._requests[request_id] = _Request(
@@ -300,6 +348,7 @@ class SharedExecutor:
             self._prefill_steps, self._decode_steps, self._handoffs,
             len(self._requests) + len(self._pending_imports), self._cache.active_count,
             self._reserved, network_kv_bytes=0, prefill_chunks=self._prefill_chunks,
+            free_kv_blocks=self.free_kv_blocks or 0,
         )
 
     def has_work(self) -> bool:
@@ -351,7 +400,10 @@ class SharedExecutor:
                 start = int(cache.get_seq_length())
             else:
                 if request.ref is None:
-                    cache = DynamicCache(config=self._model.config)
+                    cache = (
+                        DynamicCache(config=self._model.config) if self._pool is None
+                        else PagedCache(self._pool, request.input_ids.shape[1] + request.max_new_tokens)
+                    )
                     request.ref = self._cache.store(request_id, uuid4().hex, cache)
                 else:
                     cache = self._cache.get(request.ref, owner="prefill")

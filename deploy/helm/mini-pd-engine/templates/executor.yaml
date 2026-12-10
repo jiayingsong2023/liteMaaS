@@ -61,6 +61,10 @@ spec:
             - --token-budget
             - {{ .Values.executor.tokenBudget | quote }}
             {{- end }}
+            {{- if ne .Values.executor.kvBlockSize nil }}
+            - --kv-block-size
+            - {{ .Values.executor.kvBlockSize | quote }}
+            {{- end }}
           env:
             - name: MINI_PD_MODEL_REVISION
               value: {{ .Values.model.revision | quote }}

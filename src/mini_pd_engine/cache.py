@@ -5,7 +5,9 @@ from threading import Lock
 from typing import Literal
 from uuid import uuid4
 
-from transformers import DynamicCache
+from transformers import Cache
+
+from .paged_cache import PagedCache
 
 
 @dataclass(frozen=True, slots=True)
@@ -24,7 +26,7 @@ class CacheRef:
 @dataclass(slots=True)
 class _Allocation:
     ref: CacheRef
-    cache: DynamicCache
+    cache: Cache
     transfer_id: str | None = None
 
 
@@ -53,7 +55,7 @@ class CacheManager:
         with self._lock:
             return len(self._entries)
 
-    def store(self, request_id: str, attempt_id: str, cache: DynamicCache) -> CacheRef:
+    def store(self, request_id: str, attempt_id: str, cache: Cache) -> CacheRef:
         ref = CacheRef(
             request_id, attempt_id, uuid4().hex, self._executor_id, self._epoch, "prefill", 0
         )
@@ -61,7 +63,7 @@ class CacheManager:
             self._entries[ref.cache_id] = _Allocation(ref, cache)
         return ref
 
-    def get(self, ref: CacheRef, *, owner: str) -> DynamicCache:
+    def get(self, ref: CacheRef, *, owner: str) -> Cache:
         with self._lock:
             entry = self._check(ref)
             if entry.ref.owner != owner:
@@ -90,6 +92,8 @@ class CacheManager:
     def release(self, ref: CacheRef) -> None:
         with self._lock:
             entry = self._check(ref)
+            if isinstance(entry.cache, PagedCache):
+                entry.cache.close()
             del self._entries[ref.cache_id]
             if entry.transfer_id is not None:
                 del self._transfers[entry.transfer_id]
