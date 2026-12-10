@@ -115,3 +115,39 @@ On 2026-12-10, the pinned BF16 Qwen2.5-0.5B-Instruct snapshot ran on Radeon 8060
 The attention adapter gathers contiguous tensors from the pages for each forward, so the gather cost grows with context length. TCP v1 exports only the real logical token bytes and receives the full checked payload into host staging before filling destination pages. These checks establish storage, transfer and output parity for the exercised workloads. They include single-run timing observations for reproducibility.
 
 [ROCm parity and TCP report](../benchmarks/results/2026-12-10/m7-paged/rocm.json) · [Paged benchmark smoke report](../benchmarks/results/2026-12-10/m7-paged/smoke.json)
+
+## Direct-page Decode on ROCm
+
+The first measurement profiled the M7 implementation before adding the kernel. Radeon 8060S ran one BF16 attention layer with 14 query heads, two KV heads and 64 channels per head. Each reported HIP-event median uses five rounds of 32 calls after warmup. Each length includes the newly appended token. These figures describe amortized one-layer operation time.
+
+| KV tokens | Tail tokens | Append µs | Gather µs | SDPA µs | Gather + SDPA µs |
+|---:|---:|---:|---:|---:|---:|
+| 1024 | 16 | 13.46 | 13.10 | 761.65 | 780.71 |
+| 1025 | 1 | 15.09 | 19.95 | 762.19 | 776.59 |
+| 3968 | 16 | 12.90 | 42.12 | 758.83 | 782.26 |
+| 3969 | 1 | 13.07 | 58.40 | 758.00 | 806.12 |
+
+Gather accounted for 1.7% to 7.2% of the joint timings. The direct path therefore replaces the attention operation as well as the explicit KV gather. The Triton kernel reads physical pages through the table, computes parallel FP32 softmax partials over token ranges, and merges them before returning BF16. The executor selects this path for Decode steps. Prefill uses the existing Qwen adapter.
+
+| KV tokens | Same-run gather + SDPA µs | Direct-page attention µs |
+|---:|---:|---:|
+| 1024 | 747.89 | 33.14 |
+| 1025 | 759.20 | 56.08 |
+| 3968 | 790.05 | 72.16 |
+| 3969 | 801.91 | 71.95 |
+
+The result is specific to the pinned PyTorch ROCm SDPA path and these synthetic single-layer inputs. The GPU tests compare fragmented pages and masked tails against an independent FP32 PyTorch reference and assert that the real executor goes through Prefill and then completes Decode without gathering. With pretrained BF16 Qwen, all four sampled prompts preserved greedy IDs and finish reasons. The largest raw-logit difference was 0.4375 and some logits exceeded the existing M1 tolerance. The runtime keeps the direct path opt-in for this reason.
+
+On the local closed-loop ROCm matrix, both modes passed all 24 scenarios. All 21 performance scenarios preserved exact greedy token IDs and finish reasons across the two modes. The direct kernel handled every Decode step of its matrix, and all rounds returned the 682 physical pages to the pool. Peak PyTorch allocated memory was 1.39 GiB in both runs. The examples below report actual model token timing.
+
+| Workload | P95 token ITL, gather / direct (ms) | Output tokens/s, gather / direct |
+|---|---:|---:|
+| 1024+128, concurrency 4 | 208.83 / 190.18 | 20.41 / 33.14 |
+| 3968+128, concurrency 2 | 172.91 / 123.52 | 4.72 / 5.15 |
+| Mixed, concurrency 4 | 428.78 / 385.37 | 10.53 / 12.52 |
+
+A two-executor ROCm loopback transferred 12 MiB of KV and completed 20 direct Decode steps on the destination, with zero destination Prefill steps. It matched the reference sequence and returned all pages on both sides. The tested gfx1151 kernel variants reported at most 42 vector registers and zero spills. The full locked suite passed 117 tests.
+
+[Pre-kernel gather baseline](../benchmarks/results/2026-12-10/direct-paged-decode/pre-kernel-gather.json) · [Paired layer profile](../benchmarks/results/2026-12-10/direct-paged-decode/micro.json) · [Pretrained logit comparison](../benchmarks/results/2026-12-10/direct-paged-decode/model.json)
+
+[Gather matrix](../benchmarks/results/2026-12-10/direct-paged-decode/matrix-gather.json) · [Direct matrix](../benchmarks/results/2026-12-10/direct-paged-decode/matrix-direct.json) · [ROCm loopback transfer](../benchmarks/results/2026-12-10/direct-paged-decode/tcp.json)

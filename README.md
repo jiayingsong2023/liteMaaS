@@ -170,6 +170,23 @@ Run the same command with the block-size option omitted for a contiguous compari
 
 [M7 verification and raw results](docs/verification.md#m7-paged-cache-verification)
 
+### Direct-page Decode on ROCm
+
+The opt-in `--paged-decode` flag enables the Triton kernel in the local CLI or in `mini-pd-remote serve`. Use 16-token pages with `--kv-block-size 16`. The kernel covers single-token, unpadded Qwen2 BF16 Decode with 64 channels per head and up to 4096 tokens. Prefill continues through the existing PyTorch attention adapter. Helm exposes the option as `executor.pagedDecode=true` on images with the kernel.
+
+```bash
+uv run --locked --offline python benchmarks/profile_paged_decode.py --direct --output /tmp/paged-decode-layer.json
+uv run --locked --offline python benchmarks/check_paged_decode.py \
+  --model-dir "$MODEL_DIR" --output /tmp/paged-decode-logits.json
+uv run --locked --offline python benchmarks/run_baseline.py local \
+  --model-dir "$MODEL_DIR" --prefill-chunk-tokens 512 --token-budget 512 \
+  --kv-block-size 16 --paged-decode --output /tmp/paged-decode-matrix.json
+```
+
+Omit `--direct` in the layer profiler or `--paged-decode` in the matrix runner to collect the reference path. The Gateway exports the selected mode and the number of tokens processed by the direct kernel. The full-model comparisons include a separate BF16 raw-logit tolerance report.
+
+[Direct-page Decode profiling and verification](docs/verification.md#direct-page-decode-on-rocm)
+
 ## Verify
 
 ```bash
