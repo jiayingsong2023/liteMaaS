@@ -123,6 +123,12 @@ async def verify(executor: str, endpoint: str, prompts: dict) -> dict:
         idle(after_overload)
         recovered = [event async for event in controller.generate(prompts["128"]["input_ids"], max_new_tokens=4)]
         assert len(recovered) == 4 and recovered[-1].finish_reason == "length"
+        near_tie = {}
+        for length in ("128", "512"):
+            events = [event async for event in controller.generate(prompts[length]["input_ids"], max_new_tokens=128)]
+            near_tie[length] = {
+                "token_ids": [event.token_id for event in events], "finish": events[-1].finish_reason,
+            }
         final = await describe()
         idle(final)
         return {
@@ -130,7 +136,8 @@ async def verify(executor: str, endpoint: str, prompts: dict) -> dict:
             "after_prefill_cancel": snapshot(after_prefill_cancel),
             "after_decode_cancel": snapshot(after_decode_cancel), "saturated": snapshot(saturated),
             "overload_http": denied, "after_overload": snapshot(after_overload),
-            "recovered_token_ids": [event.token_id for event in recovered], "final": snapshot(final),
+            "recovered_token_ids": [event.token_id for event in recovered],
+            "near_tie_live_tokens": near_tie, "final": snapshot(final),
         }
 
 
