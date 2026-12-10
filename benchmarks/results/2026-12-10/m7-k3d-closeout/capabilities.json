@@ -1,0 +1,35 @@
+{
+  "kfd_gpus": [
+    {
+      "kfd_node": 1,
+      "gpu_id": 15552,
+      "gfx_target_version": "110501"
+    }
+  ],
+  "drm_render_nodes": [
+    "renderD128"
+  ],
+  "rdma_links": [],
+  "hip_ipc_same_gpu_host": {
+    "status_code": 0,
+    "result": {
+      "passed": true,
+      "exported": true,
+      "importer_closed": true,
+      "observed": 42,
+      "freed": true
+    },
+    "errors": ""
+  },
+  "hip_ipc_same_gpu_executor_pod": {
+    "status_code": 0,
+    "result": {
+      "passed": true,
+      "exported": true,
+      "importer_closed": true,
+      "observed": 42,
+      "freed": true
+    },
+    "errors": ""
+  }
+}

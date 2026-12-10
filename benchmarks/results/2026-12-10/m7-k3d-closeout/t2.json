@@ -1,0 +1,38 @@
+{
+  "revision": "7ae557604adf67be50417f59c2c2f167def9a775",
+  "case": "1024+32/c1",
+  "same_device": true,
+  "source_payload_bytes": 12582912,
+  "destination_payload_bytes": 12582912,
+  "destination_prefill_steps": 0,
+  "destination_paged_decode_steps": 20,
+  "free_pages_after": [
+    682,
+    682
+  ],
+  "token_ids": [
+    16,
+    220,
+    17,
+    220,
+    18,
+    220,
+    19,
+    220,
+    20,
+    220,
+    21,
+    220,
+    22,
+    220,
+    23,
+    220,
+    24,
+    220,
+    16,
+    15,
+    151645
+  ],
+  "finish": "stop",
+  "independent_processes": true
+}

@@ -1,0 +1,38 @@
+{
+  "source_commit": "464e761da194b6199cc5fde7d1b38ebf79ac1fff",
+  "cluster": "mini-pd-m5-four",
+  "namespace": "mini-pd",
+  "device_pci": "0000:c4:00.0",
+  "runtime_base_images": [
+    "mini-pd-engine:m6-rocm",
+    "mini-pd-engine:m6-cpu"
+  ],
+  "executor_args": [
+    "--model-dir",
+    "/models/qwen",
+    "serve",
+    "--listen",
+    "0.0.0.0:50051",
+    "--allow-pod-ingress",
+    "--device",
+    "rocm",
+    "--kv-mib",
+    "128",
+    "--prefill-chunk-tokens",
+    "512",
+    "--token-budget",
+    "512"
+  ],
+  "components": {
+    "executor": {
+      "node": "k3d-mini-pd-m5-four-agent-0",
+      "image": "docker.io/library/mini-pd-engine:m7-rocm-464e761",
+      "image_id": "sha256:0a76c8f94cf7e2ff5bb0df88985d36090f0fde82b5a196d925000e7a1eb7f217"
+    },
+    "gateway": {
+      "node": "k3d-mini-pd-m5-four-agent-1",
+      "image": "docker.io/library/mini-pd-engine:m7-cpu-464e761",
+      "image_id": "sha256:6328e1fed43ff3391eb614b524ac56715fcde6bce5b4b97db1cb1a633e9e133d"
+    }
+  }
+}

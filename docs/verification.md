@@ -151,3 +151,39 @@ A two-executor ROCm loopback transferred 12 MiB of KV and completed 20 direct De
 [Pre-kernel gather baseline](../benchmarks/results/2026-12-10/direct-paged-decode/pre-kernel-gather.json) · [Paired layer profile](../benchmarks/results/2026-12-10/direct-paged-decode/micro.json) · [Pretrained logit comparison](../benchmarks/results/2026-12-10/direct-paged-decode/model.json)
 
 [Gather matrix](../benchmarks/results/2026-12-10/direct-paged-decode/matrix-gather.json) · [Direct matrix](../benchmarks/results/2026-12-10/direct-paged-decode/matrix-direct.json) · [ROCm loopback transfer](../benchmarks/results/2026-12-10/direct-paged-decode/tcp.json)
+
+## M7 K3d default paged Decode acceptance
+
+On 2026-12-10, Helm revision 5 deployed the paged-only runtime from `464e761` in the existing four-node lab. The GPU Executor and CPU Gateway ran on different nodes. The images were built by installing the committed project wheel over the M6 runtime images with the existing dependency lock. The running pod image IDs and Executor arguments were checked against the build. The chart left the page width at the binary default of 16 tokens and used the established 512-token Prefill chunk and token budget. HTTP JSON and SSE produced the same smoke response, and the paged Decode counter advanced.
+
+The closed-loop run passed all 24 scenarios, with 98 completed performance requests. The 3968+128 capacity probe admitted four requests and rejected four under the 128 MiB KV budget. The two out-of-context requests received HTTP 400 before model execution. All 2,504 Decode steps across the matrix used the paged kernel. The Executor returned all 682 physical pages after each round. Device-wide sampled VRAM peaked at 3.64 GiB.
+
+Fifteen of the 21 performance scenarios matched the archived M6 K3d run in visible output, finish reason, and token count. All six differing scenarios used 512-token prompts. The performance examples below use workloads with matching outputs across releases. The tests ran on different dates with the same four-node topology and workload settings.
+
+| K3d workload | M6 / M7 P95 visible text interval (ms) | M6 / M7 output tokens/s |
+|---|---:|---:|
+| 1024+128, concurrency 4 | 183.14 / 144.86 | 27.37 / 44.51 |
+| 3968+128, concurrency 2 | 218.31 / 164.79 | 5.57 / 5.98 |
+| Mixed, concurrency 4 | 353.88 / 318.58 | 14.72 / 19.78 |
+
+At 3.5 requests/s the open-loop run completed all 1,000 mixed requests, generated 5,972 tokens, and returned all 682 pages. P95 time to first visible text was 118.76 ms and P95 completion latency was 294.82 ms. The historical M6 run of this load reported P95 first visible text of 71.96 ms. This open-loop run measures completion and resource recovery at a fixed arrival rate. The closed-loop throughput figures use a separate workload.
+
+The live recovery probe cancelled a 3968-token request after allocating 256 pages during partial Prefill. It separately cancelled a stream after paged Decode began. Four parked requests then held all admission slots, and the fifth request received HTTP 429 from the Gateway. The next request completed after the four slots were released. Each case returned all 682 pages and zero active requests, caches, and KV reservation bytes. The locked suite passed 120 tests.
+
+The live Executor selected space at step 21 for the 128-token prompt and EOS for the 512-token prompt. The archived M6 service selected space for both. An independent process on the host and a second independent process inside the running Executor Pod compared the same token histories. In those controlled runs, both paths selected EOS at step 21 for both prompts. All four free-running fixtures matched Hugging Face in token IDs and finish reasons. The long forced trace kept identical inputs through KV length 4095, with zero argmax disagreements across its 128 positions and a maximum absolute logit difference of 0.8125. Some logits still exceed the original M1 elementwise tolerance. The reports retain the observed logits, margins, and the live service token sequences so that placement-related variation remains visible.
+
+[Deployment](../benchmarks/results/2026-12-10/m7-k3d-closeout/deployment.json) · [Closed-loop matrix](../benchmarks/results/2026-12-10/m7-k3d-closeout/matrix.json) · [Open-loop stability](../benchmarks/results/2026-12-10/m7-k3d-closeout/soak.json) · [Cancellation and backpressure](../benchmarks/results/2026-12-10/m7-k3d-closeout/recovery.json)
+
+[Host numerical comparison](../benchmarks/results/2026-12-10/m7-k3d-closeout/numeric.json) · [Executor Pod numerical comparison](../benchmarks/results/2026-12-10/m7-k3d-closeout/numeric-pod.json)
+
+### M8 prerequisites by capability
+
+The current paged-only build passed T2 on the Radeon GPU using two independent Executor processes. The TCP transfer sent 12 MiB, the destination performed zero Prefill and 20 paged Decode steps, and each process returned 682 free pages. This closes the single-device data-plane check before attempting T3 on two GPUs. [Independent-process T2 trace](../benchmarks/results/2026-12-10/m7-k3d-closeout/t2.json)
+
+| Capability | Evidence and remaining prerequisite |
+|---|---|
+| Same-GPU HIP IPC | Passed on the host and between two processes inside one Executor Pod. The importer mapped the original allocation, updated it with a GPU kernel, synchronized and closed the mapping. The exporter observed 42 and freed the allocation after the importer exited. Tensor ownership integration and cross-Pod mapping remain separate experiments. |
+| Dual-GPU T3, P2P and multi-GPU TP | This host exposes one KFD GPU and one render node. Real peer access, device isolation, and multi-rank collectives require a second physical GPU and a suitable peer topology. |
+| RDMA | Host RDMA link enumeration returned an empty list. Transfer and bandwidth validation require RDMA-capable endpoints. |
+
+[Host and Pod capability probe results](../benchmarks/results/2026-12-10/m7-k3d-closeout/capabilities.json)

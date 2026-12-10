@@ -177,7 +177,7 @@ Decode reads the page table directly. The ROCm runtime uses the Triton kernel fo
 ```bash
 uv run --locked --offline python benchmarks/profile_paged_decode.py --direct --output /tmp/paged-decode-layer.json
 uv run --locked --offline python benchmarks/check_paged_decode.py \
-  --model-dir "$MODEL_DIR" --output /tmp/paged-decode-logits.json
+  --model-dir "$MODEL_DIR" --forced --output /tmp/paged-decode-logits.json
 uv run --locked --offline python benchmarks/run_baseline.py local \
   --model-dir "$MODEL_DIR" --prefill-chunk-tokens 512 --token-budget 512 \
   --output /tmp/paged-decode-matrix.json
@@ -185,7 +185,7 @@ uv run --locked --offline python benchmarks/run_baseline.py local \
 
 The layer profiler times gather and SDPA separately, and the model checker compares greedy IDs and raw logits against Hugging Face. The Gateway exposes the number of paged Decode steps. See the verification report for the measured BF16 logit drift.
 
-[Direct-page Decode profiling and verification](docs/verification.md#direct-page-decode-on-rocm)
+[Direct-page Decode profiling](docs/verification.md#direct-page-decode-on-rocm) · [K3d deployment acceptance](docs/verification.md#m7-k3d-default-paged-decode-acceptance)
 
 ## Verify
 
