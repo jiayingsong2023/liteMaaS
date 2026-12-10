@@ -14,8 +14,9 @@ import grpc
 import torch
 from transformers import Qwen2ForCausalLM
 
-from ..executor import CapacityError, RuntimeStats, SharedExecutor, TokenEvent
+from ..executor import CapacityError, KVLayout, RuntimeStats, SharedExecutor, TokenEvent
 from ..paged_cache import DEFAULT_BLOCK_SIZE
+from .ipc import ResidentSlabs
 from . import VERSION
 from . import runtime_pb2 as pb
 from . import runtime_pb2_grpc as rpc
@@ -49,6 +50,7 @@ class ExecutorService(rpc.ExecutorServicer):
         staging_limit_bytes: int = 64 * 1024 * 1024,
         prefill_chunk_tokens: int | None = None, token_budget: int | None = None,
         kv_block_size: int = DEFAULT_BLOCK_SIZE,
+        kv_transport: str = "tcp",
     ) -> None:
         if output_queue_size < 1:
             raise ValueError("output queue size must be positive")
@@ -56,6 +58,8 @@ class ExecutorService(rpc.ExecutorServicer):
             raise ValueError("invalid executor descriptor")
         if role != "hybrid" and cache_budget_bytes is None:
             raise ValueError("distributed executors require an explicit KV budget")
+        if kv_transport not in {"tcp", "hip-ipc"} or (kv_transport == "hip-ipc" and role == "hybrid"):
+            raise ValueError("HIP IPC requires split loopback executors")
         self.role = role
         self.executor_id = executor_id
         self.cache_budget_bytes = cache_budget_bytes
@@ -63,6 +67,9 @@ class ExecutorService(rpc.ExecutorServicer):
         self.prefill_chunk_tokens = prefill_chunk_tokens
         self.token_budget = token_budget
         self.kv_block_size = kv_block_size
+        self.kv_transport = kv_transport
+        self.slabs: ResidentSlabs | None = None
+        self.ipc_imports = 0
         self.network_bytes = 0
         self.loader = loader
         self.model_revision = model_revision
@@ -83,10 +90,18 @@ class ExecutorService(rpc.ExecutorServicer):
         model, self.eos = self.loader()
         self.device = model.device
         self.vocab_size = model.config.vocab_size
+        if self.kv_transport == "hip-ipc":
+            assert self.cache_budget_bytes is not None
+            self.slabs = ResidentSlabs(
+                KVLayout.from_model(model), self.kv_block_size, self.device, self.cache_budget_bytes,
+            )
+        source = self.slabs if self.role == "prefill" else None
         self.engine = SharedExecutor(
             model, cache_budget_bytes=self.cache_budget_bytes, prefill_only=self.role == "prefill",
             prefill_chunk_tokens=self.prefill_chunk_tokens, token_budget=self.token_budget,
             kv_block_size=self.kv_block_size,
+            prefill_cache_factory=source.prefill if source is not None else None,
+            externally_held_bytes=self.slabs.externally_held_bytes if self.slabs is not None else None,
         )
         self.stats = self.engine.stats()
         layout = self.engine.kv_layout
@@ -101,14 +116,13 @@ class ExecutorService(rpc.ExecutorServicer):
         await self.gpu(self._load)
         self.pump = asyncio.create_task(self._pump())
 
-    async def close(self) -> None:
+    async def close_requests(self) -> None:
         if self.pump is not None:
             self.pump.cancel()
             await asyncio.gather(self.pump, return_exceptions=True)
             async with self.lock:
                 for attempt in tuple(self.by_local.values()):
                     await self._cancel(attempt, Failure(grpc.StatusCode.UNAVAILABLE, "executor stopped"))
-        await asyncio.to_thread(self.worker.shutdown)
 
     @staticmethod
     async def _version(version: int, context: grpc.aio.ServicerContext) -> None:
@@ -131,6 +145,11 @@ class ExecutorService(rpc.ExecutorServicer):
             staging_limit_bytes=self.staging_limit_bytes, physical_device_id=self.physical_device_id,
             kv_bytes_per_token=self.engine.kv_bytes_per_token,
             kv_block_size=self.engine.kv_block_size,
+            kv_transport=self.kv_transport if self.role != "hybrid" else "",
+            active_ipc_slabs=len(self.slabs.leases) if self.slabs is not None else 0,
+            ipc_slab_bytes=self.slabs.bytes if self.slabs is not None else 0,
+            ipc_imports=self.ipc_imports,
+            ipc_poisoned=self.slabs.poisoned if self.slabs is not None else False,
             paged_decode_enabled=True,
             prefill_chunk_limit=self.engine.prefill_chunk_limit, decode_burst_limit=self.engine.decode_burst_limit,
             **asdict(replace(self.stats, network_kv_bytes=self.network_bytes)),
@@ -358,6 +377,7 @@ async def serve(
     prefill_chunk_tokens: int | None = None,
     token_budget: int | None = None,
     kv_block_size: int = DEFAULT_BLOCK_SIZE,
+    kv_transport: str = "tcp",
 ) -> AsyncIterator[Endpoint]:
     host, colon, _ = address.rpartition(":")
     pod_bind = allow_pod_ingress and host == "0.0.0.0" and role == "hybrid"
@@ -370,6 +390,7 @@ async def serve(
         cache_budget_bytes=cache_budget_bytes, staging_limit_bytes=staging_limit_bytes,
         prefill_chunk_tokens=prefill_chunk_tokens, token_budget=token_budget,
         kv_block_size=kv_block_size,
+        kv_transport=kv_transport,
     )
     transfer = TransferService(service)
     server = grpc.aio.server(options=(("grpc.max_receive_message_length", 65536),), maximum_concurrent_rpcs=64)
@@ -385,5 +406,10 @@ async def serve(
         yield Endpoint(f"{host}:{port}")
     finally:
         await server.stop(0)
-        await transfer.close()
-        await service.close()
+        try:
+            await service.close_requests()
+        finally:
+            try:
+                await transfer.close()
+            finally:
+                await asyncio.to_thread(service.worker.shutdown)

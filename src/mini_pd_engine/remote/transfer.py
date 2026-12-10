@@ -2,6 +2,8 @@ from __future__ import annotations
 
 import asyncio
 from dataclasses import dataclass
+import json
+import logging
 from secrets import compare_digest, token_hex
 from time import time
 
@@ -12,13 +14,16 @@ from transformers import DynamicCache
 
 from ..cache import CacheRef
 from ..executor import CapacityError, RuntimeStats
+from ..paged_cache import PagedCache
+from . import STAGING_OVERHEAD
 from . import runtime_pb2 as pb
 from . import runtime_pb2_grpc as rpc
-from .kv_wire import KVLayout, read_cache, read_header, write_cache
+from .ipc import Lease
+from .kv_wire import KVLayout, read_cache, read_header, transfer_header, write_cache
 from .service import Attempt, ExecutorService, Failure
 
 
-STAGING_OVERHEAD = 1024 * 1024
+IPC_CLOSED = b"\x01"
 
 
 @dataclass
@@ -35,6 +40,9 @@ class Import:
     ref: pb.CacheRef | None = None
     first_token: int | None = None
     writer: asyncio.StreamWriter | None = None
+    handle: bytes | None = None
+    mapping_attempted: bool = False
+    mapping_closed: asyncio.Event | None = None
 
 
 def loopback(address: str) -> tuple[str, int]:
@@ -67,10 +75,9 @@ class TransferService(rpc.KVTransferServicer):
         self.timer = asyncio.create_task(self._reap())
 
     async def close(self) -> None:
-        if self.server is None:
-            return
-        self.server.close()
-        await self.server.wait_closed()
+        if self.server is not None:
+            self.server.close()
+            await self.server.wait_closed()
         if self.timer is not None:
             self.timer.cancel()
             await asyncio.gather(self.timer, return_exceptions=True)
@@ -133,6 +140,10 @@ class TransferService(rpc.KVTransferServicer):
             if key in e.attempts or any(x.key == key for x in self.imports.values()):
                 await context.abort(grpc.StatusCode.ALREADY_EXISTS, "attempt already reserved")
             staging = request.prompt_len * e.engine.kv_bytes_per_token + STAGING_OVERHEAD
+            if e.slabs is not None:
+                if e.slabs.poisoned:
+                    await context.abort(grpc.StatusCode.UNAVAILABLE, "HIP IPC pair needs restart")
+                staging = 0
             if len(self.imports) >= 256 or self.staging_used + staging > e.staging_limit_bytes:
                 await context.abort(grpc.StatusCode.RESOURCE_EXHAUSTED, "import staging capacity exceeded")
             try:
@@ -162,12 +173,18 @@ class TransferService(rpc.KVTransferServicer):
                 transfer_id, secret = await read_header(reader)
             async with self.executor.lock:
                 candidate = self.imports.get(transfer_id)
-                if (candidate is None or candidate.state != "PREPARED"
+                ipc = self.executor.slabs is not None
+                allowed = {"PREPARED", "ABORTED"} if ipc else {"PREPARED"}
+                if (candidate is None or candidate.state not in allowed or candidate.writer is not None
                         or not compare_digest(secret, candidate.secret)):
                     return
                 record = candidate
-                record.state = "RECEIVING"
+                if record.state == "PREPARED":
+                    record.state = "RECEIVING"
                 record.writer = writer
+            if ipc:
+                await self._receive_ipc(record, reader, writer)
+                return
             async with asyncio.timeout_at(record.deadline):
                 cache, nbytes = await read_cache(reader, self.layout, record.request.prompt_len)
                 if await reader.read(1) != b"":
@@ -196,6 +213,39 @@ class TransferService(rpc.KVTransferServicer):
             except OSError:
                 pass
 
+    def _manifest(self, epoch: str, key: tuple[str, str], prefix: int, total: int) -> dict[str, object]:
+        e = self.executor
+        return {"protocol": "hip-ipc-v1", "epoch": epoch, "key": list(key), "prefix": prefix, "total": total,
+                "device": e.physical_device_id, "revision": e.model_revision, "layout": e.layout_id,
+                "block_size": e.kv_block_size}
+
+    async def _receive_ipc(
+        self, item: Import, reader: asyncio.StreamReader, writer: asyncio.StreamWriter,
+    ) -> None:
+        closed = asyncio.Event()
+        # Even a transfer cancelled before map must attest that it cannot map later.
+        async with asyncio.timeout_at(max(item.deadline, asyncio.get_running_loop().time() + 1)):
+            manifest = json.loads(await reader.readline())
+            prefix = item.request.prompt_len
+            if manifest != self._manifest(item.request.source_epoch, item.key, prefix,
+                                          prefix + item.request.max_new_tokens):
+                raise ValueError("HIP IPC offer does not match the reservation")
+            handle = await reader.readexactly(64)
+            if await reader.read(1) != b"":
+                raise ValueError("trailing data after HIP IPC handle")
+        async with self.executor.lock:
+            if item.state == "ABORTED":
+                closed.set()
+            else:
+                item.handle = handle
+                item.mapping_closed = closed
+                item.payload_bytes = self.layout.payload_bytes(prefix)
+                item.state = "IMPORT_READY"
+        async with asyncio.timeout_at(max(item.deadline, asyncio.get_running_loop().time()) + 5):
+            await closed.wait()
+        writer.write(IPC_CLOSED)
+        await writer.drain()
+
     async def ExportCache(
         self, request: pb.ExportCacheRequest, context: grpc.aio.ServicerContext,
     ) -> pb.ExportResult:
@@ -209,6 +259,14 @@ class TransferService(rpc.KVTransferServicer):
                 raise ValueError("destination port is required")
         except ValueError as error:
             await context.abort(grpc.StatusCode.INVALID_ARGUMENT, str(error))
+        export = self._export(request, context, key, host, port)
+        return await asyncio.shield(export) if e.slabs is not None else await export
+
+    async def _export(
+        self, request: pb.ExportCacheRequest, context: grpc.aio.ServicerContext,
+        key: tuple[str, str], host: str, port: int,
+    ) -> pb.ExportResult:
+        e = self.executor
         async with e.lock:  # Pin the source request and its quota through the final send.
             attempt = e.attempts.get(key)
             if attempt is None or attempt.state != "ready":
@@ -223,6 +281,9 @@ class TransferService(rpc.KVTransferServicer):
             if attempt.exported_bytes:
                 return pb.ExportResult(payload_bytes=attempt.exported_bytes)
             attempt.export_binding = binding
+
+            if e.slabs is not None:
+                return await self._export_ipc(attempt, key, request, host, port, context)
 
             writer = None
             try:
@@ -252,10 +313,80 @@ class TransferService(rpc.KVTransferServicer):
             e.network_bytes += nbytes
             return pb.ExportResult(payload_bytes=nbytes)
 
-    def _install(self, item: Import, token: int) -> tuple[CacheRef, RuntimeStats]:
+    async def _export_ipc(
+        self, attempt: Attempt, key: tuple[str, str], request: pb.ExportCacheRequest, host: str, port: int,
+        context: grpc.aio.ServicerContext,
+    ) -> pb.ExportResult:
         e = self.executor
-        assert item.cache is not None
-        ref = e.engine.install_import(item.reservation, item.cache, token, e.eos)
+        slabs = e.slabs
+        assert slabs is not None
+        writer = None
+        lease = None
+        try:
+            async with asyncio.timeout_at(attempt.deadline):
+                reader, writer = await asyncio.open_connection(host, port)
+
+            def publish() -> tuple[Lease, bytes]:
+                return slabs.publish(e.engine.export_cache(attempt.local_id))
+
+            lease, handle = await e.gpu(publish)
+            async with asyncio.timeout_at(attempt.deadline):
+                prompt, limit, _, _ = attempt.fingerprint
+                manifest = self._manifest(e.epoch, key, len(prompt), len(prompt) + limit)
+                writer.write(transfer_header(request.transfer_id, request.secret)
+                             + json.dumps(manifest).encode() + b"\n" + handle)
+                writer.write_eof()
+                await writer.drain()
+                task = asyncio.create_task(self._await_ipc_close(lease, reader, writer, attempt.deadline + 10))
+                self.connections.add(task)
+                task.add_done_callback(self.connections.discard)
+                writer = None
+        except (ValueError, OSError, TimeoutError, RuntimeError) as error:
+            if lease is not None:
+                slabs.poisoned = True
+            await context.abort(grpc.StatusCode.UNAVAILABLE, f"HIP IPC publish failed: {error}")
+        finally:
+            if writer is not None:
+                writer.close()
+        attempt.exported_bytes = self.layout.payload_bytes(len(attempt.fingerprint[0]))
+        return pb.ExportResult(payload_bytes=attempt.exported_bytes)
+
+    async def _await_ipc_close(
+        self, lease: Lease, reader: asyncio.StreamReader, writer: asyncio.StreamWriter, deadline: float,
+    ) -> None:
+        e = self.executor
+        slabs = e.slabs
+        assert slabs is not None
+        try:
+            async with asyncio.timeout_at(deadline):
+                if await reader.readexactly(len(IPC_CLOSED)) != IPC_CLOSED or await reader.read(1) != b"":
+                    raise ValueError("invalid HIP IPC close acknowledgement")
+            async with e.lock:
+                def release() -> RuntimeStats:
+                    slabs.acknowledge(lease)
+                    return e.engine.stats()
+
+                e.stats = await e.gpu(release)
+        except (ValueError, OSError, TimeoutError, asyncio.IncompleteReadError):
+            slabs.poisoned = True
+            logging.error("HIP IPC close unconfirmed; allocation retained for pair retirement")
+        finally:
+            writer.close()
+
+    def _install(self, item: Import, token: int, loop: asyncio.AbstractEventLoop) -> tuple[CacheRef, RuntimeStats]:
+        e = self.executor
+        if e.slabs is None:
+            assert item.cache is not None
+            ref = e.engine.install_import(item.reservation, item.cache, token, e.eos)
+        else:
+            slabs, handle, closed = e.slabs, item.handle, item.mapping_closed
+            assert handle is not None and closed is not None
+
+            def adopt(total: int, prefix: int) -> PagedCache:
+                item.mapping_attempted = True
+                return slabs.adopt(total, prefix, handle, lambda: loop.call_soon_threadsafe(closed.set))
+
+            ref = e.engine.install_import(item.reservation, adopt, token, e.eos)
         return ref, e.engine.stats()
 
     async def CommitImport(
@@ -279,7 +410,8 @@ class TransferService(rpc.KVTransferServicer):
                 await self._abort(item)
                 return self._status(item)
             try:
-                ref, e.stats = await e.gpu(lambda: self._install(item, token))
+                loop = asyncio.get_running_loop()
+                ref, e.stats = await e.gpu(lambda: self._install(item, token, loop))
             except (ValueError, RuntimeError) as error:
                 await self._abort(item)
                 await context.abort(grpc.StatusCode.FAILED_PRECONDITION, str(error))
@@ -289,6 +421,9 @@ class TransferService(rpc.KVTransferServicer):
             )
             item.first_token = token
             item.state = "COMMITTED"
+            if e.slabs is not None:
+                e.ipc_imports += 1
+                item.handle = None
             self._clear_staging(item)
             future = asyncio.get_running_loop().create_future()
             future.set_result(pb.PrefillResult(
@@ -333,7 +468,11 @@ class TransferService(rpc.KVTransferServicer):
         if item.state in {"ABORTED", "COMMITTED"}:
             return
         item.state = "ABORTED"
-        if item.writer is not None:
+        if self.executor.slabs is not None:
+            if item.mapping_closed is not None and not item.mapping_attempted:
+                item.mapping_closed.set()
+            item.handle = None
+        elif item.writer is not None:
             item.writer.close()
         else:
             self._clear_staging(item)

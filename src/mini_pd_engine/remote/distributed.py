@@ -9,12 +9,11 @@ from uuid import uuid4
 
 import grpc
 
-from ..executor import CapacityError
+from .. import CapacityError
 from . import runtime_pb2 as pb
 from . import runtime_pb2_grpc as rpc
 from .controller import Controller
-from . import VERSION
-from .transfer import STAGING_OVERHEAD
+from . import STAGING_OVERHEAD, VERSION
 
 
 @dataclass(frozen=True)
@@ -35,7 +34,7 @@ class DeviceBudget:
 
 
 class DistributedController:
-    """Coordinate two executors on one physical device with a bounded TCP staging budget."""
+    """Coordinate two executors on one physical device."""
 
     def __init__(
         self, prefill_address: str, decode_address: str, *, budget: DeviceBudget, model_revision: str | None = None,
@@ -53,7 +52,7 @@ class DistributedController:
             self.decode = await self.stack.enter_async_context(Controller(self.decode_address))
             self.source_transfer = rpc.KVTransferStub(self.prefill.channel)
             self.target_transfer = rpc.KVTransferStub(self.decode.channel)
-            await self._describe()
+            await self.describe()
         except BaseException:
             await self.stack.aclose()
             raise
@@ -62,7 +61,7 @@ class DistributedController:
     async def __aexit__(self, *args: object) -> None:
         await self.stack.aclose()
 
-    async def _describe(self) -> tuple[pb.Descriptor, pb.Descriptor]:
+    async def describe(self) -> tuple[pb.Descriptor, pb.Descriptor]:
         if self.prefill.descriptor is None or self.decode.descriptor is None:
             raise RuntimeError("an executor lease has expired")
         request = pb.DescribeRequest(protocol_version=VERSION)
@@ -77,6 +76,10 @@ class DistributedController:
             raise ValueError("executor revision does not match the controller tokenizer")
         if not p.physical_device_id or p.physical_device_id != d.physical_device_id:
             raise ValueError("M4 requires both executors to report the same physical device")
+        if (p.kv_transport or "tcp") != (d.kv_transport or "tcp"):
+            raise ValueError("executors must agree on the KV transport")
+        if p.kv_transport == "hip-ipc" and (p.kv_block_size != d.kv_block_size or p.ipc_poisoned or d.ipc_poisoned):
+            raise RuntimeError("HIP IPC pair has incompatible page sizes or needs restart")
         if (not 0 < p.cache_budget_bytes <= self.budget.prefill_kv_bytes
                 or not 0 < d.cache_budget_bytes <= self.budget.decode_kv_bytes
                 or d.staging_limit_bytes > self.budget.staging_bytes):
@@ -145,7 +148,7 @@ class DistributedController:
     ) -> AsyncIterator[pb.TokenEvent]:
         if not 0 < timeout <= 300 or not 1 <= max_new_tokens <= 128:
             raise ValueError("invalid timeout or output limit")
-        p, d = await self._describe()
+        p, d = await self.describe()
         clock = asyncio.get_running_loop().time
         deadline = clock() + timeout
         wall_deadline = int((time() + timeout) * 1000)
@@ -164,7 +167,8 @@ class DistributedController:
         try:
             prepared = None
             if max_new_tokens > 1:
-                desired = len(prompt_ids) * d.kv_bytes_per_token + 2 * STAGING_OVERHEAD
+                desired = (0 if d.kv_transport == "hip-ipc"
+                           else len(prompt_ids) * d.kv_bytes_per_token + 2 * STAGING_OVERHEAD)
                 if self.staging_used + desired > self.budget.staging_bytes:
                     raise CapacityError("controller staging capacity exceeded")
                 self.staging_used += desired

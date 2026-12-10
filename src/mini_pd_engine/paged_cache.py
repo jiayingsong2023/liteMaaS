@@ -1,7 +1,7 @@
 """A single-owner block pool for the Qwen2 full-attention cache adapter."""
 
 from collections import deque
-from collections.abc import Iterator
+from collections.abc import Callable, Iterator
 from typing import Any
 from weakref import proxy
 
@@ -50,6 +50,11 @@ class BlockPool:
 
     def _release(self, owner: object) -> None:
         self._free.extend(self._leases.pop(owner))
+
+    def detach_storage(self) -> None:
+        if self._leases:
+            raise RuntimeError("cannot detach KV storage with active page leases")
+        self._storage = None
 
     def _layer(self, layer: int) -> torch.Tensor:
         if self._storage is None:
@@ -116,12 +121,13 @@ class _PagedLayer(CacheLayerMixin):
 class PagedCache(Cache):
     """Map logical token ranges to physical blocks and gather for standard SDPA."""
 
-    def __init__(self, pool: BlockPool, max_tokens: int) -> None:
+    def __init__(self, pool: BlockPool, max_tokens: int, *, on_close: Callable[[], None] | None = None) -> None:
         if max_tokens < 1:
             raise ValueError("a block table needs a positive token reservation")
         self.pool = pool
         self.max_tokens = max_tokens
         self._closed = False
+        self._on_close = on_close
         self._indices: torch.Tensor | None = None
         self._owner = object()
         super().__init__(layers=[_PagedLayer(self, index) for index in range(pool.num_layers)])
@@ -139,15 +145,20 @@ class PagedCache(Cache):
             self.pool._release(self._owner)
             self._indices = None
             self._closed = True
+            if self._on_close is not None:
+                callback, self._on_close = self._on_close, None
+                callback()
 
     @classmethod
-    def adopt_prefix(cls, pool: BlockPool, max_tokens: int, prefix_tokens: int) -> "PagedCache":
+    def adopt_prefix(
+        cls, pool: BlockPool, max_tokens: int, prefix_tokens: int, *, on_close: Callable[[], None] | None = None,
+    ) -> "PagedCache":
         """Adopt a sealed, sequentially laid out prefix from a dedicated IPC slab."""
         required = (max_tokens + pool.block_size - 1) // pool.block_size
         if (pool._storage is None or pool.free_blocks != pool.capacity
                 or pool.capacity != required or not 1 <= prefix_tokens < max_tokens):
             raise ValueError("IPC import requires a fresh dedicated pool and a valid sealed prefix")
-        cache = cls(pool, max_tokens)
+        cache = cls(pool, max_tokens, on_close=on_close)
         if cache.block_table != tuple(range(required)):
             cache.close()
             raise ValueError("IPC import requires sequential physical pages")

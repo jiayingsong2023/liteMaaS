@@ -24,7 +24,7 @@ _sym_db = _symbol_database.Default()
 
 
 
-DESCRIPTOR = _descriptor_pool.Default().AddSerializedFile(b'\n#mini_pd_engine/remote/runtime.proto\x12\nmini_pd.v1\"+\n\x0f\x44\x65scribeRequest\x12\x18\n\x10protocol_version\x18\x01 \x01(\r\"\xc1\x04\n\nDescriptor\x12\x13\n\x0b\x65xecutor_id\x18\x01 \x01(\t\x12\x16\n\x0e\x65xecutor_epoch\x18\x02 \x01(\t\x12\x16\n\x0emodel_revision\x18\x03 \x01(\t\x12\x0c\n\x04role\x18\x04 \x01(\t\x12\x17\n\x0f\x61\x63tive_requests\x18\x05 \x01(\r\x12\x15\n\ractive_caches\x18\x06 \x01(\r\x12\x19\n\x11reserved_kv_bytes\x18\x07 \x01(\x04\x12\x15\n\rprefill_steps\x18\x08 \x01(\x04\x12\x14\n\x0c\x64\x65\x63ode_steps\x18\t \x01(\x04\x12\x10\n\x08handoffs\x18\n \x01(\x04\x12\x18\n\x10network_kv_bytes\x18\x0b \x01(\x04\x12\x11\n\tlayout_id\x18\x0c \x01(\t\x12\x1a\n\x12\x63\x61\x63he_budget_bytes\x18\r \x01(\x04\x12\x1b\n\x13staging_limit_bytes\x18\x0e \x01(\x04\x12\x1a\n\x12physical_device_id\x18\x0f \x01(\t\x12\x1a\n\x12kv_bytes_per_token\x18\x10 \x01(\r\x12\x16\n\x0eprefill_chunks\x18\x11 \x01(\x04\x12\x1b\n\x13prefill_chunk_limit\x18\x12 \x01(\r\x12\x1a\n\x12\x64\x65\x63ode_burst_limit\x18\x13 \x01(\r\x12\x15\n\rkv_block_size\x18\x14 \x01(\r\x12\x16\n\x0e\x66ree_kv_blocks\x18\x15 \x01(\r\x12\x1c\n\x14paged_decode_enabled\x18\x16 \x01(\x08\x12\x1a\n\x12paged_decode_steps\x18\x17 \x01(\x04\"f\n\nAttemptKey\x12\x18\n\x10protocol_version\x18\x01 \x01(\r\x12\x16\n\x0e\x65xecutor_epoch\x18\x02 \x01(\t\x12\x12\n\nrequest_id\x18\x03 \x01(\t\x12\x12\n\nattempt_id\x18\x04 \x01(\t\"\x8e\x01\n\x0ePrefillRequest\x12#\n\x03key\x18\x01 \x01(\x0b\x32\x16.mini_pd.v1.AttemptKey\x12\x12\n\nprompt_ids\x18\x02 \x03(\r\x12\x16\n\x0emax_new_tokens\x18\x03 \x01(\r\x12\x11\n\tbudget_ms\x18\x04 \x01(\r\x12\x18\n\x10\x64\x65\x61\x64line_unix_ms\x18\x05 \x01(\x04\"\x9d\x01\n\x08\x43\x61\x63heRef\x12\x18\n\x10local_request_id\x18\x01 \x01(\t\x12\x18\n\x10local_attempt_id\x18\x02 \x01(\t\x12\x10\n\x08\x63\x61\x63he_id\x18\x03 \x01(\t\x12\x13\n\x0b\x65xecutor_id\x18\x04 \x01(\t\x12\x16\n\x0e\x65xecutor_epoch\x18\x05 \x01(\t\x12\r\n\x05owner\x18\x06 \x01(\t\x12\x0f\n\x07version\x18\x07 \x01(\x04\"e\n\rPrefillResult\x12+\n\x0b\x66irst_token\x18\x01 \x01(\x0b\x32\x16.mini_pd.v1.TokenEvent\x12\'\n\tcache_ref\x18\x02 \x01(\x0b\x32\x14.mini_pd.v1.CacheRef\"u\n\rDecodeRequest\x12#\n\x03key\x18\x01 \x01(\x0b\x32\x16.mini_pd.v1.AttemptKey\x12\'\n\tcache_ref\x18\x02 \x01(\x0b\x32\x14.mini_pd.v1.CacheRef\x12\x16\n\x0e\x66irst_token_id\x18\x03 \x01(\r\"Z\n\nTokenEvent\x12\x10\n\x08token_id\x18\x01 \x01(\r\x12\x13\n\x0btoken_index\x18\x02 \x01(\r\x12\x15\n\rfinish_reason\x18\x03 \x01(\t\x12\x0e\n\x06status\x18\x04 \x01(\t\"4\n\rCancelRequest\x12#\n\x03key\x18\x01 \x01(\x0b\x32\x16.mini_pd.v1.AttemptKey\"\x1e\n\x0c\x43\x61ncelResult\x12\x0e\n\x06status\x18\x01 \x01(\t\"\xea\x01\n\x14PrepareImportRequest\x12#\n\x03key\x18\x01 \x01(\x0b\x32\x16.mini_pd.v1.AttemptKey\x12\x13\n\x0btransfer_id\x18\x02 \x01(\t\x12\x14\n\x0csource_epoch\x18\x03 \x01(\t\x12\x16\n\x0emodel_revision\x18\x04 \x01(\t\x12\x11\n\tlayout_id\x18\x05 \x01(\t\x12\x12\n\nprompt_len\x18\x06 \x01(\r\x12\x16\n\x0emax_new_tokens\x18\x07 \x01(\r\x12\x11\n\tbudget_ms\x18\x08 \x01(\r\x12\x18\n\x10\x64\x65\x61\x64line_unix_ms\x18\t \x01(\x04\"\xb0\x01\n\x12\x45xportCacheRequest\x12#\n\x03key\x18\x01 \x01(\x0b\x32\x16.mini_pd.v1.AttemptKey\x12\'\n\tcache_ref\x18\x02 \x01(\x0b\x32\x14.mini_pd.v1.CacheRef\x12\x13\n\x0btransfer_id\x18\x03 \x01(\t\x12\x0e\n\x06secret\x18\x04 \x01(\t\x12\x14\n\x0c\x64\x61ta_address\x18\x05 \x01(\t\x12\x11\n\tlayout_id\x18\x06 \x01(\t\"%\n\x0c\x45xportResult\x12\x15\n\rpayload_bytes\x18\x01 \x01(\x04\"g\n\x13\x43ommitImportRequest\x12#\n\x03key\x18\x01 \x01(\x0b\x32\x16.mini_pd.v1.AttemptKey\x12\x13\n\x0btransfer_id\x18\x02 \x01(\t\x12\x16\n\x0e\x66irst_token_id\x18\x03 \x01(\r\"I\n\rTransferQuery\x12#\n\x03key\x18\x01 \x01(\x0b\x32\x16.mini_pd.v1.AttemptKey\x12\x13\n\x0btransfer_id\x18\x02 \x01(\t\"\x9b\x01\n\x0eTransferStatus\x12\x0e\n\x06status\x18\x01 \x01(\t\x12\x13\n\x0btransfer_id\x18\x02 \x01(\t\x12\x0e\n\x06secret\x18\x03 \x01(\t\x12\x14\n\x0c\x64\x61ta_address\x18\x04 \x01(\t\x12\'\n\tcache_ref\x18\x05 \x01(\x0b\x32\x14.mini_pd.v1.CacheRef\x12\x15\n\rpayload_bytes\x18\x06 \x01(\x04\x32\x97\x02\n\x08\x45xecutor\x12?\n\x08\x44\x65scribe\x12\x1b.mini_pd.v1.DescribeRequest\x1a\x16.mini_pd.v1.Descriptor\x12\x46\n\rSubmitPrefill\x12\x1a.mini_pd.v1.PrefillRequest\x1a\x19.mini_pd.v1.PrefillResult\x12\x43\n\x0cSubmitDecode\x12\x19.mini_pd.v1.DecodeRequest\x1a\x16.mini_pd.v1.TokenEvent0\x01\x12=\n\x06\x43\x61ncel\x12\x19.mini_pd.v1.CancelRequest\x1a\x18.mini_pd.v1.CancelResult2\x81\x03\n\nKVTransfer\x12M\n\rPrepareImport\x12 .mini_pd.v1.PrepareImportRequest\x1a\x1a.mini_pd.v1.TransferStatus\x12G\n\x0b\x45xportCache\x12\x1e.mini_pd.v1.ExportCacheRequest\x1a\x18.mini_pd.v1.ExportResult\x12K\n\x0c\x43ommitImport\x12\x1f.mini_pd.v1.CommitImportRequest\x1a\x1a.mini_pd.v1.TransferStatus\x12\x46\n\rQueryTransfer\x12\x19.mini_pd.v1.TransferQuery\x1a\x1a.mini_pd.v1.TransferStatus\x12\x46\n\rAbortTransfer\x12\x19.mini_pd.v1.TransferQuery\x1a\x1a.mini_pd.v1.TransferStatusb\x06proto3')
+DESCRIPTOR = _descriptor_pool.Default().AddSerializedFile(b'\n#mini_pd_engine/remote/runtime.proto\x12\nmini_pd.v1\"+\n\x0f\x44\x65scribeRequest\x12\x18\n\x10protocol_version\x18\x01 \x01(\r\"\xb4\x05\n\nDescriptor\x12\x13\n\x0b\x65xecutor_id\x18\x01 \x01(\t\x12\x16\n\x0e\x65xecutor_epoch\x18\x02 \x01(\t\x12\x16\n\x0emodel_revision\x18\x03 \x01(\t\x12\x0c\n\x04role\x18\x04 \x01(\t\x12\x17\n\x0f\x61\x63tive_requests\x18\x05 \x01(\r\x12\x15\n\ractive_caches\x18\x06 \x01(\r\x12\x19\n\x11reserved_kv_bytes\x18\x07 \x01(\x04\x12\x15\n\rprefill_steps\x18\x08 \x01(\x04\x12\x14\n\x0c\x64\x65\x63ode_steps\x18\t \x01(\x04\x12\x10\n\x08handoffs\x18\n \x01(\x04\x12\x18\n\x10network_kv_bytes\x18\x0b \x01(\x04\x12\x11\n\tlayout_id\x18\x0c \x01(\t\x12\x1a\n\x12\x63\x61\x63he_budget_bytes\x18\r \x01(\x04\x12\x1b\n\x13staging_limit_bytes\x18\x0e \x01(\x04\x12\x1a\n\x12physical_device_id\x18\x0f \x01(\t\x12\x1a\n\x12kv_bytes_per_token\x18\x10 \x01(\r\x12\x16\n\x0eprefill_chunks\x18\x11 \x01(\x04\x12\x1b\n\x13prefill_chunk_limit\x18\x12 \x01(\r\x12\x1a\n\x12\x64\x65\x63ode_burst_limit\x18\x13 \x01(\r\x12\x15\n\rkv_block_size\x18\x14 \x01(\r\x12\x16\n\x0e\x66ree_kv_blocks\x18\x15 \x01(\r\x12\x1c\n\x14paged_decode_enabled\x18\x16 \x01(\x08\x12\x1a\n\x12paged_decode_steps\x18\x17 \x01(\x04\x12\x14\n\x0ckv_transport\x18\x18 \x01(\t\x12\x18\n\x10\x61\x63tive_ipc_slabs\x18\x19 \x01(\r\x12\x16\n\x0eipc_slab_bytes\x18\x1a \x01(\x04\x12\x13\n\x0bipc_imports\x18\x1b \x01(\x04\x12\x14\n\x0cipc_poisoned\x18\x1c \x01(\x08\"f\n\nAttemptKey\x12\x18\n\x10protocol_version\x18\x01 \x01(\r\x12\x16\n\x0e\x65xecutor_epoch\x18\x02 \x01(\t\x12\x12\n\nrequest_id\x18\x03 \x01(\t\x12\x12\n\nattempt_id\x18\x04 \x01(\t\"\x8e\x01\n\x0ePrefillRequest\x12#\n\x03key\x18\x01 \x01(\x0b\x32\x16.mini_pd.v1.AttemptKey\x12\x12\n\nprompt_ids\x18\x02 \x03(\r\x12\x16\n\x0emax_new_tokens\x18\x03 \x01(\r\x12\x11\n\tbudget_ms\x18\x04 \x01(\r\x12\x18\n\x10\x64\x65\x61\x64line_unix_ms\x18\x05 \x01(\x04\"\x9d\x01\n\x08\x43\x61\x63heRef\x12\x18\n\x10local_request_id\x18\x01 \x01(\t\x12\x18\n\x10local_attempt_id\x18\x02 \x01(\t\x12\x10\n\x08\x63\x61\x63he_id\x18\x03 \x01(\t\x12\x13\n\x0b\x65xecutor_id\x18\x04 \x01(\t\x12\x16\n\x0e\x65xecutor_epoch\x18\x05 \x01(\t\x12\r\n\x05owner\x18\x06 \x01(\t\x12\x0f\n\x07version\x18\x07 \x01(\x04\"e\n\rPrefillResult\x12+\n\x0b\x66irst_token\x18\x01 \x01(\x0b\x32\x16.mini_pd.v1.TokenEvent\x12\'\n\tcache_ref\x18\x02 \x01(\x0b\x32\x14.mini_pd.v1.CacheRef\"u\n\rDecodeRequest\x12#\n\x03key\x18\x01 \x01(\x0b\x32\x16.mini_pd.v1.AttemptKey\x12\'\n\tcache_ref\x18\x02 \x01(\x0b\x32\x14.mini_pd.v1.CacheRef\x12\x16\n\x0e\x66irst_token_id\x18\x03 \x01(\r\"Z\n\nTokenEvent\x12\x10\n\x08token_id\x18\x01 \x01(\r\x12\x13\n\x0btoken_index\x18\x02 \x01(\r\x12\x15\n\rfinish_reason\x18\x03 \x01(\t\x12\x0e\n\x06status\x18\x04 \x01(\t\"4\n\rCancelRequest\x12#\n\x03key\x18\x01 \x01(\x0b\x32\x16.mini_pd.v1.AttemptKey\"\x1e\n\x0c\x43\x61ncelResult\x12\x0e\n\x06status\x18\x01 \x01(\t\"\xea\x01\n\x14PrepareImportRequest\x12#\n\x03key\x18\x01 \x01(\x0b\x32\x16.mini_pd.v1.AttemptKey\x12\x13\n\x0btransfer_id\x18\x02 \x01(\t\x12\x14\n\x0csource_epoch\x18\x03 \x01(\t\x12\x16\n\x0emodel_revision\x18\x04 \x01(\t\x12\x11\n\tlayout_id\x18\x05 \x01(\t\x12\x12\n\nprompt_len\x18\x06 \x01(\r\x12\x16\n\x0emax_new_tokens\x18\x07 \x01(\r\x12\x11\n\tbudget_ms\x18\x08 \x01(\r\x12\x18\n\x10\x64\x65\x61\x64line_unix_ms\x18\t \x01(\x04\"\xb0\x01\n\x12\x45xportCacheRequest\x12#\n\x03key\x18\x01 \x01(\x0b\x32\x16.mini_pd.v1.AttemptKey\x12\'\n\tcache_ref\x18\x02 \x01(\x0b\x32\x14.mini_pd.v1.CacheRef\x12\x13\n\x0btransfer_id\x18\x03 \x01(\t\x12\x0e\n\x06secret\x18\x04 \x01(\t\x12\x14\n\x0c\x64\x61ta_address\x18\x05 \x01(\t\x12\x11\n\tlayout_id\x18\x06 \x01(\t\"%\n\x0c\x45xportResult\x12\x15\n\rpayload_bytes\x18\x01 \x01(\x04\"g\n\x13\x43ommitImportRequest\x12#\n\x03key\x18\x01 \x01(\x0b\x32\x16.mini_pd.v1.AttemptKey\x12\x13\n\x0btransfer_id\x18\x02 \x01(\t\x12\x16\n\x0e\x66irst_token_id\x18\x03 \x01(\r\"I\n\rTransferQuery\x12#\n\x03key\x18\x01 \x01(\x0b\x32\x16.mini_pd.v1.AttemptKey\x12\x13\n\x0btransfer_id\x18\x02 \x01(\t\"\x9b\x01\n\x0eTransferStatus\x12\x0e\n\x06status\x18\x01 \x01(\t\x12\x13\n\x0btransfer_id\x18\x02 \x01(\t\x12\x0e\n\x06secret\x18\x03 \x01(\t\x12\x14\n\x0c\x64\x61ta_address\x18\x04 \x01(\t\x12\'\n\tcache_ref\x18\x05 \x01(\x0b\x32\x14.mini_pd.v1.CacheRef\x12\x15\n\rpayload_bytes\x18\x06 \x01(\x04\x32\x97\x02\n\x08\x45xecutor\x12?\n\x08\x44\x65scribe\x12\x1b.mini_pd.v1.DescribeRequest\x1a\x16.mini_pd.v1.Descriptor\x12\x46\n\rSubmitPrefill\x12\x1a.mini_pd.v1.PrefillRequest\x1a\x19.mini_pd.v1.PrefillResult\x12\x43\n\x0cSubmitDecode\x12\x19.mini_pd.v1.DecodeRequest\x1a\x16.mini_pd.v1.TokenEvent0\x01\x12=\n\x06\x43\x61ncel\x12\x19.mini_pd.v1.CancelRequest\x1a\x18.mini_pd.v1.CancelResult2\x81\x03\n\nKVTransfer\x12M\n\rPrepareImport\x12 .mini_pd.v1.PrepareImportRequest\x1a\x1a.mini_pd.v1.TransferStatus\x12G\n\x0b\x45xportCache\x12\x1e.mini_pd.v1.ExportCacheRequest\x1a\x18.mini_pd.v1.ExportResult\x12K\n\x0c\x43ommitImport\x12\x1f.mini_pd.v1.CommitImportRequest\x1a\x1a.mini_pd.v1.TransferStatus\x12\x46\n\rQueryTransfer\x12\x19.mini_pd.v1.TransferQuery\x1a\x1a.mini_pd.v1.TransferStatus\x12\x46\n\rAbortTransfer\x12\x19.mini_pd.v1.TransferQuery\x1a\x1a.mini_pd.v1.TransferStatusb\x06proto3')
 
 _globals = globals()
 _builder.BuildMessageAndEnumDescriptors(DESCRIPTOR, _globals)
@@ -34,37 +34,37 @@ if not _descriptor._USE_C_DESCRIPTORS:
   _globals['_DESCRIBEREQUEST']._serialized_start=51
   _globals['_DESCRIBEREQUEST']._serialized_end=94
   _globals['_DESCRIPTOR']._serialized_start=97
-  _globals['_DESCRIPTOR']._serialized_end=674
-  _globals['_ATTEMPTKEY']._serialized_start=676
-  _globals['_ATTEMPTKEY']._serialized_end=778
-  _globals['_PREFILLREQUEST']._serialized_start=781
-  _globals['_PREFILLREQUEST']._serialized_end=923
-  _globals['_CACHEREF']._serialized_start=926
-  _globals['_CACHEREF']._serialized_end=1083
-  _globals['_PREFILLRESULT']._serialized_start=1085
-  _globals['_PREFILLRESULT']._serialized_end=1186
-  _globals['_DECODEREQUEST']._serialized_start=1188
-  _globals['_DECODEREQUEST']._serialized_end=1305
-  _globals['_TOKENEVENT']._serialized_start=1307
-  _globals['_TOKENEVENT']._serialized_end=1397
-  _globals['_CANCELREQUEST']._serialized_start=1399
-  _globals['_CANCELREQUEST']._serialized_end=1451
-  _globals['_CANCELRESULT']._serialized_start=1453
-  _globals['_CANCELRESULT']._serialized_end=1483
-  _globals['_PREPAREIMPORTREQUEST']._serialized_start=1486
-  _globals['_PREPAREIMPORTREQUEST']._serialized_end=1720
-  _globals['_EXPORTCACHEREQUEST']._serialized_start=1723
-  _globals['_EXPORTCACHEREQUEST']._serialized_end=1899
-  _globals['_EXPORTRESULT']._serialized_start=1901
-  _globals['_EXPORTRESULT']._serialized_end=1938
-  _globals['_COMMITIMPORTREQUEST']._serialized_start=1940
-  _globals['_COMMITIMPORTREQUEST']._serialized_end=2043
-  _globals['_TRANSFERQUERY']._serialized_start=2045
-  _globals['_TRANSFERQUERY']._serialized_end=2118
-  _globals['_TRANSFERSTATUS']._serialized_start=2121
-  _globals['_TRANSFERSTATUS']._serialized_end=2276
-  _globals['_EXECUTOR']._serialized_start=2279
-  _globals['_EXECUTOR']._serialized_end=2558
-  _globals['_KVTRANSFER']._serialized_start=2561
-  _globals['_KVTRANSFER']._serialized_end=2946
+  _globals['_DESCRIPTOR']._serialized_end=789
+  _globals['_ATTEMPTKEY']._serialized_start=791
+  _globals['_ATTEMPTKEY']._serialized_end=893
+  _globals['_PREFILLREQUEST']._serialized_start=896
+  _globals['_PREFILLREQUEST']._serialized_end=1038
+  _globals['_CACHEREF']._serialized_start=1041
+  _globals['_CACHEREF']._serialized_end=1198
+  _globals['_PREFILLRESULT']._serialized_start=1200
+  _globals['_PREFILLRESULT']._serialized_end=1301
+  _globals['_DECODEREQUEST']._serialized_start=1303
+  _globals['_DECODEREQUEST']._serialized_end=1420
+  _globals['_TOKENEVENT']._serialized_start=1422
+  _globals['_TOKENEVENT']._serialized_end=1512
+  _globals['_CANCELREQUEST']._serialized_start=1514
+  _globals['_CANCELREQUEST']._serialized_end=1566
+  _globals['_CANCELRESULT']._serialized_start=1568
+  _globals['_CANCELRESULT']._serialized_end=1598
+  _globals['_PREPAREIMPORTREQUEST']._serialized_start=1601
+  _globals['_PREPAREIMPORTREQUEST']._serialized_end=1835
+  _globals['_EXPORTCACHEREQUEST']._serialized_start=1838
+  _globals['_EXPORTCACHEREQUEST']._serialized_end=2014
+  _globals['_EXPORTRESULT']._serialized_start=2016
+  _globals['_EXPORTRESULT']._serialized_end=2053
+  _globals['_COMMITIMPORTREQUEST']._serialized_start=2055
+  _globals['_COMMITIMPORTREQUEST']._serialized_end=2158
+  _globals['_TRANSFERQUERY']._serialized_start=2160
+  _globals['_TRANSFERQUERY']._serialized_end=2233
+  _globals['_TRANSFERSTATUS']._serialized_start=2236
+  _globals['_TRANSFERSTATUS']._serialized_end=2391
+  _globals['_EXECUTOR']._serialized_start=2394
+  _globals['_EXECUTOR']._serialized_end=2673
+  _globals['_KVTRANSFER']._serialized_start=2676
+  _globals['_KVTRANSFER']._serialized_end=3061
 # @@protoc_insertion_point(module_scope)

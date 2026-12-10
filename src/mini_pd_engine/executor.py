@@ -7,15 +7,12 @@ from uuid import uuid4
 import torch
 from transformers import DynamicCache, Qwen2ForCausalLM
 
+from . import CapacityError
 from .cache import CacheManager, CacheRef
 from .engine import (
     FinishReason, LogitsCallback, append_prefill_chunk, finish_prefill, paged_decode_step, validate_request,
 )
 from .paged_cache import DEFAULT_BLOCK_SIZE, BlockPool, PagedCache
-
-
-class CapacityError(RuntimeError):
-    """An active request or KV reservation would exceed the configured budget."""
 
 
 @dataclass(frozen=True)
@@ -46,6 +43,12 @@ class KVLayout:
     num_key_value_heads: int
     head_dim: int
     dtype: torch.dtype
+
+    @classmethod
+    def from_model(cls, model: Qwen2ForCausalLM) -> "KVLayout":
+        config = model.config
+        head_dim = getattr(config, "head_dim", None) or config.hidden_size // config.num_attention_heads
+        return cls(config.num_hidden_layers, config.num_key_value_heads, head_dim, model.dtype)
 
 
 @dataclass(frozen=True)
@@ -85,15 +88,15 @@ class SharedExecutor:
         prefill_chunk_tokens: int | None = None,
         token_budget: int | None = None,
         kv_block_size: int = DEFAULT_BLOCK_SIZE,
+        prefill_cache_factory: Callable[[int], PagedCache] | None = None,
+        externally_held_bytes: Callable[[], int] | None = None,
     ) -> None:
         if min(max_active_requests, max_decode_burst, max_model_len) < 1:
             raise ValueError("queue, scheduling and context limits must be positive")
         config = model.config
-        head_dim = getattr(config, "head_dim", None) or config.hidden_size // config.num_attention_heads
         parameter = next(model.parameters())
-        self._kv_layout = KVLayout(
-            config.num_hidden_layers, config.num_key_value_heads, head_dim, parameter.dtype
-        )
+        self._kv_layout = KVLayout.from_model(model)
+        head_dim = self._kv_layout.head_dim
         self._bytes_per_token = (
             2 * config.num_hidden_layers * config.num_key_value_heads * head_dim
             * parameter.element_size()
@@ -136,6 +139,8 @@ class SharedExecutor:
 
         self._eager_first_token = eager_first_token
         self._prefill_only = prefill_only
+        self._prefill_cache_factory = prefill_cache_factory
+        self._externally_held_bytes = externally_held_bytes
         self._owner_thread = get_ident()
         self._in_step = False
         self._cache = CacheManager("shared")
@@ -171,6 +176,9 @@ class SharedExecutor:
     @property
     def free_kv_blocks(self) -> int:
         self._require_owner()
+        if self._externally_held_bytes is not None:
+            available = self._budget - self._reserved - self._externally_held_bytes()
+            return max(0, available) // (self._kv_block_size * self._bytes_per_token)
         return self._pool.free_blocks
 
     @property
@@ -184,7 +192,8 @@ class SharedExecutor:
     def _check_capacity(self, requested_bytes: int) -> None:
         if len(self._requests) + len(self._pending_imports) >= self._max_active_requests:
             raise CapacityError("the active request limit has been reached")
-        if self._reserved + requested_bytes > self._budget:
+        external = 0 if self._externally_held_bytes is None else self._externally_held_bytes()
+        if self._reserved + external + requested_bytes > self._budget:
             raise CapacityError("the KV cache budget would be exceeded")
 
     def reserve_import(self, prompt_len: int, max_new_tokens: int) -> str:
@@ -214,7 +223,7 @@ class SharedExecutor:
     def install_import(
         self,
         reservation_id: str,
-        cache: DynamicCache,
+        cache: DynamicCache | Callable[[int, int], PagedCache],
         first_token_id: int,
         eos_token_ids: Collection[int],
     ) -> CacheRef:
@@ -230,7 +239,7 @@ class SharedExecutor:
         shape = (1, layout.num_key_value_heads, reservation.prompt_len, layout.head_dim)
         device = self._model.device
         allowed_devices = {device, torch.device("cpu")}
-        if (not isinstance(cache, DynamicCache) or len(cache.layers) != layout.num_layers
+        if not callable(cache) and (not isinstance(cache, DynamicCache) or len(cache.layers) != layout.num_layers
                 or any(layer.is_sliding for layer in cache.layers)
                 or any(tensor is None or tensor.shape != shape or tensor.dtype != layout.dtype
                        or tensor.device not in allowed_devices
@@ -248,13 +257,17 @@ class SharedExecutor:
             parked=True,
             tokens=[first_token_id],
         )
-        paged = PagedCache(self._pool, reservation.prompt_len + reservation.max_new_tokens)
-        try:
-            for index, layer in enumerate(cache.layers):
-                paged.append_layer(index, layer.keys, layer.values)
-        except BaseException:
-            paged.close()
-            raise
+        total = reservation.prompt_len + reservation.max_new_tokens
+        if callable(cache):
+            paged = cache(total, reservation.prompt_len)
+        else:
+            paged = PagedCache(self._pool, total)
+            try:
+                for index, layer in enumerate(cache.layers):
+                    paged.append_layer(index, layer.keys, layer.values)
+            except BaseException:
+                paged.close()
+                raise
         source = self._cache.store(reservation_id, uuid4().hex, paged)
         try:
             destination = self._cache.handoff(source, transfer_id=reservation_id)
@@ -399,7 +412,9 @@ class SharedExecutor:
                 start = int(cache.get_seq_length())
             else:
                 if request.ref is None:
-                    cache = PagedCache(self._pool, request.input_ids.shape[1] + request.max_new_tokens)
+                    limit = request.input_ids.shape[1] + request.max_new_tokens
+                    cache = (self._prefill_cache_factory(limit) if self._prefill_cache_factory is not None
+                             else PagedCache(self._pool, limit))
                     request.ref = self._cache.store(request_id, uuid4().hex, cache)
                 else:
                     cache = self._cache.get(request.ref, owner="prefill")

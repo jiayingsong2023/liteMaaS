@@ -1,4 +1,4 @@
-"""OpenAI-compatible HTTP gateway for a shared executor."""
+"""OpenAI-compatible HTTP gateway for shared or split executors."""
 
 import argparse
 import asyncio
@@ -19,9 +19,11 @@ from pydantic import BaseModel, ConfigDict, Field
 from transformers import PreTrainedTokenizerBase
 
 from .tokenizer import MODEL_ID, MODEL_REVISION, load_tokenizer
+from . import CapacityError
 from .remote import VERSION
 from .remote.controller import Controller
-from .remote.runtime_pb2 import DescribeRequest, TokenEvent
+from .remote.distributed import DeviceBudget, DistributedController
+from .remote.runtime_pb2 import DescribeRequest, Descriptor, TokenEvent
 
 
 class Message(BaseModel):
@@ -77,17 +79,22 @@ def rpc_http_error(error: grpc.aio.AioRpcError) -> HTTPException:
     return HTTPException(status, error.details() if status in {400, 429} else "executor call failed")
 
 
-def create_app(model_dir: str | None, executor: str) -> FastAPI:
+def create_app(
+    model_dir: str | None, executor: str, *, distributed: DistributedController | None = None,
+) -> FastAPI:
     @asynccontextmanager
     async def lifespan(app: FastAPI) -> AsyncIterator[None]:
         app.state.tokenizer = await asyncio.to_thread(load_tokenizer, model_dir)
-        async with Controller(executor, require_ready=False) as controller:
+        runtime = distributed if distributed is not None else Controller(executor, require_ready=False)
+        async with runtime as controller:
             app.state.controller = controller
             yield
 
     app = FastAPI(lifespan=lifespan)
 
     def available() -> bool:
+        if distributed is not None:
+            return all(endpoint.descriptor is not None for endpoint in (distributed.prefill, distributed.decode))
         descriptor = app.state.controller.descriptor
         return (
             descriptor is not None and descriptor.model_revision == MODEL_REVISION
@@ -102,6 +109,11 @@ def create_app(model_dir: str | None, executor: str) -> FastAPI:
     async def ready() -> dict[str, str]:
         if not available():
             raise HTTPException(503, "executor is unavailable")
+        if distributed is not None:
+            try:
+                await distributed.describe()
+            except (RuntimeError, ValueError, grpc.aio.AioRpcError) as error:
+                raise HTTPException(503, "executor pair is unavailable") from error
         return {"status": "ready"}
 
     @app.get("/metrics", response_class=PlainTextResponse)
@@ -109,9 +121,22 @@ def create_app(model_dir: str | None, executor: str) -> FastAPI:
         if not available():
             raise HTTPException(503, "executor is unavailable")
         try:
-            stats = await app.state.controller.stub.Describe(DescribeRequest(protocol_version=VERSION), timeout=1)
+            if distributed is not None:
+                descriptors = await distributed.describe()
+            else:
+                descriptors = (await app.state.controller.stub.Describe(
+                    DescribeRequest(protocol_version=VERSION), timeout=1,
+                ),)
         except grpc.aio.AioRpcError as error:
             raise rpc_http_error(error) from error
+        except (RuntimeError, ValueError) as error:
+            raise HTTPException(503, "executor pair is unavailable") from error
+        return PlainTextResponse(
+            "".join(render_metrics(stats, distributed is not None) for stats in descriptors),
+            media_type="text/plain; version=0.0.4",
+        )
+
+    def render_metrics(stats: Descriptor, split: bool) -> str:
         values = {
             "active_requests": stats.active_requests,
             "active_caches": stats.active_caches,
@@ -128,10 +153,11 @@ def create_app(model_dir: str | None, executor: str) -> FastAPI:
             "handoffs_total": stats.handoffs,
             "network_kv_bytes_total": stats.network_kv_bytes,
         }
-        return PlainTextResponse(
-            "".join(f"mini_pd_{name} {value}\n" for name, value in values.items()),
-            media_type="text/plain; version=0.0.4",
-        )
+        label = f'{{role="{stats.role}"}}' if split else ""
+        if split:
+            values.update(active_ipc_slabs=stats.active_ipc_slabs, ipc_slab_bytes=stats.ipc_slab_bytes,
+                          ipc_imports_total=stats.ipc_imports)
+        return "".join(f"mini_pd_{name}{label} {value}\n" for name, value in values.items())
 
     @app.post("/v1/chat/completions", response_model=None)
     async def chat(body: ChatRequest) -> StreamingResponse | dict[str, object]:
@@ -158,7 +184,9 @@ def create_app(model_dir: str | None, executor: str) -> FastAPI:
             first = await anext(events)
         except grpc.aio.AioRpcError as error:
             raise rpc_http_error(error) from error
-        except (RuntimeError, TimeoutError) as error:
+        except CapacityError as error:
+            raise HTTPException(429, str(error)) from error
+        except (RuntimeError, TimeoutError, ValueError) as error:
             raise HTTPException(503, "executor is unavailable") from error
 
         base = {"id": f"chatcmpl-{uuid4().hex}", "created": int(time()), "model": MODEL_ID}
@@ -219,10 +247,23 @@ def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--model-dir", default=os.environ.get("MINI_PD_MODEL_DIR"))
     parser.add_argument("--executor", default="127.0.0.1:50051")
+    parser.add_argument("--prefill")
+    parser.add_argument("--decode")
+    for name in ("total", "fixed", "prefill-kv", "decode-kv", "staging"):
+        parser.add_argument(f"--{name}-mib", type=int)
     parser.add_argument("--listen", default="127.0.0.1")
     parser.add_argument("--port", type=int, default=8080)
     args = parser.parse_args()
-    uvicorn.run(create_app(args.model_dir, args.executor), host=args.listen, port=args.port)
+    runtime = None
+    if args.prefill or args.decode:
+        quotas = (args.total_mib, args.fixed_mib, args.prefill_kv_mib, args.decode_kv_mib, args.staging_mib)
+        if not args.prefill or not args.decode or any(quota is None for quota in quotas):
+            parser.error("split mode requires both Executors and all MiB budgets")
+        runtime = DistributedController(
+            args.prefill, args.decode, budget=DeviceBudget(*(quota * 1024**2 for quota in quotas)),
+            model_revision=MODEL_REVISION,
+        )
+    uvicorn.run(create_app(args.model_dir, args.executor, distributed=runtime), host=args.listen, port=args.port)
     return 0
 
 

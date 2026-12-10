@@ -93,7 +93,7 @@ class KVLayout:
                 yield head, start, min(start + tokens_per_chunk, prompt_len)
 
 
-def _credentials(transfer_id: str, secret: str) -> bytes:
+def transfer_header(transfer_id: str, secret: str) -> bytes:
     identifier = transfer_id.encode("utf-8")
     token = secret.encode("utf-8")
     if not (1 <= len(identifier) <= _MAX_ID_BYTES and 1 <= len(token) <= _MAX_ID_BYTES):
@@ -144,7 +144,7 @@ async def write_cache(
             if tensor.device.type != "cpu" and stage is None:
                 raise ValueError("GPU KV transfer requires an executor-owned staging callback")
 
-    writer.write(_credentials(transfer_id, secret) + manifest)
+    writer.write(transfer_header(transfer_id, secret) + manifest)
     digest = hashlib.sha256(manifest)
     index = offset = 0
     for layer_idx, layer in enumerate(cache.layers):

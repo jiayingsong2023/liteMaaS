@@ -34,6 +34,11 @@ message Descriptor {
   uint32 free_kv_blocks = 21;
   bool paged_decode_enabled = 22;
   uint64 paged_decode_steps = 23;
+  string kv_transport = 24;
+  uint32 active_ipc_slabs = 25;
+  uint64 ipc_slab_bytes = 26;
+  uint64 ipc_imports = 27;
+  bool ipc_poisoned = 28;
 }
 message AttemptKey {
   uint32 protocol_version = 1;
