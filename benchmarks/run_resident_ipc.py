@@ -31,8 +31,9 @@ CASES = (
     ("3968+16/c4", 4, (SHAPES[2],)),
     ("mixed/c4", 4, (SHAPES[0], SHAPES[2])),
 )
-KV_MIB = 192
+KV_MIB = 256
 STAGING_MIB = 256
+REQUEST_TIMEOUT = 120
 IDLE = ("active_requests", "active_caches", "reserved_kv_bytes", "active_ipc_slabs", "ipc_slab_bytes")
 COUNTERS = ("prefill_steps", "prefill_chunks", "decode_steps", "paged_decode_steps", "network_kv_bytes", "ipc_imports")
 
@@ -65,7 +66,7 @@ def request(url: str, prompt: str, limit: int, expected_len: int) -> dict[str, o
     }).encode()
     call = Request(url + "/v1/chat/completions", payload, {"Content-Type": "application/json"})
     start = perf_counter_ns()
-    with urlopen(call, timeout=60) as response:
+    with urlopen(call, timeout=REQUEST_TIMEOUT + 10) as response:
         data = response.read()
         end = perf_counter_ns()
     result = json.loads(data)
@@ -133,7 +134,9 @@ async def cancellation_probe(
     async def generate(length: int, limit: int, cancel_at: int | None = None) -> dict[str, object]:
         tokens: list[int] = []
         reason = ""
-        async with aclosing(controller.generate(prompts[length][1], max_new_tokens=limit)) as events:
+        async with aclosing(controller.generate(
+            prompts[length][1], max_new_tokens=limit, timeout=REQUEST_TIMEOUT,
+        )) as events:
             async for event in events:
                 tokens.append(event.token_id)
                 reason = event.finish_reason
@@ -171,7 +174,7 @@ async def trial(
         assert all(s.kv_transport == mode for s in before)
         async with child(
             "-m", "mini_pd_engine.gateway", *common, "--prefill", addresses[0], "--decode", addresses[1],
-            "--port", str(args.http_port), *budget_options,
+            "--port", str(args.http_port), "--request-timeout", str(REQUEST_TIMEOUT), *budget_options,
         ) as gateway:
             async with asyncio.timeout(45):
                 while gateway.returncode is None:
@@ -236,7 +239,8 @@ async def run(args: argparse.Namespace) -> None:
     prompts = {length: exact_prompt(tokenizer, length) for length, _ in SHAPES}
     report = {
         "schema": 1, "model_revision": MODEL_REVISION, "source_commit": args.source_commit,
-        "requests_per_scenario": args.requests, "rounds": [],
+        "requests_per_scenario": args.requests, "request_timeout_s": REQUEST_TIMEOUT,
+        "kv_mib_per_worker": KV_MIB, "tcp_staging_mib": STAGING_MIB, "rounds": [],
         "prompt_sha256": {n: sha256(json.dumps(ids).encode()).hexdigest() for n, (_, ids) in prompts.items()},
     }
     reference = None

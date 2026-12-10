@@ -81,7 +81,10 @@ def rpc_http_error(error: grpc.aio.AioRpcError) -> HTTPException:
 
 def create_app(
     model_dir: str | None, executor: str, *, distributed: DistributedController | None = None,
+    request_timeout: float = 30,
 ) -> FastAPI:
+    if not 0 < request_timeout <= 300:
+        raise ValueError("request timeout must be in (0, 300]")
     @asynccontextmanager
     async def lifespan(app: FastAPI) -> AsyncIterator[None]:
         app.state.tokenizer = await asyncio.to_thread(load_tokenizer, model_dir)
@@ -179,7 +182,7 @@ def create_app(
             raise HTTPException(400, str(error)) from error
         if not ids or len(ids) + limit > 4096:
             raise HTTPException(400, "prompt plus output limit exceeds the model context budget")
-        events = app.state.controller.generate(ids, max_new_tokens=limit)
+        events = app.state.controller.generate(ids, max_new_tokens=limit, timeout=request_timeout)
         try:
             first = await anext(events)
         except grpc.aio.AioRpcError as error:
@@ -253,6 +256,7 @@ def main() -> int:
         parser.add_argument(f"--{name}-mib", type=int)
     parser.add_argument("--listen", default="127.0.0.1")
     parser.add_argument("--port", type=int, default=8080)
+    parser.add_argument("--request-timeout", type=float, default=30)
     args = parser.parse_args()
     runtime = None
     if args.prefill or args.decode:
@@ -263,7 +267,10 @@ def main() -> int:
             args.prefill, args.decode, budget=DeviceBudget(*(quota * 1024**2 for quota in quotas)),
             model_revision=MODEL_REVISION,
         )
-    uvicorn.run(create_app(args.model_dir, args.executor, distributed=runtime), host=args.listen, port=args.port)
+    if not 0 < args.request_timeout <= 300:
+        parser.error("request timeout must be in (0, 300]")
+    app = create_app(args.model_dir, args.executor, distributed=runtime, request_timeout=args.request_timeout)
+    uvicorn.run(app, host=args.listen, port=args.port)
     return 0
 
 
