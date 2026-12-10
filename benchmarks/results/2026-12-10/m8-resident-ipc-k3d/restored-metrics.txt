@@ -1,0 +1,14 @@
+mini_pd_active_requests 0
+mini_pd_active_caches 0
+mini_pd_reserved_kv_bytes 0
+mini_pd_prefill_steps_total 2
+mini_pd_prefill_chunks_total 2
+mini_pd_prefill_chunk_limit 512
+mini_pd_decode_burst_limit 2
+mini_pd_kv_block_size 16
+mini_pd_free_kv_blocks 682
+mini_pd_paged_decode_enabled 1
+mini_pd_paged_decode_steps_total 18
+mini_pd_decode_steps_total 18
+mini_pd_handoffs_total 2
+mini_pd_network_kv_bytes_total 0

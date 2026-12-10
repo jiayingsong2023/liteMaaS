@@ -202,6 +202,33 @@ Both commands can record device-wide memory samples using `--vram-file "$VRAM_FI
 
 Use `--transport paired --rounds 6 --warmup-pairs 1 --tcp-kv-mib 13` for the 1024-token comparison with a smaller TCP KV pool. The K3d test ran this comparison in one GPU Job with both workers in the same container. [K3d paired timings](docs/verification.md#k3d-single-pod-hip-ipc-comparison)
 
+### Resident Prefill and Decode service
+
+Run the pair and Gateway in separate terminals in the same Pod or host loopback namespace. Start the Gateway after both Executor addresses are printed. The pair keeps both models loaded and supervises shutdown in Decode-then-Prefill order. Set `--kv-transport hip-ipc` to enable same-GPU IPC with BF16 paged KV. The default pair transport is TCP.
+
+```bash
+uv run --locked --offline mini-pd-remote --model-dir "$MODEL_DIR" serve-pair \
+  --kv-transport hip-ipc --kv-mib 256 --staging-mib 256 \
+  --prefill-chunk-tokens 512 --token-budget 512
+
+uv run --locked --offline mini-pd-openai --model-dir "$MODEL_DIR" \
+  --prefill 127.0.0.1:50051 --decode 127.0.0.1:50052 \
+  --total-mib 8192 --fixed-mib 5120 --prefill-kv-mib 256 --decode-kv-mib 256 --staging-mib 256 \
+  --request-timeout 120
+```
+
+The split Gateway serves `/v1/chat/completions` and exposes per-role `/metrics`, including active IPC slabs and their bytes. Each request owns a separate slab. Decode imports the initialized pages and appends directly into them. Prefill frees the allocation after its local reference and the Decode mapping have both closed. A missing mapping-close acknowledgement retains the allocation and retires the supervised pair. Configure the process or Pod restart policy to start a fresh pair after a failure.
+
+This deployment uses trusted local processes and one physical ROCm GPU. Both workers keep independent model weights. The cluster's existing hybrid Helm deployment uses its normal transport settings.
+
+```bash
+uv run --locked --offline python benchmarks/run_resident_ipc.py \
+  --model-dir "$MODEL_DIR" --source-commit "$(git rev-parse HEAD)" \
+  --pairs 2 --requests 12 --output /tmp/m8-resident-ipc.json
+```
+
+The runner starts the same split HTTP service for both transports, alternates transport order, warms each worker pair, and reports end-to-end request throughput, generated-token throughput, P95 latency, and KV recovery after completions and cancellation. [Resident service results](docs/verification.md#k3d-resident-split-service-with-hip-ipc)
+
 ## Verify
 
 ```bash

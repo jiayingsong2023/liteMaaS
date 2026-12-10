@@ -227,3 +227,33 @@ The Job also passed cooperative cancellation after T2 and SIGKILL of a mapped im
 [Paired timing summary and deployment identity](../benchmarks/results/2026-12-10/m8-hip-ipc-k3d/summary.json) · [1024-token raw trials](../benchmarks/results/2026-12-10/m8-hip-ipc-k3d/paired-1024.json) · [3968-token raw trials](../benchmarks/results/2026-12-10/m8-hip-ipc-k3d/paired-3968.json)
 
 [Cancellation after T2](../benchmarks/results/2026-12-10/m8-hip-ipc-k3d/cancel-after-t2.json) · [Killed importer](../benchmarks/results/2026-12-10/m8-hip-ipc-k3d/kill-importer.json) · [Job manifest](../benchmarks/results/2026-12-10/m8-hip-ipc-k3d/job.json)
+
+### K3d resident split service with HIP IPC
+
+The split Gateway used one resident Prefill process and one resident Decode process in a single container on the Radeon 8060S. Both transports used the pinned BF16 Qwen2.5-0.5B-Instruct model, 16-token KV pages, 512-token Prefill chunks, and the same 256 MiB KV reservation per worker. The TCP staging limit was 256 MiB. Neither transport shared model weights across workers.
+
+The runner warmed all three prompt shapes before measuring each resident pair. It ran two blocks in TCP/IPC and IPC/TCP order. Each transport completed 12 requests per scenario in each block. The client timed the loopback JSON chat completion from HTTP dispatch through the last response byte, including tokenization, Prefill, KV handoff and Decode. The P95 uses nearest rank on the 24 observations per scenario. Throughput divides the completed requests or generated tokens by the sum of the two block wall times. Model startup and warmup are outside the measurement window.
+
+The TCP pilot exposed a fixed two-second deadline on the source release RPC. At four-way concurrency it could queue behind another export. The source release now uses the remaining request deadline. Both measured modes use the same 120-second HTTP request budget. The split service still defaults to 30 seconds when this setting is omitted.
+
+A pilot using the 128-token prompt in the mixed case produced different completion lengths across resident worker restarts. The measured mixed case alternates 1024+32 and 3968+16, and the 128+32 case remains in a separately recorded diagnostic. The older [M7 numerical acceptance](#m7-k3d-default-paged-decode-acceptance) also observed space versus EOS at step 21 on this prompt. The cause of the resident short-fixture variation has yet to be isolated.
+
+| Prompt + output cap | Concurrency | TCP requests/s | IPC requests/s | TCP tokens/s | IPC tokens/s | TCP P95 | IPC P95 |
+|---|---:|---:|---:|---:|---:|---:|---:|
+| 1024 + 32 | 1 | 0.599 | 1.655 | 12.58 | 34.76 | 1.767 s | 0.640 s |
+| 1024 + 32 | 2 | 0.630 | 1.751 | 13.24 | 36.78 | 3.314 s | 1.266 s |
+| 1024 + 32 | 4 | 0.677 | 1.848 | 14.21 | 38.80 | 7.527 s | 2.628 s |
+| 3968 + 16 | 4 | 0.182 | 0.559 | 1.82 | 5.59 | 26.534 s | 8.162 s |
+| 1024 + 32 and 3968 + 16 | 4 | 0.301 | 0.950 | 4.66 | 14.72 | 20.133 s | 5.688 s |
+
+The 120 paired timed responses agreed on text, completion token count and finish reason. The separately recorded 128+32 diagnostic produced 32 tokens and finished by length in all four TCP observations. All four IPC observations stopped after 21 tokens. The equal-output performance table excludes that diagnostic.
+
+The Decode workers took the same number of paged Decode steps as implied by the measured output token counts and performed zero Prefill. TCP moved 2,812,280,832 bytes of KV payload at each endpoint over the measured workloads. IPC imported 120 slabs and moved zero KV tensor payload bytes through the socket. The socket still carries the handle and lifetime messages.
+
+The two roles returned to 1,365 free pages each after all ten IPC workload blocks and all four concurrent cancellation probes. Active requests, caches, reserved bytes, IPC slab counts and slab bytes all reached zero. Cancelled requests stopped after T1 or T2 while a second request finished normally. The slowest IPC post-workload poll took 3.98 ms, and the slowest IPC post-cancellation poll took 2.98 ms. These windows start after the batch or probe has ended and include the descriptor RPCs.
+
+The Job also killed a resident Decode worker with one mapping live on each role. The supervisor retired the old pair and a restarted pair with fresh epochs produced the expected 21 tokens and drained both roles. Unexpected loss of the exporting Prefill process while Decode holds a mapping remains outside the validated lifecycle.
+
+The Job ran source `54d5e53` on `k3d-mini-pd-m5-four-agent-0`. It used the existing M7 ROCm dependency image with a read-only mounted project wheel. The archive records the GPU UUID, wheel digest and raw HTTP timestamps. [Summary](../benchmarks/results/2026-12-10/m8-resident-ipc-k3d/summary.json) · [Raw requests and recovery observations](../benchmarks/results/2026-12-10/m8-resident-ipc-k3d/paired.json) · [Killed Decode probe](../benchmarks/results/2026-12-10/m8-resident-ipc-k3d/fault.json) · [Job manifest](../benchmarks/results/2026-12-10/m8-resident-ipc-k3d/job.json)
+
+After the Job, the regular M7 Executor returned to one replica. The existing Gateway stayed unready with its old gRPC channel after the Executor endpoint recovered. Recreating the stateless Gateway Pod restored readiness without changing its Deployment spec. JSON and SSE smoke checks passed, and the Executor reported 682 free pages again. The locked test suite passed 133 tests. [Restored HTTP smoke](../benchmarks/results/2026-12-10/m8-resident-ipc-k3d/restored-http.json) · [Restored Executor metrics](../benchmarks/results/2026-12-10/m8-resident-ipc-k3d/restored-metrics.txt)

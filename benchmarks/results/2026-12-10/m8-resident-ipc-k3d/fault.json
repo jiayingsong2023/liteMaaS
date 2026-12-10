@@ -1,0 +1,109 @@
+{
+  "fault": "SIGKILL mapped Decode",
+  "old_pids": {
+    "prefill": 1963,
+    "decode": 1983
+  },
+  "retired_pair_exit_code": 1,
+  "old_epochs": [
+    "9bc03ca9c0f04a2eb365ab24028a77cf",
+    "9d048b31f65e4dec9bd12de5e5975a5f"
+  ],
+  "new_epochs": [
+    "6228ff24423b44ab93bcafbcc1e4be2f",
+    "9d2cc876a1f248698e00f9bbd3a50bc7"
+  ],
+  "live_slabs_before_kill": {
+    "prefill": 1,
+    "decode": 1
+  },
+  "old_workers_exited": true,
+  "new_pair_tokens": [
+    16,
+    220,
+    17,
+    220,
+    18,
+    220,
+    19,
+    220,
+    20,
+    220,
+    21,
+    220,
+    22,
+    220,
+    23,
+    220,
+    24,
+    220,
+    16,
+    15,
+    151645
+  ],
+  "recovery": {
+    "wait_ms": 2.472158,
+    "workers": [
+      {
+        "executor_id": "prefill",
+        "executor_epoch": "6228ff24423b44ab93bcafbcc1e4be2f",
+        "model_revision": "7ae557604adf67be50417f59c2c2f167def9a775",
+        "role": "prefill",
+        "prefill_steps": "1",
+        "layout_id": "bhsd-v1:24:2:64:torch.bfloat16",
+        "cache_budget_bytes": "33554432",
+        "staging_limit_bytes": "67108864",
+        "physical_device_id": "58580000-0000-0000-0000-000000000000",
+        "kv_bytes_per_token": 12288,
+        "prefill_chunks": "2",
+        "prefill_chunk_limit": 512,
+        "decode_burst_limit": 2,
+        "kv_block_size": 16,
+        "free_kv_blocks": 170,
+        "paged_decode_enabled": true,
+        "kv_transport": "hip-ipc",
+        "active_requests": 0,
+        "active_caches": 0,
+        "reserved_kv_bytes": "0",
+        "decode_steps": "0",
+        "handoffs": "0",
+        "network_kv_bytes": "0",
+        "paged_decode_steps": "0",
+        "active_ipc_slabs": 0,
+        "ipc_slab_bytes": "0",
+        "ipc_imports": "0",
+        "ipc_poisoned": false
+      },
+      {
+        "executor_id": "decode",
+        "executor_epoch": "9d2cc876a1f248698e00f9bbd3a50bc7",
+        "model_revision": "7ae557604adf67be50417f59c2c2f167def9a775",
+        "role": "decode",
+        "decode_steps": "20",
+        "layout_id": "bhsd-v1:24:2:64:torch.bfloat16",
+        "cache_budget_bytes": "33554432",
+        "staging_limit_bytes": "67108864",
+        "physical_device_id": "58580000-0000-0000-0000-000000000000",
+        "kv_bytes_per_token": 12288,
+        "prefill_chunk_limit": 512,
+        "decode_burst_limit": 2,
+        "kv_block_size": 16,
+        "free_kv_blocks": 170,
+        "paged_decode_enabled": true,
+        "paged_decode_steps": "20",
+        "kv_transport": "hip-ipc",
+        "ipc_imports": "1",
+        "active_requests": 0,
+        "active_caches": 0,
+        "reserved_kv_bytes": "0",
+        "prefill_steps": "0",
+        "handoffs": "0",
+        "network_kv_bytes": "0",
+        "prefill_chunks": "0",
+        "active_ipc_slabs": 0,
+        "ipc_slab_bytes": "0",
+        "ipc_poisoned": false
+      }
+    ]
+  }
+}
