@@ -1,6 +1,7 @@
 """A supervised, one-request HIP IPC handoff between local ROCm workers."""
 
 import multiprocessing as mp
+from collections.abc import Callable
 from dataclasses import dataclass
 from math import isfinite
 from multiprocessing.connection import Connection
@@ -138,6 +139,7 @@ def _exporter(connection: Connection, request: _Request, peer_pid: int) -> None:
 
 def _decode_import(
     model: Qwen2ForCausalLM, cache: PagedCache, first: int, limit: int, *, cancel_after_t2: bool,
+    on_t2: Callable[[int], None] | None = None,
 ) -> tuple[list[int], str, int]:
     output = [first]
     token = torch.tensor([[first]], dtype=torch.long, device=model.device)
@@ -148,6 +150,8 @@ def _decode_import(
         token_id = int(token.item())
         if not second_ns:
             second_ns = perf_counter_ns()
+            if on_t2 is not None:
+                on_t2(second_ns)
         output.append(token_id)
         if token_id in model.generation_config.eos_token_id:
             finish = "stop"
@@ -186,6 +190,7 @@ def _importer(connection: Connection, request: _Request) -> None:
             if action in {"decode", "cancel-after-t2"}:
                 output, finish, second_ns = _decode_import(
                     model, cache, first, request.limit, cancel_after_t2=action == "cancel-after-t2",
+                    on_t2=lambda when: connection.send({"kind": "t2", "worker_ns": when, "epoch": request.epoch}),
                 )
             elif action != "cancel":
                 raise ValueError("unexpected action for the IPC importer")
@@ -240,18 +245,25 @@ def run_hip_ipc(
             export_child.close()
             _receive(import_parent, deadline, "ready")
             offer = _receive(export_parent, deadline, "offer")
+            forwarded_ns = perf_counter_ns()
             import_parent.send(offer)
             mapped = _receive(import_parent, deadline, "mapped")
             if not exporter.is_alive() or export_parent.poll():
                 raise RuntimeError("exporter did not retain the allocation while mapped")
 
             closed = None
+            received_t2_ns = None
             if action == "kill-importer":
                 _stop(importer)
                 if importer.exitcode != -signal.SIGKILL:
                     raise RuntimeError("importer did not terminate via the injected SIGKILL")
             else:
                 import_parent.send("decode" if action == "lose-close-ack" else action)
+                if action != "cancel":
+                    t2 = _receive(import_parent, deadline, "t2")
+                    received_t2_ns = perf_counter_ns()
+                    if t2["epoch"] != request.epoch:
+                        raise RuntimeError("IPC T2 has a stale epoch")
                 closed = _receive(import_parent, deadline, "closed")
                 if closed["epoch"] != request.epoch:
                     raise RuntimeError("IPC close acknowledgement has a stale epoch")
@@ -288,5 +300,6 @@ def run_hip_ipc(
         "publish_to_mapping_ns": mapped["mapped_ns"] - offer["published_ns"], "map_ns": mapped["map_ns"],
         "publish_to_t2_ns": None if closed is None or closed["second_ns"] is None
         else closed["second_ns"] - offer["published_ns"],
+        "supervisor_offer_to_t2_ns": None if received_t2_ns is None else received_t2_ns - forwarded_ns,
         "importer": closed, "exporter": released,
     }

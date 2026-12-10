@@ -94,7 +94,11 @@ def test_ipc_decode_never_appends_after_terminal_event(
         return torch.tensor([[next(tokens)]]), torch.empty(0)
 
     monkeypatch.setattr(ipc_experiment, "paged_decode_step", decode)
-    output, reason, second = ipc_experiment._decode_import(model, cache, 7, 4, cancel_after_t2=cancel)
+    timestamps: list[int] = []
+    output, reason, second = ipc_experiment._decode_import(
+        model, cache, 7, 4, cancel_after_t2=cancel, on_t2=timestamps.append,
+    )
     assert output == expected and reason == finish and second > 0
     assert inputs == expected[:-1]
+    assert timestamps == [second]
     cache.close()

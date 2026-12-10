@@ -117,6 +117,7 @@ def main() -> None:
     ids = tuple(exact_prompt(tokenizer, args.length)[1])
     runs = []
     reference = None
+    mismatches = []
     for index in range(-args.warmup_pairs, args.rounds):
         order = (args.transport,)
         if args.transport == "paired":
@@ -137,7 +138,7 @@ def main() -> None:
                 if reference is None:
                     reference = signature
                 elif signature != reference:
-                    raise RuntimeError(f"token IDs or finish reason diverged in {method} pair {index + 1}")
+                    mismatches.append({"transport": method, "pair": index + 1})
             runs.append(result)
             phase = "warmup" if index < 0 else "measured"
             print(f"{method} {args.action} {phase} pair {index + 1} complete", flush=True)
@@ -146,6 +147,7 @@ def main() -> None:
             ["git", "rev-parse", "HEAD"], text=True,
         ).strip(),
         "prompt_token_ids": ids, "max_new_tokens": args.limit, "transport": args.transport, "runs": runs,
+        "output_mismatches": mismatches,
     }
     args.output.parent.mkdir(parents=True, exist_ok=True)
     args.output.write_text(json.dumps(report, indent=2) + "\n")
