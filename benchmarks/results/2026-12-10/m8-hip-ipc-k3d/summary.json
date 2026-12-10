@@ -1,0 +1,97 @@
+{
+  "source_commit": "3b9089a43d0f2207c8b7f65508c6c421c4d12fa9",
+  "job": "m8-ipc-fqe6qw",
+  "runtime": {
+    "gpu": "AMD Radeon 8060S",
+    "visible_devices": 1,
+    "uuid": "58580000-0000-0000-0000-000000000000",
+    "torch": "2.9.1+rocm7.1.0.git351ff442",
+    "hip": "7.1.25424-4179531dcd",
+    "wheel_sha256": "e69b92ee86af4841554ede30aec30f873ec7129164b018efbac6bbcc3203ff05",
+    "pod": "m8-ipc-fqe6qw-tzcwx",
+    "arch": "gfx1151",
+    "pidfd": true
+  },
+  "node": "k3d-mini-pd-m5-four-agent-0",
+  "image_id": "sha256:0a76c8f94cf7e2ff5bb0df88985d36090f0fde82b5a196d925000e7a1eb7f217",
+  "containers": 1,
+  "results": {
+    "1024": {
+      "greedy_tokens": 21,
+      "median_pair_speedup": 2.811,
+      "ipc_faster_pairs": 6,
+      "paired": {
+        "ipc": {
+          "t2_samples_ms": [
+            518.46,
+            525.848,
+            515.273,
+            504.721,
+            524.06,
+            517.23
+          ],
+          "median_t2_ms": 517.845,
+          "max_device_peak_gib": 4.061,
+          "payload_bytes": 0,
+          "median_map_ms": 1.085,
+          "median_handle_export_ms": 0.366
+        },
+        "tcp": {
+          "t2_samples_ms": [
+            1436.064,
+            1457.292,
+            1501.89,
+            1439.249,
+            1448.314,
+            1492.278
+          ],
+          "median_t2_ms": 1452.803,
+          "max_device_peak_gib": 4.075,
+          "payload_bytes": 12582912,
+          "median_export_rpc_ms": 862.539
+        }
+      }
+    },
+    "3968": {
+      "greedy_tokens": 10,
+      "median_pair_speedup": 8.002,
+      "ipc_faster_pairs": 6,
+      "paired": {
+        "ipc": {
+          "t2_samples_ms": [
+            521.141,
+            515.045,
+            511.656,
+            515.299,
+            540.642,
+            530.774
+          ],
+          "median_t2_ms": 518.22,
+          "max_device_peak_gib": 4.763,
+          "payload_bytes": 0,
+          "median_map_ms": 0.898,
+          "median_handle_export_ms": 0.566
+        },
+        "tcp": {
+          "t2_samples_ms": [
+            4211.158,
+            4114.34,
+            4162.489,
+            4130.32,
+            4192.588,
+            4216.91
+          ],
+          "median_t2_ms": 4177.538,
+          "max_device_peak_gib": 4.806,
+          "payload_bytes": 48758784,
+          "median_export_rpc_ms": 3386.879
+        }
+      }
+    }
+  },
+  "restored_service": {
+    "text": "Hello! How can I assist you today?",
+    "finish_reason": "stop",
+    "sse_chunks": 11
+  }
+}

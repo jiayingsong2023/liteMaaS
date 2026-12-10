@@ -1,0 +1,93 @@
+{
+  "apiVersion": "batch/v1",
+  "kind": "Job",
+  "metadata": {
+    "name": "m8-ipc-fqe6qw"
+  },
+  "spec": {
+    "backoffLimit": 0,
+    "activeDeadlineSeconds": 720,
+    "template": {
+      "metadata": {
+        "labels": {
+          "app.kubernetes.io/name": "mini-pd-hip-ipc-benchmark"
+        }
+      },
+      "spec": {
+        "restartPolicy": "Never",
+        "automountServiceAccountToken": false,
+        "containers": [
+          {
+            "image": "mini-pd-engine:m7-rocm-464e761",
+            "imagePullPolicy": "Never",
+            "securityContext": {
+              "allowPrivilegeEscalation": false,
+              "capabilities": {
+                "drop": [
+                  "ALL"
+                ]
+              },
+              "seccompProfile": {
+                "type": "RuntimeDefault"
+              }
+            },
+            "resources": {
+              "limits": {
+                "amd.com/gpu": "1"
+              },
+              "requests": {
+                "amd.com/gpu": "1"
+              }
+            },
+            "volumeMounts": [
+              {
+                "mountPath": "/models/qwen",
+                "name": "model",
+                "readOnly": true
+              },
+              {
+                "name": "input",
+                "mountPath": "/opt/m8-input",
+                "readOnly": true
+              }
+            ],
+            "name": "benchmark",
+            "command": [
+              "bash",
+              "/opt/m8-input/run-in-pod.sh"
+            ],
+            "env": [
+              {
+                "name": "M8_SOURCE_COMMIT",
+                "value": "3b9089a43d0f2207c8b7f65508c6c421c4d12fa9"
+              }
+            ]
+          }
+        ],
+        "securityContext": {
+          "supplementalGroups": [
+            992
+          ]
+        },
+        "nodeSelector": {
+          "mini-pd-engine.io/role": "gpu"
+        },
+        "volumes": [
+          {
+            "hostPath": {
+              "path": "/models/qwen",
+              "type": "Directory"
+            },
+            "name": "model"
+          },
+          {
+            "name": "input",
+            "configMap": {
+              "name": "m8-ipc-fqe6qw"
+            }
+          }
+        ]
+      }
+    }
+  }
+}

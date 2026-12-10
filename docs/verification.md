@@ -206,3 +206,24 @@ The 1024-token latency is a median across three fresh-process trials. The 3968-t
 [1024-token IPC](../benchmarks/results/2026-12-10/m8-hip-ipc/ipc-1024.json) · [1024-token TCP](../benchmarks/results/2026-12-10/m8-hip-ipc/tcp-1024.json) · [3968-token IPC](../benchmarks/results/2026-12-10/m8-hip-ipc/ipc-3968.json) · [3968-token TCP](../benchmarks/results/2026-12-10/m8-hip-ipc/tcp-3968.json)
 
 [Pre-Decode cancellation](../benchmarks/results/2026-12-10/m8-hip-ipc/cancel.json) · [Cancellation after T2](../benchmarks/results/2026-12-10/m8-hip-ipc/cancel-after-t2.json) · [Importer death](../benchmarks/results/2026-12-10/m8-hip-ipc/kill-importer.json) · [Lost close acknowledgement](../benchmarks/results/2026-12-10/m8-hip-ipc/lose-close-ack.json)
+
+### K3d single-Pod HIP IPC comparison
+
+An isolated Kubernetes Job requested one `amd.com/gpu` and ran one container on the Radeon 8060S node. Both Prefill and Decode were fresh child processes inside that container for every trial. The Job used the existing M7 ROCm image and loaded the M8 project wheel and benchmark scripts from its read-only input volume. The regular Executor's replica count was temporarily set to zero to give the Job the only GPU allocation.
+
+Each prompt length ran one warmup pair and six measured IPC/TCP pairs, alternating which transport ran first. Both transports used identical token IDs, model revision, BF16 precision, 512-token Prefill chunks and a 16-token page size. IPC used one dedicated slab of 66 or 249 pages. TCP used per-worker pools of 69 or 250 pages with the CLI budgets rounded to 13 or 47 MiB.
+
+The latency clock is in the controller for both paths. It starts when the IPC supervisor sends the sealed offer or when the TCP controller invokes `ExportCache`, and stops when the controller receives T2. It includes the handoff's control messages and the first Decode execution in each fresh worker. IPC handle export and mapping are recorded separately. Model startup and Prefill are outside the latency window. Peak VRAM samples cover the full trial, including model loading and the transport's allocated pools.
+
+| Prompt tokens | IPC median to T2 | TCP median to T2 | Median speedup across pairs | Sampled VRAM peak, IPC / TCP |
+|---|---:|---:|---:|---:|
+| 1024 | 517.85 ms | 1452.80 ms | 2.81× | 4.061 / 4.075 GiB |
+| 3968 | 518.22 ms | 4177.54 ms | 8.00× | 4.763 / 4.806 GiB |
+
+IPC reached T2 sooner in all 12 measured pairs. The 1024-token requests generated 21 tokens, and the 3968-token requests generated 10. Both transports agreed on every token ID and the EOS finish. IPC moved zero KV payload bytes through host memory. TCP moved 12 MiB and 46.5 MiB for the two lengths. Median handle mapping took approximately 1 ms. These latency measurements cover the handoff in the one-request experiment.
+
+The Job also passed cooperative cancellation after T2 and SIGKILL of a mapped importer. The exporter freed after a confirmed close and retired the allocation after peer exit when the importer was killed. After the Job released the GPU, the original M7 Executor and Gateway were restored and passed JSON/SSE smoke checks. The Executor reported 682 free pages and zero active requests, caches and reserved KV. The locked suite passed 128 tests.
+
+[Paired timing summary and deployment identity](../benchmarks/results/2026-12-10/m8-hip-ipc-k3d/summary.json) · [1024-token raw trials](../benchmarks/results/2026-12-10/m8-hip-ipc-k3d/paired-1024.json) · [3968-token raw trials](../benchmarks/results/2026-12-10/m8-hip-ipc-k3d/paired-3968.json)
+
+[Cancellation after T2](../benchmarks/results/2026-12-10/m8-hip-ipc-k3d/cancel-after-t2.json) · [Killed importer](../benchmarks/results/2026-12-10/m8-hip-ipc-k3d/kill-importer.json) · [Job manifest](../benchmarks/results/2026-12-10/m8-hip-ipc-k3d/job.json)

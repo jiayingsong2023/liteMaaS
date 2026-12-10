@@ -200,6 +200,8 @@ uv run --locked --offline python benchmarks/run_hip_ipc.py \
 
 Both commands can record device-wide memory samples using `--vram-file "$VRAM_FILE"`. The IPC command also supports `--action cancel`, `cancel-after-t2`, `kill-importer`, and `lose-close-ack`. [HIP IPC evidence and experiment bounds](docs/verification.md#m8-single-gpu-hip-ipc-kv-handoff)
 
+Use `--transport paired --rounds 6 --warmup-pairs 1 --tcp-kv-mib 13` for the 1024-token comparison with a smaller TCP KV pool. The K3d test ran this comparison in one GPU Job with both workers in the same container. [K3d paired timings](docs/verification.md#k3d-single-pod-hip-ipc-comparison)
+
 ## Verify
 
 ```bash
