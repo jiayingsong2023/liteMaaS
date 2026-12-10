@@ -16,7 +16,7 @@ class BlockPool:
 
     def __init__(
         self, *, capacity: int, block_size: int, num_layers: int, num_kv_heads: int,
-        head_dim: int, dtype: torch.dtype, device: torch.device,
+        head_dim: int, dtype: torch.dtype, device: torch.device, storage: torch.Tensor | None = None,
     ) -> None:
         if capacity < 0 or min(block_size, num_layers, num_kv_heads, head_dim) < 1:
             raise ValueError("block pool capacity must be nonnegative and block dimensions must be positive")
@@ -29,7 +29,13 @@ class BlockPool:
         self.device = torch.device(device)
         self._free = deque(range(capacity))
         self._leases: dict[object, tuple[int, ...]] = {}
-        self._storage: torch.Tensor | None = None
+        self._shape = (num_layers, 2, num_kv_heads, capacity, block_size, head_dim)
+        if storage is not None and (
+            storage.shape != self._shape or storage.dtype != dtype
+            or storage.device != self.device or not storage.is_contiguous()
+        ):
+            raise ValueError("external KV storage does not match the block pool")
+        self._storage = storage
 
     @property
     def free_blocks(self) -> int:
@@ -49,8 +55,7 @@ class BlockPool:
         if self._storage is None:
             # [layer, K_or_V, head, physical_page, page_token, head_dim]
             self._storage = torch.empty(
-                (self.num_layers, 2, self.num_kv_heads, self.capacity, self.block_size, self.head_dim),
-                dtype=self.dtype, device=self.device,
+                self._shape, dtype=self.dtype, device=self.device,
             )
         return self._storage[layer]
 
@@ -134,6 +139,23 @@ class PagedCache(Cache):
             self.pool._release(self._owner)
             self._indices = None
             self._closed = True
+
+    @classmethod
+    def adopt_prefix(cls, pool: BlockPool, max_tokens: int, prefix_tokens: int) -> "PagedCache":
+        """Adopt a sealed, sequentially laid out prefix from a dedicated IPC slab."""
+        required = (max_tokens + pool.block_size - 1) // pool.block_size
+        if (pool._storage is None or pool.free_blocks != pool.capacity
+                or pool.capacity != required or not 1 <= prefix_tokens < max_tokens):
+            raise ValueError("IPC import requires a fresh dedicated pool and a valid sealed prefix")
+        cache = cls(pool, max_tokens)
+        if cache.block_table != tuple(range(required)):
+            cache.close()
+            raise ValueError("IPC import requires sequential physical pages")
+        for layer in cache.layers:
+            assert isinstance(layer, _PagedLayer)
+            layer._length = prefix_tokens
+            layer.is_initialized = True
+        return cache
 
     def _pieces(self, start: int, stop: int) -> Iterator[tuple[int, int, int]]:
         table = self.block_table
