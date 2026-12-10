@@ -103,3 +103,15 @@ The open-loop stability run paced 1,000 mixed requests at 3.5 requests/s. All co
 [3.5 requests/s stability trace](../benchmarks/results/2026-12-09/m6-acceptance/gateway-open-loop-3.5rps.json) · [5 requests/s backpressure trace](../benchmarks/results/2026-12-09/m6-acceptance/gateway-open-loop-5rps.json)
 
 A live gRPC probe from the Gateway Pod cancelled a 3968-token prompt after its first Prefill slice. The request was holding a 48 MiB KV reservation. Prefill returned `CANCELLED`, the completed-prompt counter did not advance, and the Executor returned to zero active requests, live caches and KV reservation. Seven subsequent serial requests completed. The probe captured their exact token IDs and finish reasons. [Live gRPC trace](../benchmarks/results/2026-12-09/m6-acceptance/gateway-grpc-probe.json)
+
+## M7 Paged Cache verification
+
+The first paged backend uses an executor-local pool of fixed-width KV blocks, with one ordered logical block table per request. Admission rounds each reservation up to a whole block. A Shared Executor handoff keeps the same block table and invalidates the old Prefill reference. The original contiguous backend remains the default. Page tables have one owner and each configured pool allocates its backing slab on first write.
+
+The locked test suite passed 104 tests, including 250 seeded allocation and release operations, fragmented multi-layer reads, rejection of stale references, and resource recovery after cancellation or a failed copy. The transfer suite compares the entire v1 wire stream from contiguous and fragmented paged sources byte for byte. It also covers both mixed backend combinations, differing page sizes, and lost Commit ACK recovery. Helm lint passed for the default and four-node values.
+
+On 2026-12-10, the pinned BF16 Qwen2.5-0.5B-Instruct snapshot ran on Radeon 8060S with 16-token KV blocks and 512-token Prefill slices. For the four archived cases with prompt lengths of 128, 512, 1024, and 3968 tokens, the paged and contiguous paths returned identical greedy token IDs and finish reasons. The largest absolute logit difference was zero across those cases. A ROCm loopback TCP run used distinct executor workers and model instances in one process. It transferred 12,582,912 bytes from a 16-token source pool to a 32-token destination pool. The destination ran zero Prefill steps and 20 Decode steps. Both executors drained their KV reservations and restored all 682 and 341 physical blocks, respectively.
+
+The attention adapter gathers contiguous tensors from the pages for each forward, so the gather cost grows with context length. TCP v1 exports only the real logical token bytes and receives the full checked payload into host staging before filling destination pages. These checks establish storage, transfer and output parity for the exercised workloads. They include single-run timing observations for reproducibility.
+
+[ROCm parity and TCP report](../benchmarks/results/2026-12-10/m7-paged/rocm.json) · [Paged benchmark smoke report](../benchmarks/results/2026-12-10/m7-paged/smoke.json)

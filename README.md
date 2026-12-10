@@ -156,6 +156,20 @@ uv run --locked --offline python benchmarks/run_stability.py \
 
 The open-loop run sends a seeded mix independently of request completion. It records planned and actual dispatch times, responses, resource counters and device VRAM samples. Run it against an idle Gateway with the M6 metrics enabled. The strict completion check records rejections in the report and exits nonzero if a request is rejected.
 
+## M7 Paged Cache
+
+Set `--kv-block-size 16` on the local CLI or on `mini-pd-remote serve` to use 16-token KV pages. The Helm setting is `executor.kvBlockSize=16` when using images built with M7 support. Omitting the setting selects the contiguous cache. The Gateway exposes the configured page width and the number of free physical blocks in `/metrics`.
+
+```bash
+uv run --locked --offline python benchmarks/run_baseline.py local \
+  --model-dir "$MODEL_DIR" --prefill-chunk-tokens 512 --token-budget 512 \
+  --kv-block-size 16 --output /tmp/m7-paged.json
+```
+
+Run the same command with the block-size option omitted for a contiguous comparison. The page pool allocates a slab on first use and reserves capacity in whole pages. The HF attention adapter gathers contiguous layer tensors for SDPA on each forward. Source paging and destination paging can be configured independently for TCP v1. The wire keeps canonical BHSD frames, and the receiver stages the verified payload in host memory before copying it into the destination cache.
+
+[M7 verification and raw results](docs/verification.md#m7-paged-cache-verification)
+
 ## Verify
 
 ```bash
