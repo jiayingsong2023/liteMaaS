@@ -133,8 +133,8 @@ class DistributedController:
             await asyncio.sleep(min(0.01, max(0, deadline - clock())))
         raise TimeoutError("destination commit could not be confirmed before the deadline")
 
-    async def _release_source(self, key: pb.AttemptKey) -> None:
-        await self.prefill.stub.Cancel(pb.CancelRequest(key=key), timeout=2)
+    async def _release_source(self, key: pb.AttemptKey, *, timeout: float = 2) -> None:
+        await self.prefill.stub.Cancel(pb.CancelRequest(key=key), timeout=timeout)
 
     async def _cleanup(self, source: pb.AttemptKey, query: pb.TransferQuery) -> None:
         await asyncio.gather(
@@ -214,7 +214,8 @@ class DistributedController:
             )
             if committed.payload_bytes != exported.payload_bytes or not committed.payload_bytes:
                 raise RuntimeError("destination committed an unexpected KV payload size")
-            await self._release_source(source)
+            # A TCP exporter may still hold the Prefill lock for another request.
+            await self._release_source(source, timeout=max(0, deadline - clock()))
             self.staging_used -= staging
             staging = 0
             yield first.first_token

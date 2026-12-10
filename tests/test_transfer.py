@@ -19,7 +19,7 @@ from mini_pd_engine.paged_cache import PagedCache
 from mini_pd_engine.remote import runtime_pb2 as pb
 from mini_pd_engine.remote.distributed import DeviceBudget, DistributedController
 from mini_pd_engine.remote.runtime_pb2_grpc import ExecutorStub, KVTransferStub
-from mini_pd_engine.remote.service import serve
+from mini_pd_engine.remote.service import Attempt, ExecutorService, serve
 
 
 RPC_TIMEOUT = 5
@@ -316,6 +316,27 @@ def test_cancellation_during_transfer_releases_source_and_target_reservations() 
                         await request
                 p_desc, d_desc = await await_idle(source, target)
                 assert (p_desc.prefill_steps, d_desc.prefill_steps, d_desc.decode_steps) == (1, 0, 0)
+
+    asyncio.run(scenario())
+
+
+def test_successful_source_release_uses_remaining_request_deadline(monkeypatch: pytest.MonkeyPatch) -> None:
+    original = ExecutorService._cancel_rpc
+
+    async def contended_release(service: ExecutorService, attempt: Attempt) -> None:
+        if service.role == "prefill":
+            await asyncio.sleep(2.1)
+        await original(service, attempt)
+
+    monkeypatch.setattr(ExecutorService, "_cancel_rpc", contended_release)
+
+    async def scenario() -> None:
+        budget = budget_for()
+        async with endpoints(tiny_model(), tiny_model(), budget) as pair:
+            p_addr, d_addr, source, target, _ = pair
+            async with DistributedController(p_addr, d_addr, budget=budget) as controller:
+                assert len(await generate_remote(controller)) == OUTPUT_LIMIT
+                await await_idle(source, target)
 
     asyncio.run(scenario())
 

@@ -1,3 +1,4 @@
+import asyncio
 from collections.abc import Iterator
 from math import prod
 
@@ -7,6 +8,8 @@ import torch
 from mini_pd_engine import CapacityError
 from mini_pd_engine.executor import KVLayout
 from mini_pd_engine.remote import ipc
+from mini_pd_engine.remote.service import ExecutorService
+from mini_pd_engine.remote.transfer import TransferService, loopback
 
 
 class Slab:
@@ -76,6 +79,8 @@ def test_release_needs_local_close_and_bound_peer_ack(
         assert exporter.bytes == 128
         a.close()
     assert exporter.bytes == 64 and importer.bytes == 0
+    exporter.acknowledge(av)
+    assert exporter.bytes == 64
     assert ah not in Slab.shared and bh in Slab.shared
     exporter.acknowledge(bv)
     b.close()
@@ -97,3 +102,27 @@ def test_failed_mapping_close_never_acknowledges(
     assert handle in Slab.shared
     with pytest.raises(CapacityError):
         importer.adopt(8, 4, handle, lambda: None)
+
+
+def test_transfer_shutdown_closes_an_accepted_socket_before_waiting_for_listener() -> None:
+    def unused_loader() -> None:
+        raise AssertionError("listener shutdown test does not load a model")
+
+    async def verify() -> None:
+        executor = ExecutorService(unused_loader, "fixture", 8, role="decode", cache_budget_bytes=1024)
+        service = TransferService(executor)
+        await service.start("127.0.0.1:0")
+        reader, writer = await asyncio.open_connection(*loopback(service.address))
+        try:
+            async with asyncio.timeout(1):
+                while not service.connections:
+                    await asyncio.sleep(0)
+                await service.close()
+                assert await reader.read() == b""
+        finally:
+            writer.close()
+            await writer.wait_closed()
+            await service.close()
+            executor.worker.shutdown()
+
+    asyncio.run(verify())

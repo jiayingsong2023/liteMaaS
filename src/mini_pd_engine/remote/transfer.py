@@ -59,6 +59,7 @@ class TransferService(rpc.KVTransferServicer):
         self.address = ""
         self.staging_used = 0
         self.server: asyncio.Server | None = None
+        self.closing = False
         self.timer: asyncio.Task[None] | None = None
         self.connections: set[asyncio.Task[None]] = set()
 
@@ -75,9 +76,9 @@ class TransferService(rpc.KVTransferServicer):
         self.timer = asyncio.create_task(self._reap())
 
     async def close(self) -> None:
+        self.closing = True
         if self.server is not None:
             self.server.close()
-            await self.server.wait_closed()
         if self.timer is not None:
             self.timer.cancel()
             await asyncio.gather(self.timer, return_exceptions=True)
@@ -85,10 +86,15 @@ class TransferService(rpc.KVTransferServicer):
             for item in self.imports.values():
                 if item.state != "COMMITTED":
                     await self._abort(item)
-        pending = tuple(self.connections)
+        pending = set(self.connections)
+        if pending and self.executor.slabs is not None:
+            # Let cancelled imports attest to closure before tearing down their sockets.
+            _, pending = await asyncio.wait(pending, timeout=1)
         for task in pending:
             task.cancel()
         await asyncio.gather(*pending, return_exceptions=True)
+        if self.server is not None:
+            await self.server.wait_closed()
 
     def _status(self, item: Import, *, credentials: bool = False) -> pb.TransferStatus:
         return pb.TransferStatus(
@@ -161,7 +167,7 @@ class TransferService(rpc.KVTransferServicer):
             return self._status(item, credentials=True)
 
     async def _receive(self, reader: asyncio.StreamReader, writer: asyncio.StreamWriter) -> None:
-        if len(self.connections) >= 8:
+        if self.closing or len(self.connections) >= 8:
             writer.close()
             return
         task = asyncio.current_task()

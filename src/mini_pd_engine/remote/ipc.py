@@ -79,6 +79,8 @@ class ResidentSlabs:
         return lease, handle
 
     def acknowledge(self, lease: Lease) -> None:
+        if not lease.awaiting_peer:
+            return
         lease.awaiting_peer = False
         if lease.locally_closed:
             self._free(lease)

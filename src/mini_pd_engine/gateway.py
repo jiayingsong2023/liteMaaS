@@ -3,6 +3,7 @@
 import argparse
 import asyncio
 import json
+import logging
 import os
 from collections.abc import AsyncIterator
 from contextlib import aclosing, asynccontextmanager
@@ -76,6 +77,8 @@ def rpc_http_error(error: grpc.aio.AioRpcError) -> HTTPException:
         grpc.StatusCode.UNAVAILABLE: 503,
         grpc.StatusCode.FAILED_PRECONDITION: 503,
     }.get(error.code(), 502)
+    if status >= 500:
+        logging.getLogger(__name__).warning("Executor RPC failed (%s): %s", error.code().name, error.details())
     return HTTPException(status, error.details() if status in {400, 429} else "executor call failed")
 
 

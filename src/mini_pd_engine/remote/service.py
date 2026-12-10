@@ -260,7 +260,7 @@ class ExecutorService(rpc.ExecutorServicer):
         attempt = self.attempts.get(await self._key(request.key, context))
         if attempt is None:
             await context.abort(grpc.StatusCode.NOT_FOUND, "unknown attempt")
-        await self._cancel_rpc(attempt)
+        await asyncio.shield(self._cancel_rpc(attempt))
         return pb.CancelResult(status=attempt.state)
 
     def _fail(self, attempt: Attempt, error: Failure, state: str) -> None:
