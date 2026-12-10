@@ -187,6 +187,19 @@ The layer profiler times gather and SDPA separately, and the model checker compa
 
 [Direct-page Decode profiling](docs/verification.md#direct-page-decode-on-rocm) · [K3d deployment acceptance](docs/verification.md#m7-k3d-default-paged-decode-acceptance)
 
+## M8 same-GPU HIP IPC experiment
+
+The one-request ROCm experiment starts two local processes and gives the request a dedicated paged KV allocation. The importer maps the same allocation and runs the existing paged Decode kernel on it. The supervisor transports an opaque HIP handle and request metadata over private process pipes. This entrypoint is separate from the Gateway and the regular distributed TCP controller.
+
+```bash
+uv run --locked --offline python benchmarks/run_hip_ipc.py \
+  --model-dir "$MODEL_DIR" --length 1024 --limit 32 --output /tmp/m8-ipc.json
+uv run --locked --offline python benchmarks/run_hip_ipc.py \
+  --model-dir "$MODEL_DIR" --transport tcp --length 1024 --limit 32 --output /tmp/m8-tcp.json
+```
+
+Both commands can record device-wide memory samples using `--vram-file "$VRAM_FILE"`. The IPC command also supports `--action cancel`, `cancel-after-t2`, `kill-importer`, and `lose-close-ack`. [HIP IPC evidence and experiment bounds](docs/verification.md#m8-single-gpu-hip-ipc-kv-handoff)
+
 ## Verify
 
 ```bash

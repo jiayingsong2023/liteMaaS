@@ -187,3 +187,22 @@ The current paged-only build passed T2 on the Radeon GPU using two independent E
 | RDMA | Host RDMA link enumeration returned an empty list. Transfer and bandwidth validation require RDMA-capable endpoints. |
 
 [Host and Pod capability probe results](../benchmarks/results/2026-12-10/m7-k3d-closeout/capabilities.json)
+
+## M8 single-GPU HIP IPC KV handoff
+
+The host experiment spawned independent Prefill and Decode processes on the same Radeon 8060S. Both loaded the pinned BF16 Qwen snapshot. The exporter allocated one request's full KV reservation with `hipMalloc`, wrote the prompt with the existing paged Prefill path, synchronized, and published its 64-byte HIP handle and bounded layout. The importer checked the model revision, physical GPU, request epoch and page layout before mapping. Each side made a DLPack view that aliases its local pointer. The importer adopted the initialized sequence length, ran the existing paged Decode kernel, and appended KV to the original allocation. Exporter readback confirmed that the first Decode slot was modified in place. The IPC handoff moved zero KV tensor bytes through host staging.
+
+The importer drained GPU work and dropped all Torch storage aliases before explicitly closing its mapping. The exporter waited on a Linux pidfd for importer exit and required an explicit close acknowledgement before calling `hipFree`. Missing acknowledgements retired the allocation with the exporter process after importer exit. The experiment uses a dedicated slab, a single supervised borrower and private processes on one host. This stage covers importer cancellation, death and acknowledgement loss. External termination of a live exporter and cross-Pod ownership are outside this experiment's lifetime protocol.
+
+The two paths produced identical token IDs and finish reasons for both tested requests. The 1024-token prompt generated 21 tokens through EOS, and the 3968-token prompt generated 10. Cancellation before Decode left the first writable KV slot unchanged. Cancellation after T2 updated the slot and closed the mapping. Importer SIGKILL and a deliberately dropped close acknowledgement took the retirement path. Fresh workers completed the successful comparisons afterward. The locked test suite passed 128 tests.
+
+| Workload | IPC handle publication to T2 | TCP ExportCache start to T2 | KV bytes through host, IPC / TCP | Sampled device peak, IPC / TCP |
+|---|---:|---:|---:|---:|
+| 1024 prompt, 32 output limit | 478.57 ms | 1419.43 ms | 0 / 12 MiB | 6.21 / 6.45 GiB |
+| 3968 prompt, 16 output limit | 478.16 ms | 4074.26 ms | 0 / 46.5 MiB | 6.93 / 7.13 GiB |
+
+The 1024-token latency is a median across three fresh-process trials. The 3968-token values are single observations. Worker startup and Prefill are outside the latency window. The first Decode step and per-process kernel loading are inside it. IPC mapped the handle in 0.76 to 1.24 ms in these trials. The whole-device memory peaks include other resident allocations, the dedicated IPC slab, and the TCP baseline's configured 128 MiB KV pool per worker. These measurements describe the experimental launcher and the existing T2 TCP path at these settings.
+
+[1024-token IPC](../benchmarks/results/2026-12-10/m8-hip-ipc/ipc-1024.json) · [1024-token TCP](../benchmarks/results/2026-12-10/m8-hip-ipc/tcp-1024.json) · [3968-token IPC](../benchmarks/results/2026-12-10/m8-hip-ipc/ipc-3968.json) · [3968-token TCP](../benchmarks/results/2026-12-10/m8-hip-ipc/tcp-3968.json)
+
+[Pre-Decode cancellation](../benchmarks/results/2026-12-10/m8-hip-ipc/cancel.json) · [Cancellation after T2](../benchmarks/results/2026-12-10/m8-hip-ipc/cancel-after-t2.json) · [Importer death](../benchmarks/results/2026-12-10/m8-hip-ipc/kill-importer.json) · [Lost close acknowledgement](../benchmarks/results/2026-12-10/m8-hip-ipc/lose-close-ack.json)
