@@ -133,6 +133,7 @@ def main() -> None:
     parser.add_argument("--model-dir")
     parser.add_argument("--output", type=Path, required=True)
     parser.add_argument("--forced", action="store_true", help="Also compare same-history near-tie and long-tail fixtures")
+    parser.add_argument("--source-commit", help="Benchmark revision when Git is unavailable")
     args = parser.parse_args()
     model, tokenizer = load_model(args.model_dir, "rocm")
     cases = {}
@@ -165,7 +166,9 @@ def main() -> None:
         for fn in (_decode_split, _merge_splits)
     }
     report = {
-        "source_commit": subprocess.check_output(["git", "rev-parse", "HEAD"], text=True).strip(),
+        "source_commit": args.source_commit or subprocess.check_output(
+            ["git", "rev-parse", "HEAD"], text=True,
+        ).strip(),
         "model_revision": MODEL_REVISION, "gpu": torch.cuda.get_device_name(device),
         "torch": torch.__version__, "hip": torch.version.hip,
         "logits_atol": atol, "logits_rtol": rtol, "cases": cases,
