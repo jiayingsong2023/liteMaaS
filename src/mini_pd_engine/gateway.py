@@ -122,6 +122,8 @@ def create_app(model_dir: str | None, executor: str) -> FastAPI:
             "decode_burst_limit": stats.decode_burst_limit,
             "kv_block_size": stats.kv_block_size,
             "free_kv_blocks": stats.free_kv_blocks,
+            "paged_decode_enabled": int(stats.paged_decode_enabled),
+            "paged_decode_steps_total": stats.paged_decode_steps,
             "decode_steps_total": stats.decode_steps,
             "handoffs_total": stats.handoffs,
             "network_kv_bytes_total": stats.network_kv_bytes,

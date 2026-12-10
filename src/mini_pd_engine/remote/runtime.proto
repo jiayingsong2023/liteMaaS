@@ -32,6 +32,8 @@ message Descriptor {
   uint32 decode_burst_limit = 19;
   uint32 kv_block_size = 20;
   uint32 free_kv_blocks = 21;
+  bool paged_decode_enabled = 22;
+  uint64 paged_decode_steps = 23;
 }
 message AttemptKey {
   uint32 protocol_version = 1;

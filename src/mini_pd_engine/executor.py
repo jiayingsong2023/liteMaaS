@@ -8,7 +8,9 @@ import torch
 from transformers import Cache, DynamicCache, Qwen2ForCausalLM
 
 from .cache import CacheManager, CacheRef
-from .engine import FinishReason, LogitsCallback, append_prefill_chunk, forward_step, validate_request
+from .engine import (
+    FinishReason, LogitsCallback, append_prefill_chunk, forward_step, paged_decode_step, validate_request,
+)
 from .paged_cache import BlockPool, PagedCache
 
 
@@ -35,6 +37,7 @@ class RuntimeStats:
     network_kv_bytes: int
     prefill_chunks: int = 0
     free_kv_blocks: int = 0
+    paged_decode_steps: int = 0
 
 
 @dataclass(frozen=True)
@@ -82,6 +85,7 @@ class SharedExecutor:
         prefill_chunk_tokens: int | None = None,
         token_budget: int | None = None,
         kv_block_size: int | None = None,
+        paged_decode: bool = False,
     ) -> None:
         if min(max_active_requests, max_decode_burst, max_model_len) < 1:
             raise ValueError("queue, scheduling and context limits must be positive")
@@ -105,6 +109,12 @@ class SharedExecutor:
             if any(layer != "full_attention" for layer in config.layer_types):
                 raise ValueError("paged KV requires full-attention layers")
         self._kv_block_size = kv_block_size or 1
+        if paged_decode and (
+            kv_block_size != 16 or head_dim != 64 or self._max_model_len > 4096
+            or not torch.version.hip or parameter.device.type != "cuda" or parameter.dtype != torch.bfloat16
+        ):
+            raise ValueError("paged Decode requires ROCm BF16, 16-token pages, 64 channels and context <= 4096")
+        self.paged_decode_enabled = paged_decode
         if prefill_chunk_tokens is not None and prefill_chunk_tokens < 1:
             raise ValueError("prefill_chunk_tokens must be positive")
         if token_budget is not None and token_budget < 1:
@@ -145,6 +155,7 @@ class SharedExecutor:
         self._prefill_steps = 0
         self._prefill_chunks = 0
         self._decode_steps = 0
+        self._paged_decode_steps = 0
         self._handoffs = 0
 
     def _require_owner(self) -> None:
@@ -349,6 +360,7 @@ class SharedExecutor:
             len(self._requests) + len(self._pending_imports), self._cache.active_count,
             self._reserved, network_kv_bytes=0, prefill_chunks=self._prefill_chunks,
             free_kv_blocks=self.free_kv_blocks or 0,
+            paged_decode_steps=self._paged_decode_steps,
         )
 
     def has_work(self) -> bool:
@@ -417,12 +429,16 @@ class SharedExecutor:
                     self._prefill_chunks += 1
                     self._prefill.append(request_id)
                     return None
-            request.input_ids, logits = forward_step(
-                self._model, step_input, cache, start
-            )
+            native_decode = decode and self.paged_decode_enabled
+            if native_decode:
+                assert isinstance(cache, PagedCache)
+                request.input_ids, logits = paged_decode_step(self._model, step_input, cache, start)
+            else:
+                request.input_ids, logits = forward_step(self._model, step_input, cache, start)
             token = int(request.input_ids.item())
             if decode:
                 self._decode_steps += 1
+                self._paged_decode_steps += int(native_decode)
             else:
                 self._prefill_steps += 1
                 self._prefill_chunks += 1

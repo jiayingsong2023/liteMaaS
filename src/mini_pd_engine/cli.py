@@ -15,6 +15,7 @@ def main() -> int:
     parser.add_argument("--prefill-chunk-tokens", type=int)
     parser.add_argument("--token-budget", type=int)
     parser.add_argument("--kv-block-size", type=int)
+    parser.add_argument("--paged-decode", action="store_true")
     args = parser.parse_args()
     if not args.prompt.strip() or not 1 <= args.max_new_tokens <= 128:
         parser.error("provide a non-empty prompt and a token limit in [1, 128]")
@@ -24,7 +25,7 @@ def main() -> int:
         ids = encode_prompt(tokenizer, args.prompt, model.device)
         executor = SharedExecutor(
             model, prefill_chunk_tokens=args.prefill_chunk_tokens, token_budget=args.token_budget,
-            kv_block_size=args.kv_block_size,
+            kv_block_size=args.kv_block_size, paged_decode=args.paged_decode,
         )
         executor.submit(
             ids, max_new_tokens=args.max_new_tokens,

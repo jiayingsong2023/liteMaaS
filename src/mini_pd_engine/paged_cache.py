@@ -142,11 +142,14 @@ class PagedCache(Cache):
             yield table[page], inner, inner + width
             start += width
 
-    def _gather(self, layer: int, length: int) -> tuple[torch.Tensor, torch.Tensor]:
+    def _device_table(self) -> torch.Tensor:
         if self._indices is None:
             self._indices = torch.tensor(self.block_table, dtype=torch.long, device=self.pool.device)
+        return self._indices
+
+    def _gather(self, layer: int, length: int) -> tuple[torch.Tensor, torch.Tensor]:
         count = (length + self.pool.block_size - 1) // self.pool.block_size
-        tiles = self.pool._layer(layer).index_select(2, self._indices[:count])
+        tiles = self.pool._layer(layer).index_select(2, self._device_table()[:count])
         dense = tiles.flatten(2, 3)[:, :, :length].contiguous()
         return dense[0].unsqueeze(0), dense[1].unsqueeze(0)
 
@@ -157,6 +160,16 @@ class PagedCache(Cache):
         cache_layer = self.layers[layer]
         assert isinstance(cache_layer, _PagedLayer)
         cache_layer.append(keys, values)
+
+    def attend_decode(
+        self, layer: int, query: torch.Tensor, keys: torch.Tensor, values: torch.Tensor, scale: float,
+    ) -> torch.Tensor:
+        """Append the current token and attend to the resulting full prefix."""
+        from .paged_attention import paged_decode
+
+        self.append_layer(layer, keys, values)
+        return paged_decode(query, self.pool._layer(layer), self._device_table(),
+                            self.get_seq_length(layer), scale)
 
     def read_slice(
         self, layer: int, kind: int, head: int, start: int, stop: int,

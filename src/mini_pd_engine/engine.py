@@ -4,6 +4,9 @@ from typing import Literal
 
 import torch
 from transformers import Cache, DynamicCache, Qwen2ForCausalLM
+from transformers.models.qwen2.modeling_qwen2 import apply_rotary_pos_emb
+
+from .paged_cache import PagedCache
 
 
 FinishReason = Literal["stop", "length"]
@@ -51,6 +54,34 @@ def forward_step(
         logits_to_keep=1,
     )
     logits = output.logits[:, -1, :]
+    return logits.argmax(dim=-1, keepdim=True), logits
+
+
+@torch.inference_mode()
+def paged_decode_step(
+    model: Qwen2ForCausalLM, input_ids: torch.Tensor, cache: PagedCache, start: int,
+) -> tuple[torch.Tensor, torch.Tensor]:
+    """Qwen2 Decode for the executor's batch-one, unpadded, full-prefix path."""
+    if input_ids.shape != (1, 1) or start < 1:
+        raise ValueError("paged Decode requires one token and a nonempty prefix")
+
+    backbone = model.model
+    hidden = backbone.embed_tokens(input_ids)
+    position = torch.full_like(input_ids, start)
+    cos, sin = backbone.rotary_emb(hidden, position)
+    for layer in backbone.layers:
+        attn = layer.self_attn
+        shape = (1, 1, -1, attn.head_dim)
+        normalized = layer.input_layernorm(hidden)
+        q = attn.q_proj(normalized).view(shape).transpose(1, 2)
+        k = attn.k_proj(normalized).view(shape).transpose(1, 2)
+        v = attn.v_proj(normalized).view(shape).transpose(1, 2)
+        q, k = apply_rotary_pos_emb(q, k, cos, sin)
+        attention = cache.attend_decode(attn.layer_idx, q, k, v, attn.scaling)
+        hidden = hidden + attn.o_proj(attention.reshape(1, 1, -1))
+        hidden = hidden + layer.mlp(layer.post_attention_layernorm(hidden))
+
+    logits = model.lm_head(backbone.norm(hidden))[:, -1, :]
     return logits.argmax(dim=-1, keepdim=True), logits
 
 

@@ -65,6 +65,9 @@ spec:
             - --kv-block-size
             - {{ .Values.executor.kvBlockSize | quote }}
             {{- end }}
+            {{- if .Values.executor.pagedDecode }}
+            - --paged-decode
+            {{- end }}
           env:
             - name: MINI_PD_MODEL_REVISION
               value: {{ .Values.model.revision | quote }}
