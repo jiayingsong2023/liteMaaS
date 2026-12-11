@@ -409,3 +409,25 @@ Every measured configuration produced the same token IDs within each prompt leng
 The graph mode captures only the fixed-shape Hyper-Connection and shared-expert blocks. Stateful attention and expert dispatch run through their existing calls. The joined shared-expert option uses one Q8_0 GEMV for gate and up in Decode. Opening both options reduced short-context token interval P95 from 120.9–122.5 to 97.1–97.6 ms and long-context P95 from 147.7 to 123.4 ms. The locked suite passed 192 tests with one overlay-dependent case skipped. The Qwen4 overlay case passed in a separate run.
 
 [Raw benchmark and traces](../benchmarks/results/2026-12-11/qwen4-resident-decode/) · [CPU routing trace](../benchmarks/results/2026-12-11/qwen4-resident-decode/profile-cpu.json) · [GPU routing trace](../benchmarks/results/2026-12-11/qwen4-resident-decode/profile-gpu.json)
+
+### Qwen4 continuous recurrent Decode segments
+
+The native runner captures eleven recurrent segments on the tested checkpoint. Nine span three consecutive Gated DeltaNet layers and two span one layer each. In total, 29 of 40 decoder layers execute inside these graphs. QSA layers and the PLE layer remain outside the segment graphs. The segments require GPU-resident expert routing and the fused GDN path. The `eager` control runs the same recurrent spans and GPU expert routing with direct dispatch. The `block` control uses the previous fine-grained graphs for Hyper-Connection and shared experts across every layer. All three modes run the same projections, expert weights and attention algorithms.
+
+The first Decode call captures using the initialized convolution, recurrence and sequence-count buffers. Capture warmups snapshot and restore all three tensors. A subsequent request seeds the same working addresses from its own Prefill cache once, before any graph replay. The model runner processes requests sequentially on one stream. The 16.875 GiB resident expert slab is common to the three modes.
+
+All performance trials used one warmup request before measurement on Radeon 8060S. The short workload uses a 32-token prompt and 24 output tokens over three measured rounds. The long workload uses 4,088 input and eight output tokens over one measured round. Throughput excludes the first token. VRAM peaks include all device allocations during the measured process.
+
+| Mode | Short Decode | Short P95 token interval | Short peak | Long Decode | Long P95 token interval | Long peak |
+|---|---:|---:|---:|---:|---:|---:|
+| Direct dispatch for recurrent segments | 8.56–9.56 tok/s | 109.1–124.8 ms | 23.86 GiB | 7.72 tok/s | 133.7 ms | 27.05 GiB |
+| Fine-grained graph control | 12.41–12.76 tok/s | 82.1–86.7 ms | 24.05 GiB | 9.31 tok/s | 111.2 ms | 27.19 GiB |
+| Continuous recurrent graphs | 13.67–13.82 tok/s | 74.4–75.0 ms | 25.10 GiB | 12.39 tok/s | 82.0 ms | 28.26 GiB |
+
+The three modes produced identical token IDs in both workloads. Compared with fine-grained graph replay, the continuous segments improved the median short-context Decode throughput by 8.7% and the measured long-context Decode throughput by 33%. Whole-device peak rose by approximately 1.05 GiB and 1.08 GiB, respectively.
+
+In a separate ROCm trace of one warmed short-context step, direct host kernel launch calls fell from 3,788 to 859 while HIP Graph launches rose from 34 to 45. GPU dispatch counts were 4,416 and 4,427. The tracing run is used to count submissions. The timing table uses uninstrumented trials because tracing graph replay changed the observed step duration.
+
+A fixed-token replay check reused the same eleven graphs across five successive requests with prompt lengths 1, 32, 6, 1,024 and 1. All eight predictions per request and all phase counters matched the reference route on the same loaded weights. The locked suite passed 194 tests, with one Qwen4 overlay test skipped. That test passed with the overlay loaded.
+
+[Raw Decode trials and ROCm traces](../benchmarks/results/2026-12-11/qwen4-segment-decode/) · [Cross-request fixed-token replay](../benchmarks/results/2026-12-11/qwen4-segment-decode/mixed-request-parity.json)

@@ -10,7 +10,7 @@ from math import prod
 from pathlib import Path
 import sys
 from time import perf_counter_ns
-from typing import Literal
+from typing import TYPE_CHECKING, Literal
 
 import torch
 from torch import nn
@@ -20,11 +20,16 @@ from .gguf import Qwen4GGUF, open_qwen4_gguf
 from .gguf_quant import BLOCK_LAYOUTS, decode_blocks
 from .qwen4_weights import TensorRows, WeightSpec, materialize_weight, qwen4_weight_plan
 
+if TYPE_CHECKING:
+    from .qwen4_graph import SegmentedDecode
+
+
 _CONTEXT_LIMIT = 4096
 _READ_LIMIT = 8 << 20
 Q8Mode = Literal["gdn", "head", "all"]
 QSAMode = Literal["indexed", "indexed-q8"]
 ResidentRouting = Literal["cpu", "gpu"]
+SegmentMode = Literal["eager", "graph"]
 
 
 class GGUFWeights:
@@ -259,6 +264,7 @@ class ReferenceModel:
     eos: frozenset[int]
     prefill_experts: ExpertCache | None = None
     qsa_decode: QSAMode | None = None
+    segments: SegmentedDecode | None = None
 
     def counters(self) -> dict[str, int]:
         prefill = self.prefill_experts
@@ -275,6 +281,7 @@ def load_reference(
     q8_projections: Q8Mode | None = None, fused_gdn: bool = False,
     qsa_decode: QSAMode | None = None, resident_routing: ResidentRouting | None = None,
     q8_shared_experts: bool = False, graph_decode_blocks: bool = False,
+    decode_segments: SegmentMode | None = None,
 ) -> ReferenceModel:
     try:
         from transformers import Qwen4MoeForCausalLM, Qwen4MoeTextConfig
@@ -302,6 +309,8 @@ def load_reference(
         raise ValueError("Q8 projections, QSA Decode and graph blocks require GPU BF16 compute")
     if fused_gdn and (device.type != "cuda" or dtype != torch.bfloat16):
         raise ValueError("fused GDN requires GPU BF16 compute")
+    if decode_segments and (resident_routing != "gpu" or not fused_gdn):
+        raise ValueError("Decode segments require GPU resident expert routing and fused GDN")
     weights = GGUFWeights(checkpoint, device, dtype)
     budget = expert_mib * 1024**2
     packed_decode = packed_decode or resident_routing is not None
@@ -392,12 +401,23 @@ def load_reference(
 
         for layer in model.model.layers:
             layer.mlp.shared_expert = JoinedSharedExpert(layer.mlp.shared_expert).eval()
+    segments = None
+    covered: set[int] = set()
+    if decode_segments:
+        from .qwen4_graph import SegmentedDecode, recurrent_segments
+
+        assert packed is not None
+        spans = recurrent_segments(model.model.layers)
+        covered = {index for start, stop in spans.items() for index in range(start, stop)}
+        segments = SegmentedDecode(model, packed, spans, replay=decode_segments == "graph")
     if graph_decode_blocks:
         from .qwen4_graph import DecodeBlockGraph
 
         stream = torch.cuda.Stream(device=device)
         hc_shape = (1, 1, cfg.hidden_size * cfg.hc_count)
-        for layer in model.model.layers:
+        for index, layer in enumerate(model.model.layers):
+            if index in covered:
+                continue
             layer.attn_hyper_connection = DecodeBlockGraph(layer.attn_hyper_connection, hc_shape, device, stream)
             layer.mlp_hyper_connection = DecodeBlockGraph(layer.mlp_hyper_connection, hc_shape, device, stream)
             layer.mlp.shared_expert = DecodeBlockGraph(layer.mlp.shared_expert, (1, cfg.hidden_size), device, stream)
@@ -408,7 +428,7 @@ def load_reference(
     if type(eos) is not int or not 0 <= eos < cfg.vocab_size:
         raise ValueError("Qwen4 GGUF has an invalid end-of-generation token")
     return ReferenceModel(
-        model.eval(), weights, packed or experts, frozenset({eos}), experts if packed else None, qsa_decode,
+        model.eval(), weights, packed or experts, frozenset({eos}), experts if packed else None, qsa_decode, segments,
     )
 
 
@@ -441,11 +461,17 @@ def generate(
     for step in range(limit):
         if replay is not None and step:
             ids = replay[step - 1]
-        result = model.model(input_ids=ids, cache=cache, use_cache=True, logits_to_keep=1, **qsa_args)
-        cache = getattr(result, "cache", None)
-        if cache is None:
-            cache = result.past_key_values
-        ids = result.logits[:, -1].argmax(dim=-1, keepdim=True)
+        if step and model.segments is not None:
+            if step == 1:
+                model.segments.begin_request(cache)
+            logits = model.segments.step(ids, cache, len(tokens) + step - 1, qsa_unpadded=model.qsa_decode is not None)
+        else:
+            result = model.model(input_ids=ids, cache=cache, use_cache=True, logits_to_keep=1, **qsa_args)
+            cache = getattr(result, "cache", None)
+            if cache is None:
+                cache = result.past_key_values
+            logits = result.logits
+        ids = logits[:, -1].argmax(dim=-1, keepdim=True)
         token = int(ids.item())
         timestamps.append(perf_counter_ns() - start)
         if phase_stats and step == 0:
@@ -484,6 +510,7 @@ def main() -> int:
     parser.add_argument("--resident-expert-routing", choices=("cpu", "gpu"))
     parser.add_argument("--q8-shared-experts", action="store_true")
     parser.add_argument("--graph-decode-blocks", action="store_true")
+    parser.add_argument("--decode-segments", choices=("eager", "graph"))
     args = parser.parse_args()
     try:
         if args.rounds < 1:
@@ -500,6 +527,7 @@ def main() -> int:
                 packed_decode=args.packed_expert_decode, q8_projections=args.q8_projections,
                 fused_gdn=args.fused_gdn_decode, qsa_decode=args.qsa_decode, resident_routing=args.resident_expert_routing,
                 q8_shared_experts=args.q8_shared_experts, graph_decode_blocks=args.graph_decode_blocks,
+                decode_segments=args.decode_segments,
             )
             if device.type == "cuda":
                 torch.cuda.synchronize(device)
@@ -512,6 +540,8 @@ def main() -> int:
                 "fused_gdn_decode": args.fused_gdn_decode, "qsa_decode": args.qsa_decode,
                 "resident_expert_routing": args.resident_expert_routing,
                 "q8_shared_experts": args.q8_shared_experts, "graph_decode_blocks": args.graph_decode_blocks,
+                "decode_segments": args.decode_segments,
+                "segment_graph_replays": model.segments.replays if model.segments else 0,
                 **model.counters(),
                 "expert_cache_bytes": model.experts.bytes,
             }, indent=2))

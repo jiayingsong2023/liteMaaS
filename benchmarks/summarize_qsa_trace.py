@@ -36,7 +36,8 @@ def summarize(root: Path) -> dict[str, Counter[str]]:
         start, end = interval(row)
         labels = [label for first, last, label in ranges if first <= start <= last]
         launches[row["Correlation_Id"]] = labels
-        if row["Function"] in ("hipMemcpyWithStream", "hipStreamSynchronize"):
+        if row["Function"] in ("hipMemcpyWithStream", "hipStreamSynchronize", "hipGraphLaunch",
+                               "hipLaunchKernel", "hipExtModuleLaunchKernel", "hipModuleLaunchKernel"):
             for label in labels:
                 stats[label][row["Function"] + "_calls"] += 1
                 stats[label][row["Function"] + "_ns"] += end - start

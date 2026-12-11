@@ -23,6 +23,9 @@ def main() -> None:
     parser.add_argument("--context", type=int, required=True)
     parser.add_argument("--qsa-decode", choices=("indexed", "indexed-q8"))
     parser.add_argument("--resident-expert-routing", choices=("cpu", "gpu"))
+    parser.add_argument("--decode-segments", choices=("eager", "graph"))
+    parser.add_argument("--graph-decode-blocks", action="store_true")
+    parser.add_argument("--q8-shared-experts", action="store_true")
     args = parser.parse_args()
     if not 1 <= args.context <= 4094:
         parser.error("leave room for two Decode steps in the 4096-token context")
@@ -51,14 +54,23 @@ def main() -> None:
             checkpoint, args.config, torch.device("cuda", 0), 4096,
             packed_decode=True, q8_projections="all", fused_gdn=True, qsa_decode=args.qsa_decode,
             resident_routing=args.resident_expert_routing,
+            decode_segments=args.decode_segments, graph_decode_blocks=args.graph_decode_blocks,
+            q8_shared_experts=args.q8_shared_experts,
         )
         prompt = ([100, 1200, 456, 25] * ((args.context + 3) // 4))[:args.context]
         flags = {"qsa_unpadded": True} if args.qsa_decode else {}
         initial = model.model(input_ids=torch.tensor([prompt], device="cuda"), use_cache=True, logits_to_keep=1)
         token = initial.logits[:, -1].argmax(-1, keepdim=True)
-        warm = model.model(input_ids=token, cache=initial.past_key_values, use_cache=True, logits_to_keep=1, **flags)
-        cache = warm.past_key_values
-        token = warm.logits[:, -1].argmax(-1, keepdim=True)
+        cache = initial.past_key_values
+
+        def step(ids: torch.Tensor, position: int) -> torch.Tensor:
+            if model.segments is not None:
+                return model.segments.step(ids, cache, position, qsa_unpadded=bool(flags))
+            return model.model(input_ids=ids, cache=cache, use_cache=True, logits_to_keep=1, **flags).logits
+
+        if model.segments is not None:
+            model.segments.begin_request(cache)
+        token = step(token, args.context)[:, -1].argmax(-1, keepdim=True)
         torch.cuda.synchronize()
 
         with ExitStack() as hooks:
@@ -90,7 +102,7 @@ def main() -> None:
             rt.roctxProfilerResume(0)
             try:
                 with mark("decode"):
-                    model.model(input_ids=token, cache=cache, use_cache=True, logits_to_keep=1, **flags)
+                    step(token, args.context + 1)
                     torch.cuda.synchronize()
             finally:
                 rt.roctxProfilerPause(0)

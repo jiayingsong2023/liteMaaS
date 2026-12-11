@@ -292,3 +292,53 @@ def test_decode_block_graph_replays_fresh_input_and_preserves_residual_alias() -
         actual = graph(x)
         assert actual[1] is x
         torch.testing.assert_close(actual, expected, atol=0, rtol=0)
+
+
+def test_recurrent_segments_stop_at_qsa_and_ple() -> None:
+    from mini_pd_engine.qwen4_graph import recurrent_segments
+
+    layers = nn.ModuleList(nn.Module() for _ in range(7))
+    for index, layer in enumerate(layers):
+        layer.ple = nn.Identity() if index == 1 else None
+        if index != 4:
+            layer.linear_attn = nn.Identity()
+    assert recurrent_segments(layers) == {0: 1, 2: 4, 5: 7}
+
+
+@pytest.mark.skipif(not torch.cuda.is_available() or not torch.version.hip, reason="requires ROCm graph capture")
+@torch.inference_mode()
+def test_segment_replay_restores_capture_state_and_rebinds_new_requests() -> None:
+    from mini_pd_engine.qwen4_graph import RecurrentSegmentGraph
+
+    def cache_with(value: int) -> SimpleNamespace:
+        state = SimpleNamespace(
+            conv_states=[torch.full((2,), value, device="cuda", dtype=torch.float32)],
+            recurrent_states=[torch.full((2,), value * 10, device="cuda", dtype=torch.float32)],
+            cumulative_length_linear=torch.tensor(value, device="cuda"),
+        )
+        return SimpleNamespace(layers=[None, state])
+
+    cache = cache_with(2)
+    experts = SimpleNamespace(hits=8)
+    fixed = cache.layers[1]
+
+    def execute(x: torch.Tensor) -> torch.Tensor:
+        fixed.conv_states[0].add_(x)
+        fixed.recurrent_states[0].add_(fixed.conv_states[0])
+        fixed.cumulative_length_linear.add_(1)
+        experts.hits += 8
+        return fixed.recurrent_states[0] + fixed.cumulative_length_linear
+
+    x = torch.ones(2, device="cuda")
+    segment = RecurrentSegmentGraph(x, cache, 1, 2, execute, experts)
+    assert experts.hits == 8
+    assert fixed.conv_states[0].tolist() == [2, 2]
+    assert fixed.recurrent_states[0].tolist() == [20, 20]
+    assert fixed.cumulative_length_linear.item() == 2
+    assert segment.replay(x).tolist() == [26, 26]
+    assert segment.replay(x * 2).tolist() == [32, 32]
+    other = cache_with(5)
+    segment.bind(other)
+    assert other.layers[1] is fixed
+    assert segment.replay(x).tolist() == [62, 62]
+    assert fixed.cumulative_length_linear.item() == 6

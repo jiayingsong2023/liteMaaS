@@ -24,6 +24,8 @@ def trace_decode(model: ReferenceModel, prompt: list[int], path: Path) -> None:
         cache = first.past_key_values
     qsa_args = {"qsa_unpadded": True} if model.qsa_decode else {}
     next_id = first.logits[:, -1].argmax(dim=-1, keepdim=True)
+    if model.segments is not None:
+        model.segments.begin_request(cache)
     torch.cuda.synchronize()
     with ExitStack() as hooks:
         for name, module in model.model.named_modules():
@@ -44,7 +46,10 @@ def trace_decode(model: ReferenceModel, prompt: list[int], path: Path) -> None:
         activities = [torch.profiler.ProfilerActivity.CPU, torch.profiler.ProfilerActivity.CUDA]
         with torch.profiler.profile(activities=activities) as profile:
             with torch.profiler.record_function("qwen4_decode"):
-                model.model(input_ids=next_id, cache=cache, use_cache=True, logits_to_keep=1, **qsa_args)
+                if model.segments is not None:
+                    model.segments.step(next_id, cache, len(prompt), qsa_unpadded=model.qsa_decode is not None)
+                else:
+                    model.model(input_ids=next_id, cache=cache, use_cache=True, logits_to_keep=1, **qsa_args)
                 torch.cuda.synchronize()
     path.parent.mkdir(parents=True, exist_ok=True)
     profile.export_chrome_trace(str(path))
@@ -73,6 +78,7 @@ def main() -> None:
     parser.add_argument("--resident-expert-routing", choices=("cpu", "gpu"))
     parser.add_argument("--q8-shared-experts", action="store_true")
     parser.add_argument("--graph-decode-blocks", action="store_true")
+    parser.add_argument("--decode-segments", choices=("eager", "graph"))
     parser.add_argument("--prompt-tokens", type=int, default=32)
     parser.add_argument("--output-tokens", type=int, default=24)
     parser.add_argument("--rounds", type=int, default=2)
@@ -110,7 +116,7 @@ def main() -> None:
                 checkpoint, args.config, device, args.expert_cache_mib, packed_decode=args.packed_expert_decode,
                 q8_projections=args.q8_projections, fused_gdn=args.fused_gdn_decode, qsa_decode=args.qsa_decode,
                 resident_routing=args.resident_expert_routing, q8_shared_experts=args.q8_shared_experts,
-                graph_decode_blocks=args.graph_decode_blocks,
+                graph_decode_blocks=args.graph_decode_blocks, decode_segments=args.decode_segments,
             )
             torch.cuda.synchronize()
             load_ns = perf_counter_ns() - start
@@ -142,6 +148,8 @@ def main() -> None:
         "q8_shared_experts": args.q8_shared_experts,
         "graph_decode_blocks": args.graph_decode_blocks,
         "expert_storage_bytes": model.experts.bytes,
+        "decode_segments": args.decode_segments,
+        "segment_graph_replays": model.segments.replays if model.segments else 0,
         "load_ns": load_ns,
         "trials": trials,
         "memory": memory,
