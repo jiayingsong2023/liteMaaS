@@ -10,6 +10,7 @@ from math import prod
 from pathlib import Path
 import sys
 from time import perf_counter_ns
+from typing import Literal
 
 import torch
 from torch import nn
@@ -21,6 +22,7 @@ from .qwen4_weights import TensorRows, WeightSpec, materialize_weight, qwen4_wei
 
 _CONTEXT_LIMIT = 4096
 _READ_LIMIT = 8 << 20
+Q8Mode = Literal["gdn", "head", "all"]
 
 
 class GGUFWeights:
@@ -31,6 +33,11 @@ class GGUFWeights:
         self.device = device
         self.dtype = dtype
         self.packed_bytes_read = 0
+
+    def read_packed(self, name: str, start: int, count: int) -> torch.Tensor:
+        with self.checkpoint.tensor_rows(name, start, count) as data:
+            self.packed_bytes_read += len(data)
+            return torch.frombuffer(bytearray(data), dtype=torch.uint8).to(self.device)
 
     def _decode(self, packed: bytearray, type_id: int) -> torch.Tensor:
         self.packed_bytes_read += len(packed)
@@ -44,8 +51,8 @@ class GGUFWeights:
         width = tensor.dimensions[0]
         rows_per_read = max(1, _READ_LIMIT // tensor.row_bytes)
         if count <= rows_per_read:
-            with self.checkpoint.tensor_rows(name, start, count) as data:
-                return self._decode(bytearray(data), tensor.type_id).view(count, width)
+            packed = self.read_packed(name, start, count)
+            return decode_blocks(packed, tensor.type_id).view(count, width)
         result = torch.empty((count, width), dtype=torch.float32, device=self.device)
         for offset in range(0, count, rows_per_read):
             width_rows = min(rows_per_read, count - offset)
@@ -232,6 +239,7 @@ class ReferenceModel:
 def load_reference(
     checkpoint: Qwen4GGUF, config_file: Path, device: torch.device, expert_mib: int,
     *, compute_dtype: torch.dtype | None = None, packed_decode: bool = False,
+    q8_projections: Q8Mode | None = None, fused_gdn: bool = False,
 ) -> ReferenceModel:
     try:
         from transformers import Qwen4MoeForCausalLM, Qwen4MoeTextConfig
@@ -253,6 +261,10 @@ def load_reference(
             or existing[ple_weight].shape != plan.ple_tensor.dimensions[::-1]):
         raise ValueError("Qwen4 config and GGUF parameter layouts disagree")
     dtype = compute_dtype or (torch.bfloat16 if device.type == "cuda" else torch.float32)
+    if q8_projections and (device.type != "cuda" or dtype != torch.bfloat16):
+        raise ValueError("Q8 projections require GPU BF16 compute")
+    if fused_gdn and (device.type != "cuda" or dtype != torch.bfloat16):
+        raise ValueError("fused GDN requires GPU BF16 compute")
     weights = GGUFWeights(checkpoint, device, dtype)
     budget = expert_mib * 1024**2
     experts = ExpertCache(0 if packed_decode else budget)
@@ -287,11 +299,28 @@ def load_reference(
         if ".mlp.experts." in qualified:
             continue
         parent, _, name = qualified.rpartition(".")
+        gdn_q8 = q8_projections in ("gdn", "all") and parent.endswith((
+            ".linear_attn.in_proj_qkv", ".linear_attn.in_proj_z", ".linear_attn.out_proj",
+        ))
+        head_q8 = q8_projections in ("head", "all") and parent == "lm_head"
+        if gdn_q8 or head_q8:
+            from .qwen4_q8 import load_q8_projection
+
+            container, _, attr = parent.rpartition(".")
+            info = checkpoint.tensors[spec.parts[0].tensor]
+            setattr(model.get_submodule(container), attr, load_q8_projection(spec, info, weights.read_packed, device))
+            continue
         tensor = materialize_weight(spec, weights.read)
         parameter_dtype = torch.float32 if name == "A_log" else weights.dtype
         model.get_submodule(parent).register_parameter(
             name, nn.Parameter(tensor.to(parameter_dtype), requires_grad=False),
         )
+    if fused_gdn:
+        from .qwen4_gdn import SingleTokenGatedDeltaNet
+
+        for layer in model.model.layers:
+            if hasattr(layer, "linear_attn"):
+                layer.linear_attn = SingleTokenGatedDeltaNet(layer.linear_attn)
     for qualified, values in plan.ple_buffers.items():
         parent, _, name = qualified.rpartition(".")
         setattr(model.get_submodule(parent), name, torch.tensor(values, dtype=torch.long, device=device))
@@ -359,6 +388,8 @@ def main() -> int:
     parser.add_argument("--ignore-eos", action="store_true")
     parser.add_argument("--rounds", type=int, default=1)
     parser.add_argument("--packed-expert-decode", action="store_true")
+    parser.add_argument("--q8-projections", choices=("gdn", "head", "all"))
+    parser.add_argument("--fused-gdn-decode", action="store_true")
     args = parser.parse_args()
     try:
         if args.rounds < 1:
@@ -372,7 +403,8 @@ def main() -> int:
             compute_dtype = {"bfloat16": torch.bfloat16, "float32": torch.float32}.get(args.compute_dtype)
             model = load_reference(
                 gguf, args.config, device, args.expert_cache_mib, compute_dtype=compute_dtype,
-                packed_decode=args.packed_expert_decode,
+                packed_decode=args.packed_expert_decode, q8_projections=args.q8_projections,
+                fused_gdn=args.fused_gdn_decode,
             )
             if device.type == "cuda":
                 torch.cuda.synchronize(device)
@@ -381,7 +413,8 @@ def main() -> int:
                        for _ in range(args.rounds)]
             print(json.dumps({
                 "device": str(device), "load_ns": load_ns, "trials": results,
-                "packed_expert_decode": args.packed_expert_decode,
+                "packed_expert_decode": args.packed_expert_decode, "q8_projections": args.q8_projections,
+                "fused_gdn_decode": args.fused_gdn_decode,
                 **model.counters(),
                 "expert_cache_bytes": model.experts.bytes,
             }, indent=2))

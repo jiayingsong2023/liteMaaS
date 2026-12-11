@@ -240,6 +240,22 @@ def _undo_v_order(tensor: torch.Tensor, axis: int, spec: WeightSpec, width: int)
     return expanded.transpose(axis, axis + 1).reshape(shape)
 
 
+def restore_gdn_order(
+    tensor: torch.Tensor, spec: WeightSpec, *, values_per_column: int = 1,
+) -> torch.Tensor:
+    """Apply the same grouped-head permutation to dense weights or packed blocks."""
+    if spec.operation == "v_rows":
+        width = tensor.shape[0] // (spec.groups * spec.values_per_group)
+        return _undo_v_order(tensor, 0, spec, width)
+    if spec.operation == "v_columns":
+        return _undo_v_order(tensor, 1, spec, spec.v_width // values_per_column)
+    if spec.operation == "qkv":
+        tail = spec.groups * spec.values_per_group * spec.v_width
+        query_key, grouped_value = tensor.split((tensor.shape[0] - tail, tail), dim=0)
+        return torch.cat((query_key, _undo_v_order(grouped_value, 0, spec, spec.v_width)), dim=0)
+    return tensor
+
+
 def materialize_weight(spec: WeightSpec, read: RowReader, *, expert: int | None = None) -> torch.Tensor:
     """Decode one reference parameter or a single expert's slice."""
     if expert is not None and (len(spec.shape) != 3 or not 0 <= expert < spec.shape[0]):
@@ -258,13 +274,6 @@ def materialize_weight(spec: WeightSpec, read: RowReader, *, expert: int | None 
         value = value.float() - 1
     elif op == "decay":
         value = _undo_v_order(-value.float(), 0, spec, 1).log()
-    elif op == "v_rows":
-        width = value.shape[0] // (spec.groups * spec.values_per_group)
-        value = _undo_v_order(value, 0, spec, width)
-    elif op == "v_columns":
-        value = _undo_v_order(value, 1, spec, spec.v_width)
-    elif op == "qkv":
-        tail = spec.groups * spec.values_per_group * spec.v_width
-        query_key, grouped_value = value.split((value.shape[0] - tail, tail), dim=0)
-        value = torch.cat((query_key, _undo_v_order(grouped_value, 0, spec, spec.v_width)), dim=0)
+    else:
+        value = restore_gdn_order(value, spec)
     return value.reshape(spec.shape if expert is None else spec.shape[1:])

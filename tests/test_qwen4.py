@@ -138,3 +138,74 @@ def test_q4k_expert_matvec_matches_bfloat16_reference(width: int, intermediate: 
         expected += value * scores[0, position]
     result = packed_expert_forward(x, slab, routing, scores, intermediate)
     torch.testing.assert_close(result, expected, atol=0.001, rtol=0.02)
+
+
+@pytest.mark.parametrize("operation", ["identity", "qkv", "v_rows", "v_columns"])
+def test_q8_projection_preserves_weight_mapping(operation: str) -> None:
+    from mini_pd_engine.gguf import TensorInfo
+    from mini_pd_engine.gguf_quant import decode_blocks
+    from mini_pd_engine.qwen4_q8 import load_q8_projection
+
+    width = 128
+    rows = 132 if operation == "qkv" else 128
+    start = 3
+    blocks = (torch.arange((start + rows) * (width // 32) * 34).view(start + rows, -1, 34) % 127).to(torch.uint8)
+    blocks[..., :2] = torch.tensor([0, 33], dtype=torch.uint8)
+    shape = (rows, width)
+    spec = WeightSpec((TensorRows("weight", start, shape),), shape, operation, 2, 2, 32)
+    info = TensorInfo("weight", (width, rows + start), 8, 0, blocks.numel())
+
+    def read(name: str, first: int, count: int) -> torch.Tensor:
+        assert name == "weight"
+        return blocks[first:first + count]
+
+    def reference(name: str, first: int, count: int) -> torch.Tensor:
+        return decode_blocks(read(name, first, count), 8).view(count, width)
+
+    linear = load_q8_projection(spec, info, read, torch.device("cpu"))
+    hidden = torch.randn(2, width, generator=torch.Generator().manual_seed(9)).to(torch.bfloat16)
+    expected = torch.nn.functional.linear(hidden, materialize_weight(spec, reference).to(hidden.dtype))
+    torch.testing.assert_close(linear(hidden), expected, atol=0, rtol=0)
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="Triton requires a GPU")
+@pytest.mark.parametrize(("rows", "width"), [(13, 128), (2048, 4096)])
+def test_q8_gpu_projection_matches_bfloat16_linear(rows: int, width: int) -> None:
+    from mini_pd_engine.qwen4_q8 import Q8Projection
+
+    device = torch.device("cuda", 0)
+    generator = torch.Generator().manual_seed(18)
+    codes = torch.randint(-127, 128, (rows, width), generator=generator, dtype=torch.int8).to(device)
+    scales = (torch.rand((rows, width // 32), generator=generator) / 256).to(device=device, dtype=torch.float16)
+    hidden = torch.randn(1, 1, width, generator=generator).to(device=device, dtype=torch.bfloat16)
+    dense = (codes.unflatten(-1, (-1, 32)).float() * scales.float()[..., None]).flatten(-2).bfloat16()
+    expected = torch.nn.functional.linear(hidden, dense)
+    actual = Q8Projection(codes, scales)(hidden)
+    torch.testing.assert_close(actual, expected, atol=0.002, rtol=0.012)
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="Triton requires a GPU")
+def test_fused_gdn_recurrence_tracks_float32_reference_state() -> None:
+    from mini_pd_engine.qwen4_gdn import recurrent_step
+
+    device = torch.device("cuda", 0)
+    rng = torch.Generator().manual_seed(271)
+    query, key = (
+        torch.randn(36, 1, 1, 16, 128, generator=rng).to(device=device, dtype=torch.bfloat16) for _ in range(2)
+    )
+    value = torch.randn(36, 1, 1, 32, 128, generator=rng).to(device=device, dtype=torch.bfloat16)
+    decay = -torch.rand(36, 1, 1, 32, generator=rng).to(device=device) / 8
+    beta = torch.rand(36, 1, 1, 32, generator=rng).to(device=device, dtype=torch.bfloat16)
+    current = torch.randn((1, 32, 128, 128), generator=rng).to(device) / 4
+    reference = current.clone()
+    for q, k, v, g, b in zip(query, key, value, decay, beta, strict=True):
+        actual, current = recurrent_step(q, k, v, g, b, current)
+        qf, kf = (t[:, 0].float().repeat_interleave(2, dim=1) for t in (q, k))
+        qf = qf * torch.rsqrt(qf.square().sum(-1, keepdim=True) + 1e-6) / (128 ** 0.5)
+        kf = kf * torch.rsqrt(kf.square().sum(-1, keepdim=True) + 1e-6)
+        reference = reference * g[:, 0, :, None, None].exp()
+        error = (v[:, 0].float() - (reference * kf[..., None]).sum(-2)) * b[:, 0, :, None].float()
+        reference = reference + kf[..., None] * error[..., None, :]
+        expected = (reference * qf[..., None]).sum(-2).unsqueeze(1).bfloat16()
+        torch.testing.assert_close(current, reference, atol=3e-6, rtol=3e-5)
+        torch.testing.assert_close(actual, expected, atol=0.00025, rtol=0.009)

@@ -1,0 +1,104 @@
+{
+  "profiler": "rocprofv3 1.1.0 / ROCm 7.2.0 runtime trace",
+  "profiled_decode_elapsed_ns": 202381395,
+  "expert_cache_mib": 4096,
+  "packed_expert_decode": true,
+  "q8_projections": "all",
+  "fused_gdn_decode": true,
+  "prompt_ids": [
+    100,
+    1200,
+    456,
+    25,
+    100,
+    1200,
+    456,
+    25,
+    100,
+    1200,
+    456,
+    25,
+    100,
+    1200,
+    456,
+    25,
+    100,
+    1200,
+    456,
+    25,
+    100,
+    1200,
+    456,
+    25,
+    100,
+    1200,
+    456,
+    25,
+    100,
+    1200,
+    456,
+    25
+  ],
+  "warmup_output_tokens": 4,
+  "profiled_output_token_position": 2,
+  "kernel_vgpr_reported_by_grid_size_x": {
+    "65536": 48,
+    "131072": 64
+  },
+  "groups": {
+    "linear_attn": {
+      "module_calls": 30,
+      "host_range_ns": 35624801,
+      "hipMemcpyAsync_calls": 30,
+      "hipMemcpyAsync_ns": 367160,
+      "kernel_count": 960,
+      "kernel_ns": 25073788,
+      "q8_gemv_ns": 13165577,
+      "q8_gemv_peak_vgpr": 64,
+      "fused_recurrent_ns": 1340990,
+      "fused_recurrent_calls": 30,
+      "fused_recurrent_peak_vgpr": 32
+    },
+    "experts": {
+      "module_calls": 40,
+      "host_range_ns": 15634384,
+      "hipMemcpyWithStream_calls": 80,
+      "hipMemcpyWithStream_ns": 4223833,
+      "kernel_count": 280,
+      "kernel_ns": 16933534,
+      "q4k_matvec_ns": 15697171
+    },
+    "ngram_embedding": {
+      "module_calls": 1,
+      "host_range_ns": 602630,
+      "hipMemcpyWithStream_calls": 4,
+      "hipMemcpyWithStream_ns": 136165,
+      "kernel_count": 24,
+      "kernel_ns": 80388
+    },
+    "self_attn": {
+      "module_calls": 10,
+      "host_range_ns": 67000282,
+      "hipMemcpyAsync_calls": 80,
+      "hipMemcpyAsync_ns": 790374,
+      "kernel_count": 1730,
+      "kernel_ns": 21980335
+    },
+    "lm_head": {
+      "module_calls": 1,
+      "host_range_ns": 60223,
+      "kernel_count": 1,
+      "kernel_ns": 3941394,
+      "q8_gemv_ns": 3941394,
+      "q8_gemv_peak_vgpr": 64
+    },
+    "other": {
+      "hipMemcpyAsync_calls": 2,
+      "hipMemcpyAsync_ns": 27561,
+      "hipDeviceSynchronize_calls": 1,
+      "hipDeviceSynchronize_ns": 3899025,
+      "kernel_count": 2818,
+      "kernel_ns": 33423822
+    }
+  }
+}

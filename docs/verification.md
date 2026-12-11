@@ -318,3 +318,36 @@ Reproduce the fixed-route comparison with the local checkpoint.
 uv run --locked --offline python benchmarks/run_qwen4_expert.py \
   --model "$QWEN4_GGUF_FIRST_SHARD" --output /tmp/qwen4-expert.json
 ```
+
+### Qwen4 Q8 projections and fused recurrence
+
+The Q8_0 path applies to the Gated DeltaNet `qkv`, `z` and output projections and the vocabulary head. Weight loading restores the GGUF value-head order while preserving Q8_0 scale and code blocks. The resident tensors keep int8 codes and FP16 scales in separate arrays. The single-token GEMV rounds each expanded weight to BF16 before FP32 accumulation. Multi-token execution uses bounded Torch BF16 expansion. The independent fused Gated DeltaNet path updates the FP32 recurrent state and computes the output in one Triton kernel per layer. It delegates uncached and multi-token calls to the Transformers forward. The integration uses separate Q8 projections for `qkv` and `z`.
+
+The fixed-input layer-0 microbenchmark used the verified Q4_K_M GGUF checkpoint and 30 synchronized samples per configuration on Radeon 8060S.
+
+| Workload | Torch BF16 | Q8_0 Triton |
+|---|---:|---:|
+| `qkv` and `z`, separate projections | 1.176 ms | 0.253 ms |
+| `qkv + z`, joined microbenchmark | 0.914 ms | 0.222 ms |
+| Gated DeltaNet output | 0.273 ms | 0.113 ms |
+| Vocabulary head | 9.609 ms | 3.005 ms |
+
+The largest absolute error in this microbenchmark was 0.0078125. The isolated vocabulary projection agreed on greedy selection and all 10 top candidate IDs for the fixed input. The recurrent unit test compares outputs and FP32 state after each of 36 consecutive updates against Torch. All 181 tests passed.
+
+The 32-token workload kept both runners on the previous packed Q4_K expert path with the same 4 GiB budget. The measurements cover 23 Decode intervals per trial. Both rounds use fresh KV and the second round retains the expert cache.
+
+| Projection and recurrence path | Decode R1 / R2 | R2 P95 token interval | Whole-device peak |
+|---|---:|---:|---:|
+| Torch reference | 4.75 / 5.89 tok/s | 209.2 ms | 12.70 GiB |
+| Q8_0 vocabulary head | 5.25 / 5.37 tok/s | 198.7 ms | 12.26 GiB |
+| Q8_0 Gated DeltaNet projections | 6.17 / 6.42 tok/s | 161.5 ms | 12.12 GiB |
+| All Q8_0 projections | 6.46 / 7.12 tok/s | 158.6 ms | 11.45 GiB |
+| All Q8_0 projections with fused recurrence | 7.42 / 7.52 tok/s | 144.5 ms | 11.45 GiB |
+
+All five configurations produced identical 24-token sequences in both short-context trials. The optimized path can be enabled with `--q8-projections all --fused-gdn-decode`. The reference configuration remains the default.
+
+At 4,088 input tokens plus eight output tokens, both the Torch reference and the combined optimized path produced the same greedy sequence. Decode improved from 3.52 to 5.12 tok/s and the whole-device peak fell from 16.02 to 14.63 GiB. At 1,024 input tokens, the natural greedy runs differed beginning at the second output token. A separate replay forced the same input tokens and found that all three paths selected the same IDs at the recorded positions, with differing logit values. The replay did not reproduce the free-running difference. Exact long-context greedy parity remains unverified.
+
+In a separate warmed 32-token Decode trace, the ROCm kernel time attributed to Gated DeltaNet fell from 68.75 ms to 25.07 ms and the vocabulary head from 12.59 ms to 3.94 ms. Gated DeltaNet kernel launches dropped from 1,830 to 960. The combined trace recorded 30 fused recurrent kernel launches and a peak of 64 allocated VGPRs for Q8_0 GEMV. Sparse attention still accounted for 21.98 ms of cumulative GPU kernel time and 67.00 ms of host range time on that trace. Host ranges can include asynchronous GPU work and are not additive with GPU kernel times.
+
+[Projection microbenchmark](../benchmarks/results/2026-12-11/qwen4-q8-decode/projections.json) · [Raw Decode trials](../benchmarks/results/2026-12-11/qwen4-q8-decode/) · [ROCm trace](../benchmarks/results/2026-12-11/qwen4-q8-decode/rocprof-all-fused.json) · [1,024-token replay](../benchmarks/results/2026-12-11/qwen4-q8-decode/1024-logit-probe.json)

@@ -64,6 +64,9 @@ def main() -> None:
     parser.add_argument("--vram-file", required=True, type=Path)
     parser.add_argument("--expert-cache-mib", required=True, type=int)
     parser.add_argument("--packed-expert-decode", action="store_true")
+    parser.add_argument("--q8-projections", choices=("gdn", "head", "all"))
+    parser.add_argument("--fused-gdn-decode", action="store_true")
+    parser.add_argument("--prompt-tokens", type=int, default=32)
     parser.add_argument("--output-tokens", type=int, default=24)
     parser.add_argument("--rounds", type=int, default=2)
     parser.add_argument("--trace-decode", type=Path)
@@ -73,13 +76,18 @@ def main() -> None:
     if not torch.version.hip or not torch.cuda.is_available():
         parser.error("the benchmark requires HIP Torch and a visible GPU")
     device = torch.device("cuda", 0)
-    prompt = list(PROMPTS[-1])
+    if not 1 <= args.prompt_tokens <= 4096 - args.output_tokens:
+        parser.error("prompt and output must fit the 4096-token context")
+    original = PROMPTS[-1]
+    repeats = (args.prompt_tokens + len(original) - 1) // len(original)
+    prompt = list((original * repeats)[:args.prompt_tokens])
     trials = []
     with open_qwen4_gguf(args.model) as checkpoint:
         with sample_memory(args.vram_file) as memory:
             start = perf_counter_ns()
             model = load_reference(
                 checkpoint, args.config, device, args.expert_cache_mib, packed_decode=args.packed_expert_decode,
+                q8_projections=args.q8_projections, fused_gdn=args.fused_gdn_decode,
             )
             torch.cuda.synchronize()
             load_ns = perf_counter_ns() - start
@@ -99,6 +107,8 @@ def main() -> None:
         "hip": torch.version.hip,
         "expert_cache_mib": args.expert_cache_mib,
         "packed_expert_decode": args.packed_expert_decode,
+        "q8_projections": args.q8_projections,
+        "fused_gdn_decode": args.fused_gdn_decode,
         "load_ns": load_ns,
         "trials": trials,
         "memory": memory,

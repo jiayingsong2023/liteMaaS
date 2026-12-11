@@ -281,6 +281,20 @@ PYTHONPATH="$QWEN4_OVERLAY" uv run --locked --offline python benchmarks/run_qwen
 
 Run the same command with the Torch BF16 control by omitting `--packed-expert-decode`. Add `--trace-decode /tmp/qwen4-trace.json` to collect a separate CPU/GPU trace after the throughput trials. [Qwen4 Decode verification](docs/verification.md#qwen4-packed-expert-decode)
 
+Use `--q8-projections all --fused-gdn-decode` to enable packed Q8_0 Gated DeltaNet projections and vocabulary head, plus the fused single-token recurrent update. Use `gdn` or `head` in place of `all` to measure each projection group independently. Both switches require GPU BF16. Multi-token calls use the Torch path, with bounded Q8_0 weight expansion. These modes are opt-in. One repeat-pattern 1,024-token prompt diverged from the BF16 control, so use the reference path when exact greedy parity is required.
+
+```bash
+uv run --locked --offline python benchmarks/run_qwen4_projections.py \
+  --model "$QWEN4_GGUF_FIRST_SHARD" --output /tmp/qwen4-projections.json
+
+PYTHONPATH="$QWEN4_OVERLAY" uv run --locked --offline python benchmarks/run_qwen4_decode.py \
+  --model "$QWEN4_GGUF_FIRST_SHARD" --config "$QWEN4_CONFIG" \
+  --vram-file "$VRAM_FILE" --expert-cache-mib 4096 --packed-expert-decode \
+  --q8-projections all --fused-gdn-decode --output /tmp/qwen4-q8-decode.json
+```
+
+The same benchmark accepts `--prompt-tokens 4088 --output-tokens 8` for a full 4,096-token context budget. [Qwen4 Q8 projections and recurrence results](docs/verification.md#qwen4-q8-projections-and-fused-recurrence)
+
 ## Verify
 
 ```bash

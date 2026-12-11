@@ -1,0 +1,101 @@
+{
+  "profiler": "rocprofv3 1.1.0 / ROCm 7.2.0 runtime trace",
+  "profiled_decode_elapsed_ns": 206014493,
+  "expert_cache_mib": 4096,
+  "packed_expert_decode": true,
+  "q8_projections": "all",
+  "fused_gdn_decode": false,
+  "prompt_ids": [
+    100,
+    1200,
+    456,
+    25,
+    100,
+    1200,
+    456,
+    25,
+    100,
+    1200,
+    456,
+    25,
+    100,
+    1200,
+    456,
+    25,
+    100,
+    1200,
+    456,
+    25,
+    100,
+    1200,
+    456,
+    25,
+    100,
+    1200,
+    456,
+    25,
+    100,
+    1200,
+    456,
+    25
+  ],
+  "warmup_output_tokens": 4,
+  "profiled_output_token_position": 2,
+  "kernel_vgpr_reported_by_grid_size_x": {
+    "65536": 48,
+    "131072": 64
+  },
+  "groups": {
+    "linear_attn": {
+      "module_calls": 30,
+      "host_range_ns": 48629513,
+      "hipMemcpyAsync_calls": 60,
+      "hipMemcpyAsync_ns": 473939,
+      "kernel_count": 1830,
+      "kernel_ns": 27181888,
+      "q8_gemv_ns": 12232057,
+      "q8_gemv_peak_vgpr": 64
+    },
+    "experts": {
+      "module_calls": 40,
+      "host_range_ns": 13536381,
+      "hipMemcpyWithStream_calls": 80,
+      "hipMemcpyWithStream_ns": 3622233,
+      "kernel_count": 280,
+      "kernel_ns": 16590656,
+      "q4k_matvec_ns": 15639133
+    },
+    "ngram_embedding": {
+      "module_calls": 1,
+      "host_range_ns": 691147,
+      "hipMemcpyWithStream_calls": 4,
+      "hipMemcpyWithStream_ns": 149871,
+      "kernel_count": 24,
+      "kernel_ns": 113743
+    },
+    "self_attn": {
+      "module_calls": 10,
+      "host_range_ns": 62912122,
+      "hipMemcpyAsync_calls": 80,
+      "hipMemcpyAsync_ns": 813160,
+      "kernel_count": 1730,
+      "kernel_ns": 22533515
+    },
+    "lm_head": {
+      "module_calls": 1,
+      "host_range_ns": 75471,
+      "kernel_count": 1,
+      "kernel_ns": 3815484,
+      "q8_gemv_ns": 3815484,
+      "q8_gemv_peak_vgpr": 64
+    },
+    "other": {
+      "hipMemcpyAsync_calls": 2,
+      "hipMemcpyAsync_ns": 7445,
+      "hipDeviceSynchronize_calls": 1,
+      "hipDeviceSynchronize_ns": 3807845,
+      "kernel_count": 2818,
+      "kernel_ns": 34072093
+    }
+  }
+}

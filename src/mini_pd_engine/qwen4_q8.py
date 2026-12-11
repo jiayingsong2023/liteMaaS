@@ -1,0 +1,82 @@
+"""Resident Q8_0 projection weights and single-vector Triton GEMV."""
+
+from collections.abc import Callable
+
+import torch
+from torch import nn
+from torch.nn import functional as F
+import triton
+from triton import language as tl
+
+from .gguf import TensorInfo
+from .qwen4_weights import WeightSpec, restore_gdn_order
+
+
+@triton.jit
+def _gemv(
+    Codes, Scales, X, Y, N: tl.constexpr, K: tl.constexpr, ROWS: tl.constexpr, COLS: tl.constexpr,
+):
+    # Codes [output row][K signed bytes], scales [output row][K/32 half factors].
+    # Grid: one CTA per ROWS outputs. Each tile advances COLS across the K axis.
+    rows = tl.program_id(0) * ROWS + tl.arange(0, ROWS)
+    cols = tl.arange(0, COLS)
+    acc = tl.full((ROWS, COLS), 0, tl.float32)
+    for start in range(0, K, COLS):
+        k = start + cols
+        code = tl.load(Codes + rows[:, None] * K + k[None, :], rows[:, None] < N, 0)
+        scale = tl.load(Scales + rows[:, None] * (K // 32) + k[None, :] // 32, rows[:, None] < N, 0)
+        x = tl.load(X + k).to(tl.float32)
+        weight = (code.to(tl.float32) * scale.to(tl.float32)).to(tl.bfloat16).to(tl.float32)
+        acc = tl.fma(weight, x[None, :], acc)
+    tl.store(Y + rows, tl.sum(acc, axis=1), rows < N)
+
+
+class Q8Projection(nn.Module):
+    """Q8_0 with scales and codes stored separately for coalesced reads."""
+
+    def __init__(self, codes: torch.Tensor, scales: torch.Tensor) -> None:
+        super().__init__()
+        self.register_buffer("codes", codes, persistent=False)
+        self.register_buffer("scales", scales, persistent=False)
+
+    def forward(self, hidden: torch.Tensor) -> torch.Tensor:
+        rows, width = self.codes.shape
+        if hidden.ndim == 0 or hidden.shape[-1] != width:
+            raise ValueError("Q8 projection input width does not match the weight")
+        if hidden.numel() == width and hidden.is_cuda and hidden.dtype == torch.bfloat16:
+            result = hidden.new_empty((*hidden.shape[:-1], rows))
+            tile_rows, tile_cols = 4, min(256, width)
+            _gemv[(triton.cdiv(rows, tile_rows),)](
+                self.codes, self.scales, hidden.contiguous(), result, rows, width, tile_rows, tile_cols, num_warps=4,
+            )
+            return result
+        # Limit transient BF16 expansion for multi-token Prefill.
+        outputs = []
+        for start in range(0, rows, 2048):
+            codes = self.codes[start:start + 2048].unflatten(1, (-1, 32))
+            scales = self.scales[start:start + 2048, :, None]
+            matrix = (codes.float() * scales.float()).flatten(1).to(hidden.dtype)
+            outputs.append(F.linear(hidden, matrix))
+        return torch.cat(outputs, dim=-1)
+
+
+def load_q8_projection(
+    spec: WeightSpec, info: TensorInfo, read: Callable[[str, int, int], torch.Tensor], device: torch.device,
+) -> Q8Projection:
+    part, = spec.parts
+    rows, width = spec.shape
+    if (info.type_id != 8 or part.shape != spec.shape or width % 32 or width & (width - 1)
+            or spec.operation not in ("identity", "qkv", "v_rows", "v_columns")
+            or (spec.operation == "v_columns" and spec.v_width % 32)):
+        raise ValueError("unsupported Q8_0 projection layout")
+    blocks = width // 32
+    codes = torch.empty((rows, blocks, 32), dtype=torch.int8, device=device)
+    scales = torch.empty((rows, blocks), dtype=torch.float16, device=device)
+    for start in range(0, rows, 2048):
+        count = min(2048, rows - start)
+        raw = read(part.tensor, part.start + start, count).view(count, blocks, 34)
+        scales[start:start + count].copy_(raw[..., :2].contiguous().view(torch.float16).squeeze(-1))
+        codes[start:start + count].copy_(raw[..., 2:].view(torch.int8))
+    codes = restore_gdn_order(codes, spec, values_per_column=32).flatten(1)
+    scales = restore_gdn_order(scales, spec, values_per_column=32)
+    return Q8Projection(codes.contiguous(), scales.contiguous())
