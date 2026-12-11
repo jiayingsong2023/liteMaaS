@@ -1,9 +1,11 @@
-"""Local HIP IPC allocation and guarded BF16 Torch views for the experiment."""
+"""Local HIP IPC allocation and guarded BF16 Torch views."""
 
 import ctypes as c
 from math import prod
 
 import torch
+
+MAX_SLAB_BYTES = 512 * 1024**2
 
 
 class _Handle(c.Structure):
@@ -51,8 +53,8 @@ class HipIpcSlab:
         if (not torch.version.hip or device.type != "cuda" or device.index is None
                 or torch.cuda.current_device() != device.index):
             raise ValueError("IPC requires the selected ROCm device to be current")
-        if not shape or min(shape) <= 0 or prod(shape) * 2 > 512 * 1024**2:
-            raise ValueError("invalid experimental IPC allocation shape")
+        if not shape or min(shape) <= 0 or prod(shape) * 2 > MAX_SLAB_BYTES:
+            raise ValueError("invalid IPC allocation shape")
         if handle is not None and len(handle) != c.sizeof(_Handle):
             raise ValueError("invalid HIP IPC handle size")
 

@@ -13,6 +13,7 @@ dependencies = [
     "protobuf>=6.31.1,<7",
     "fastapi>=0.115,<1",
     "uvicorn>=0.34,<1",
+    "safetensors>=0.4.3",
 ]
 
 [project.scripts]

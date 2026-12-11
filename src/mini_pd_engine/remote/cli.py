@@ -1,5 +1,6 @@
 import argparse
 import asyncio
+import gc
 import os
 import signal
 import sys
@@ -16,9 +17,16 @@ from .distributed import DeviceBudget, DistributedController
 from . import VERSION, runtime_pb2 as pb, runtime_pb2_grpc as rpc
 from .service import serve
 from ..paged_cache import DEFAULT_BLOCK_SIZE
+from ..weight_ipc import WeightSlabs
 
 
 async def _serve(args: argparse.Namespace) -> None:
+    weights = None
+    if args.weight_manifest_fd is not None:
+        if args.device != "rocm" or args.role == "hybrid" or args.allow_pod_ingress:
+            raise ValueError("shared weights require a supervised split ROCm executor")
+        weights = WeightSlabs(torch.device("cuda", 0))
+        os.set_inheritable(args.weight_manifest_fd, False)
     if args.device == "rocm":
         if not torch.version.hip or not torch.cuda.is_available():
             raise RuntimeError("ROCm requires a HIP-enabled PyTorch build and a visible GPU")
@@ -30,24 +38,41 @@ async def _serve(args: argparse.Namespace) -> None:
         loop.add_signal_handler(sig, stop.set)
 
     def loader() -> tuple[Qwen2ForCausalLM, tuple[int, ...]]:
-        model, tokenizer = load_model(args.model_dir, args.device)
+        if weights is None:
+            model, tokenizer = load_model(args.model_dir, args.device)
+        else:
+            model = weights.load(args.model_dir, args.weight_manifest_fd)
+            print(f"{args.role} mapped {weights.nbytes} shared weight bytes", flush=True)
         eos = tuple(model.generation_config.eos_token_id)
         if args.allow_pod_ingress:
             prompt = encode_prompt(tokenizer, "Hello", model.device)
             generate(model, prompt, max_new_tokens=1, eos_token_ids=eos)
         return model, eos
 
-    async with serve(
-        args.listen, loader, model_revision=MODEL_REVISION, role=args.role,
-        executor_id=args.executor_id or args.role, data_address=args.data_listen,
-        cache_budget_bytes=None if args.kv_mib is None else args.kv_mib * 1024**2,
-        staging_limit_bytes=args.staging_mib * 1024**2, allow_pod_ingress=args.allow_pod_ingress,
-        prefill_chunk_tokens=args.prefill_chunk_tokens, token_budget=args.token_budget,
-        kv_block_size=args.kv_block_size,
-        kv_transport=args.kv_transport,
-    ) as endpoint:
-        print(endpoint.address, flush=True)
-        await stop.wait()
+    try:
+        async with serve(
+            args.listen, loader, model_revision=MODEL_REVISION, role=args.role,
+            executor_id=args.executor_id or args.role, data_address=args.data_listen,
+            cache_budget_bytes=None if args.kv_mib is None else args.kv_mib * 1024**2,
+            staging_limit_bytes=args.staging_mib * 1024**2, allow_pod_ingress=args.allow_pod_ingress,
+            prefill_chunk_tokens=args.prefill_chunk_tokens, token_budget=args.token_budget,
+            kv_block_size=args.kv_block_size,
+            kv_transport=args.kv_transport,
+        ) as endpoint:
+            print(endpoint.address, flush=True)
+            await stop.wait()
+    finally:
+        if weights is not None:
+            os.close(args.weight_manifest_fd)
+            # Collect service references after gRPC and the model worker have stopped.
+            gc.collect()
+            failure = sys.exception()
+            try:
+                weights.close()
+            except RuntimeError as error:
+                if failure is None:
+                    raise
+                failure.add_note(f"IPC mapping will retire with the worker: {error}")
 
 
 async def _serve_pair(args: argparse.Namespace) -> None:
@@ -56,7 +81,7 @@ async def _serve_pair(args: argparse.Namespace) -> None:
     if (not 1 <= args.prefill_port <= 65535 or not 1 <= args.decode_port <= 65535
             or args.prefill_port == args.decode_port):
         raise ValueError("pair requires two distinct loopback ports")
-    if args.kv_transport == "hip-ipc" and args.device != "rocm":
+    if (args.share_weights or args.kv_transport == "hip-ipc") and args.device != "rocm":
         raise ValueError("HIP IPC requires ROCm")
     common = [sys.executable, "-m", "mini_pd_engine.remote.cli",
               "--model-dir", args.model_dir, "serve", "--device", args.device, "--kv-mib", str(args.kv_mib),
@@ -73,10 +98,21 @@ async def _serve_pair(args: argparse.Namespace) -> None:
     children: list[asyncio.subprocess.Process] = []
     channels: list[grpc.aio.Channel] = []
     query = pb.DescribeRequest(protocol_version=VERSION)
+    weights = None
+    manifest_fd = None
     try:
+        if args.share_weights:
+            torch.cuda.init()
+            weights = WeightSlabs(torch.device("cuda", 0))
+            manifest_fd = weights.publish(args.model_dir)
+            common.extend(("--weight-manifest-fd", str(manifest_fd)))
+            print(f"owner published {weights.nbytes} shared weight bytes in {len(weights.slabs)} slabs", flush=True)
         for role, port in (("prefill", args.prefill_port), ("decode", args.decode_port)):
             address = f"127.0.0.1:{port}"
-            children.append(await asyncio.create_subprocess_exec(*common, "--role", role, "--listen", address))
+            children.append(await asyncio.create_subprocess_exec(
+                *common, "--role", role, "--listen", address,
+                pass_fds=() if manifest_fd is None else (manifest_fd,),
+            ))
             channels.append(grpc.aio.insecure_channel(address))
         while not stop.is_set():
             if any(child.returncode is not None for child in children):
@@ -100,8 +136,15 @@ async def _serve_pair(args: argparse.Namespace) -> None:
                 try:
                     await asyncio.wait_for(child.wait(), 10)
                 except TimeoutError:
-                    child.kill()
+                    try:
+                        child.kill()
+                    except ProcessLookupError:
+                        pass
                     await child.wait()
+        if manifest_fd is not None:
+            os.close(manifest_fd)
+        if weights is not None:
+            weights.close()
         await asyncio.gather(*(ch.close() for ch in channels))
 
 
@@ -137,12 +180,14 @@ def main() -> int:
     pair = commands.add_parser("serve-pair")
     pair.add_argument("--prefill-port", default=50051, type=int)
     pair.add_argument("--decode-port", default=50052, type=int)
+    pair.add_argument("--share-weights", action="store_true", help="share Qwen BF16 GPU weights via HIP IPC")
     server.add_argument("--listen", default="127.0.0.1:50051")
     server.add_argument("--allow-pod-ingress", action="store_true")
     client = commands.add_parser("generate")
     server.add_argument("--role", choices=("hybrid", "prefill", "decode"), default="hybrid")
     server.add_argument("--executor-id")
     server.add_argument("--data-listen", default="127.0.0.1:0")
+    server.add_argument("--weight-manifest-fd", type=int, help=argparse.SUPPRESS)
     for command in (server, pair):
         command.add_argument("--device", choices=("rocm", "cpu"), default="rocm")
         command.add_argument("--kv-mib", type=int)
