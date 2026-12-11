@@ -1,0 +1,41 @@
+{
+  "device": "cuda:0",
+  "load_ns": 2263010587,
+  "trials": [
+    {
+      "input_ids": [
+        9707,
+        11,
+        1268,
+        527,
+        499,
+        30
+      ],
+      "output_ids": [
+        198,
+        13,
+        198,
+        13,
+        198,
+        13,
+        198,
+        13
+      ],
+      "finish_reason": "length",
+      "token_ns": [
+        6467409830,
+        7617141717,
+        8712225344,
+        9821649573,
+        10927097198,
+        12007529316,
+        13091146082,
+        14175753130
+      ]
+    }
+  ],
+  "packed_weight_bytes_read": 9127152768,
+  "expert_cache_hits": 0,
+  "expert_cache_misses": 3323,
+  "expert_cache_bytes": 1069547520
+}

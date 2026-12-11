@@ -1,0 +1,146 @@
+{
+  "qwen4_gguf_repo": "ggml-org/Qwen4-35B-A3B-GGUF",
+  "qwen4_gguf_revision": "a13293c9b6e09d4a3d767b3f5cad8e0b8491eb11",
+  "qwen4_config_repo": "Qwen/Qwen4-35B-A3B",
+  "qwen4_config_revision": "e45bb9529f2e6c3f4c2c91984926a3e1619f296d",
+  "qwen4_config_sha256": "14f1a7430d1af641c545ad54bff3c0541994dc5a8061cd58245ff6f484a0b1ba",
+  "shards": [
+    {
+      "bytes": 10948032,
+      "sha256": "3541f3a49fa532033534566924d059f408365636fb0bb7e43743e3a1868e972c"
+    },
+    {
+      "bytes": 27989660224,
+      "sha256": "5adee87dac6970b651dae0221d822f8ffbe99f3dbd49b9f654c750ae091a0634"
+    },
+    {
+      "bytes": 4897230240,
+      "sha256": "70d8ede707bb6c36bdd91c3d728b76378e61a991177cdcc7b65bee70dde5f5e7"
+    }
+  ],
+  "llama_cpp_commit": "59b716523f1ba73be12a9f0f51eb4c072b7fa523",
+  "llama_cpp_linux_vulkan_binary_archive_sha256": "aadbc4fdc0ea7fea4ed613768fa225f8fe2742b6d85c3cfb8363a8748b2297fa",
+  "reference_commit": "89a3d27",
+  "measurements": {
+    "comparison-1g.json": {
+      "llama": {
+        "ready_s": 21.233522939,
+        "peak_device_vram_gib": 22.484424591064453,
+        "initial_device_vram_gib": 2.769428253173828,
+        "scenarios": {
+          "4": {
+            "prefill_ms": 71.65899999999999,
+            "decode_tokens_per_s": 37.36161958109381,
+            "http_wall_ms": 280.449475
+          },
+          "6": {
+            "prefill_ms": 133.91,
+            "decode_tokens_per_s": 37.760073696050796,
+            "http_wall_ms": 340.8026365
+          },
+          "32": {
+            "prefill_ms": 159.4315,
+            "decode_tokens_per_s": 41.16617953074373,
+            "http_wall_ms": 335.9634515
+          }
+        }
+      },
+      "reference": {
+        "ready_s": 4.023684665,
+        "peak_device_vram_gib": 9.7509765625,
+        "initial_device_vram_gib": 2.769481658935547,
+        "scenarios": {
+          "4": {
+            "first_token_ms": 2984.6627405,
+            "decode_tokens_per_s": 1.2307133698706156,
+            "in_process_wall_ms": 8678.4837545,
+            "expert_hits": 0,
+            "expert_misses": 6308
+          },
+          "6": {
+            "first_token_ms": 3268.4808315,
+            "decode_tokens_per_s": 1.2037304807340252,
+            "in_process_wall_ms": 9266.3683035,
+            "expert_hits": 0,
+            "expert_misses": 6672
+          },
+          "32": {
+            "first_token_ms": 3050.542217,
+            "decode_tokens_per_s": 1.3793862059557433,
+            "in_process_wall_ms": 8126.57615,
+            "expert_hits": 0,
+            "expert_misses": 7792
+          }
+        }
+      },
+      "exact_token_parity": [
+        true,
+        true,
+        false,
+        false,
+        true,
+        true
+      ]
+    },
+    "comparison-4g.json": {
+      "llama": {
+        "ready_s": 19.45443631,
+        "peak_device_vram_gib": 22.454627990722656,
+        "initial_device_vram_gib": 2.7414093017578125,
+        "scenarios": {
+          "4": {
+            "prefill_ms": 58.9875,
+            "decode_tokens_per_s": 39.17275891837672,
+            "http_wall_ms": 256.113236
+          },
+          "6": {
+            "prefill_ms": 134.748,
+            "decode_tokens_per_s": 41.00238873004601,
+            "http_wall_ms": 325.4966235
+          },
+          "32": {
+            "prefill_ms": 159.9875,
+            "decode_tokens_per_s": 42.20361490217671,
+            "http_wall_ms": 332.048325
+          }
+        }
+      },
+      "reference": {
+        "ready_s": 4.072947577,
+        "peak_device_vram_gib": 12.70181655883789,
+        "initial_device_vram_gib": 2.7395057678222656,
+        "scenarios": {
+          "4": {
+            "first_token_ms": 3446.6242885,
+            "decode_tokens_per_s": 1.2336097005802706,
+            "in_process_wall_ms": 9140.865997,
+            "expert_hits": 2774,
+            "expert_misses": 3534
+          },
+          "6": {
+            "first_token_ms": 3020.8746845,
+            "decode_tokens_per_s": 1.9102082204078132,
+            "in_process_wall_ms": 6785.4763775,
+            "expert_hits": 3110,
+            "expert_misses": 3562
+          },
+          "32": {
+            "first_token_ms": 2621.113108,
+            "decode_tokens_per_s": 2.084454551828893,
+            "in_process_wall_ms": 5979.8574145,
+            "expert_hits": 2793,
+            "expert_misses": 4999
+          }
+        }
+      },
+      "exact_token_parity": [
+        true,
+        true,
+        false,
+        false,
+        true,
+        true
+      ]
+    }
+  }
+}

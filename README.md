@@ -249,6 +249,27 @@ uv run --locked --offline python benchmarks/run_shared_weights.py \
 
 [Weight sharing verification](docs/verification.md#same-gpu-model-weight-sharing)
 
+## Qwen4 Q4_K_M text reference
+
+The experimental single-process runner accepts the `ggml-org/Qwen4-35B-A3B-GGUF` Q4_K_M split set and raw text token IDs. It uses its own GGUF reader and Torch dequantization with the Transformers Qwen4 forward. It memory-maps PLE and reads the requested rows. Routed experts are decoded on demand and held in a bounded device cache. Non-expert tensors are dequantized during loading. The runner supports text-only greedy generation up to 4,096 tokens.
+
+Keep the three model shards together. Overlay the Qwen4-capable Transformers version in a separate directory so the existing locked Qwen2 environment continues to work.
+
+```bash
+uv pip install --target "$QWEN4_OVERLAY" -r \
+  benchmarks/results/2026-12-11/qwen4-q4km/transformers-overlay.txt
+
+PYTHONPATH="$QWEN4_OVERLAY" uv run --locked --offline python -m mini_pd_engine.qwen4 \
+  --model "$QWEN4_GGUF_FIRST_SHARD" --config "$QWEN4_CONFIG" \
+  --token-ids 100,1200,456,25 --max-new-tokens 8 --expert-cache-mib 1024
+
+PYTHONPATH="$QWEN4_OVERLAY" uv run --locked --offline python benchmarks/run_qwen4_comparison.py \
+  --model "$QWEN4_GGUF_FIRST_SHARD" --config "$QWEN4_CONFIG" \
+  --llama-server "$LLAMA_SERVER" --vram-file "$VRAM_FILE" --output /tmp/qwen4-comparison.json
+```
+
+The comparison uses llama.cpp with Qwen4 support, a 4,096-token context, and MTP disabled. See the model and configuration revisions and the raw observations in the verification report. [Qwen4 reference verification](docs/verification.md#qwen4-q4_k_m-reference-comparison)
+
 ## Verify
 
 ```bash
