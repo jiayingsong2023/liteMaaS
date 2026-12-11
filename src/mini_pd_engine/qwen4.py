@@ -24,6 +24,7 @@ _CONTEXT_LIMIT = 4096
 _READ_LIMIT = 8 << 20
 Q8Mode = Literal["gdn", "head", "all"]
 QSAMode = Literal["indexed", "indexed-q8"]
+ResidentRouting = Literal["cpu", "gpu"]
 
 
 class GGUFWeights:
@@ -121,10 +122,12 @@ class PackedExpertCache:
 
     def __init__(
         self, weights: GGUFWeights, capacity: int, slot_bytes: int, routes: int,
+        *, resident_experts: int = 0,
     ) -> None:
         if capacity < routes:
             raise ValueError("packed expert cache must fit one complete route set")
         self.weights = weights
+        self.resident_experts = resident_experts
         self.slab = torch.empty((capacity, slot_bytes), dtype=torch.uint8, device=weights.device)
         self.entries: OrderedDict[tuple[int, int], int] = OrderedDict()
         self._unused_slot = 0
@@ -136,10 +139,33 @@ class PackedExpertCache:
     def bytes(self) -> int:
         return self.slab.numel()
 
+    def stage_layer(self, layer: int, parts: tuple[TensorRows, ...]) -> None:
+        """Fill consecutive slots from expert-major GGUF projection ranges."""
+        base = layer * self.resident_experts
+        start_byte = 0
+        for part in parts:
+            rows_per_expert = prod(part.shape[1:-1])
+            info = self.weights.checkpoint.tensors[part.tensor]
+            size = rows_per_expert * info.row_bytes
+            for first in range(0, self.resident_experts, 16):
+                count = min(16, self.resident_experts - first)
+                source = self.weights.read_packed(
+                    part.tensor, part.start + first * rows_per_expert, count * rows_per_expert,
+                ).view(count, size)
+                self.slab[base + first:base + first + count, start_byte:start_byte + size].copy_(source)
+            start_byte += size
+
     def select(
         self, layer: int, experts: list[int], parts: tuple[TensorRows, ...],
     ) -> torch.Tensor:
         ordered = sorted(enumerate(experts), key=lambda entry: entry[1])
+        if self.resident_experts:
+            self.hits += len(ordered)
+            base = layer * self.resident_experts
+            return torch.tensor(
+                [[base + expert for _, expert in ordered], [position for position, _ in ordered]],
+                dtype=torch.int32, device=self.weights.device,
+            )
         keys = [(layer, expert) for _, expert in ordered]
         # Pin this token's hits at the end of the LRU before filling any misses.
         for key in keys:
@@ -181,7 +207,7 @@ class PackedExpertCache:
 class DiskExperts(nn.Module):
     def __init__(
         self, layer: int, weights: GGUFWeights, cache: ExpertCache, gate_up: WeightSpec, down: WeightSpec,
-        packed: PackedExpertCache | None = None,
+        packed: PackedExpertCache | None = None, *, device_routing: bool = False,
     ) -> None:
         super().__init__()
         self.layer = layer
@@ -190,16 +216,21 @@ class DiskExperts(nn.Module):
         self.gate_up = gate_up
         self.down = down
         self.packed = packed
+        self.device_routing = device_routing
 
     def forward(
         self, hidden_states: torch.Tensor, top_k_index: torch.Tensor, top_k_weights: torch.Tensor,
     ) -> torch.Tensor:
         if self.packed is not None and hidden_states.shape[0] == 1:
-            from .qwen4_q4k import packed_expert_forward
+            from .qwen4_q4k import packed_expert_forward, resident_routing
 
-            routing = self.packed.select(
-                self.layer, top_k_index[0].tolist(), self.gate_up.parts + self.down.parts,
-            )
+            if self.device_routing:
+                self.packed.hits += top_k_index.numel()
+                routing = resident_routing(top_k_index, self.layer * self.packed.resident_experts)
+            else:
+                routing = self.packed.select(
+                    self.layer, top_k_index[0].tolist(), self.gate_up.parts + self.down.parts,
+                )
             return packed_expert_forward(
                 hidden_states, self.packed.slab, routing, top_k_weights, self.down.shape[-1],
             )
@@ -242,7 +273,8 @@ def load_reference(
     checkpoint: Qwen4GGUF, config_file: Path, device: torch.device, expert_mib: int,
     *, compute_dtype: torch.dtype | None = None, packed_decode: bool = False,
     q8_projections: Q8Mode | None = None, fused_gdn: bool = False,
-    qsa_decode: QSAMode | None = None,
+    qsa_decode: QSAMode | None = None, resident_routing: ResidentRouting | None = None,
+    q8_shared_experts: bool = False, graph_decode_blocks: bool = False,
 ) -> ReferenceModel:
     try:
         from transformers import Qwen4MoeForCausalLM, Qwen4MoeTextConfig
@@ -264,12 +296,15 @@ def load_reference(
             or existing[ple_weight].shape != plan.ple_tensor.dimensions[::-1]):
         raise ValueError("Qwen4 config and GGUF parameter layouts disagree")
     dtype = compute_dtype or (torch.bfloat16 if device.type == "cuda" else torch.float32)
-    if (q8_projections or qsa_decode) and (device.type != "cuda" or dtype != torch.bfloat16):
-        raise ValueError("Q8 projections and QSA Decode require GPU BF16 compute")
+    if (q8_projections or qsa_decode or q8_shared_experts or graph_decode_blocks) and (
+        device.type != "cuda" or dtype != torch.bfloat16
+    ):
+        raise ValueError("Q8 projections, QSA Decode and graph blocks require GPU BF16 compute")
     if fused_gdn and (device.type != "cuda" or dtype != torch.bfloat16):
         raise ValueError("fused GDN requires GPU BF16 compute")
     weights = GGUFWeights(checkpoint, device, dtype)
     budget = expert_mib * 1024**2
+    packed_decode = packed_decode or resident_routing is not None
     experts = ExpertCache(0 if packed_decode else budget)
     packed = None
     if packed_decode:
@@ -285,14 +320,20 @@ def load_reference(
             raise ValueError("packed expert decode requires Q4_K expert tensors")
         slot_bytes = sum(prod(part.shape[1:-1]) * checkpoint.tensors[part.tensor].row_bytes
                        for part in gate.parts + down.parts)
-        capacity = min(budget // slot_bytes, cfg.num_experts * len(model.model.layers))
-        packed = PackedExpertCache(weights, capacity, slot_bytes, cfg.num_experts_per_tok)
+        total = cfg.num_experts * len(model.model.layers)
+        capacity = total if resident_routing else min(budget // slot_bytes, total)
+        packed = PackedExpertCache(
+            weights, capacity, slot_bytes, cfg.num_experts_per_tok,
+            resident_experts=cfg.num_experts if resident_routing else 0,
+        )
 
     for layer, module in enumerate(model.model.layers):
         prefix = f"model.layers.{layer}.mlp.experts."
+        gate, down = (plan.parameters[prefix + name] for name in ("gate_up_proj", "down_proj"))
+        if packed is not None and resident_routing:
+            packed.stage_layer(layer, gate.parts + down.parts)
         module.mlp.experts = DiskExperts(
-            layer, weights, experts, plan.parameters[prefix + "gate_up_proj"], plan.parameters[prefix + "down_proj"],
-            packed,
+            layer, weights, experts, gate, down, packed, device_routing=resident_routing == "gpu",
         )
     name, _, _ = ple_weight.rpartition(".")
     parent, _, attr = name.rpartition(".")
@@ -309,13 +350,16 @@ def load_reference(
         qsa_q8 = qsa_decode == "indexed-q8" and parent.endswith((
             ".self_attn.q_proj", ".self_attn.k_proj", ".self_attn.v_proj", ".self_attn.o_proj",
         ))
-        if gdn_q8 or head_q8 or qsa_q8:
+        shared_q8 = q8_shared_experts and parent.endswith((
+            ".shared_expert.gate_proj", ".shared_expert.up_proj", ".shared_expert.down_proj",
+        ))
+        if gdn_q8 or head_q8 or qsa_q8 or shared_q8:
             from .qwen4_q8 import load_q8_projection
 
             container, _, attr = parent.rpartition(".")
             info = checkpoint.tensors[spec.parts[0].tensor]
             # Keep the QSA Prefill GEMM shape identical to the dense reference.
-            prefill = {"prefill_rows": spec.shape[0]} if qsa_q8 else {}
+            prefill = {"prefill_rows": spec.shape[0]} if qsa_q8 or shared_q8 else {}
             projection = load_q8_projection(spec, info, weights.read_packed, device, **prefill)
             setattr(model.get_submodule(container), attr, projection)
             continue
@@ -342,6 +386,24 @@ def load_reference(
     model.model.rotary_emb = Qwen4MoeTextRotaryEmbedding(cfg).to(device=device)
     if any(t.device != device for t in (*model.parameters(), *model.buffers())):
         raise RuntimeError("Qwen4 reference model retains uninitialized tensors")
+    model.eval()
+    if q8_shared_experts:
+        from .qwen4_q8 import JoinedSharedExpert
+
+        for layer in model.model.layers:
+            layer.mlp.shared_expert = JoinedSharedExpert(layer.mlp.shared_expert).eval()
+    if graph_decode_blocks:
+        from .qwen4_graph import DecodeBlockGraph
+
+        stream = torch.cuda.Stream(device=device)
+        hc_shape = (1, 1, cfg.hidden_size * cfg.hc_count)
+        for layer in model.model.layers:
+            layer.attn_hyper_connection = DecodeBlockGraph(layer.attn_hyper_connection, hc_shape, device, stream)
+            layer.mlp_hyper_connection = DecodeBlockGraph(layer.mlp_hyper_connection, hc_shape, device, stream)
+            layer.mlp.shared_expert = DecodeBlockGraph(layer.mlp.shared_expert, (1, cfg.hidden_size), device, stream)
+        model.model.hyper_connection_mixer = DecodeBlockGraph(
+            model.model.hyper_connection_mixer, hc_shape, device, stream,
+        )
     eos = checkpoint.metadata.get("tokenizer.ggml.eos_token_id")
     if type(eos) is not int or not 0 <= eos < cfg.vocab_size:
         raise ValueError("Qwen4 GGUF has an invalid end-of-generation token")
@@ -419,6 +481,9 @@ def main() -> int:
     parser.add_argument("--q8-projections", choices=("gdn", "head", "all"))
     parser.add_argument("--fused-gdn-decode", action="store_true")
     parser.add_argument("--qsa-decode", choices=("indexed", "indexed-q8"))
+    parser.add_argument("--resident-expert-routing", choices=("cpu", "gpu"))
+    parser.add_argument("--q8-shared-experts", action="store_true")
+    parser.add_argument("--graph-decode-blocks", action="store_true")
     args = parser.parse_args()
     try:
         if args.rounds < 1:
@@ -433,7 +498,8 @@ def main() -> int:
             model = load_reference(
                 gguf, args.config, device, args.expert_cache_mib, compute_dtype=compute_dtype,
                 packed_decode=args.packed_expert_decode, q8_projections=args.q8_projections,
-                fused_gdn=args.fused_gdn_decode, qsa_decode=args.qsa_decode,
+                fused_gdn=args.fused_gdn_decode, qsa_decode=args.qsa_decode, resident_routing=args.resident_expert_routing,
+                q8_shared_experts=args.q8_shared_experts, graph_decode_blocks=args.graph_decode_blocks,
             )
             if device.type == "cuda":
                 torch.cuda.synchronize(device)
@@ -442,8 +508,10 @@ def main() -> int:
                        for _ in range(args.rounds)]
             print(json.dumps({
                 "device": str(device), "load_ns": load_ns, "trials": results,
-                "packed_expert_decode": args.packed_expert_decode, "q8_projections": args.q8_projections,
+                "packed_expert_decode": args.packed_expert_decode or args.resident_expert_routing is not None, "q8_projections": args.q8_projections,
                 "fused_gdn_decode": args.fused_gdn_decode, "qsa_decode": args.qsa_decode,
+                "resident_expert_routing": args.resident_expert_routing,
+                "q8_shared_experts": args.q8_shared_experts, "graph_decode_blocks": args.graph_decode_blocks,
                 **model.counters(),
                 "expert_cache_bytes": model.experts.bytes,
             }, indent=2))

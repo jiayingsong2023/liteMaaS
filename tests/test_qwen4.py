@@ -119,6 +119,36 @@ def test_packed_cache_preserves_current_routes_when_reusing_slots() -> None:
     assert (cache.hits, cache.misses, weights.packed_bytes_read) == (1, 3, 432)
 
 
+def test_resident_slots_transpose_packed_parts_into_expert_order() -> None:
+    def read(name: str, first: int, count: int) -> torch.Tensor:
+        offset = {"gate": 0, "down": 60}[name]
+        return torch.arange(first + offset, first + offset + count, dtype=torch.uint8).repeat_interleave(2)
+
+    weights = SimpleNamespace(
+        device=torch.device("cpu"), read_packed=read,
+        checkpoint=SimpleNamespace(tensors={name: SimpleNamespace(row_bytes=2) for name in ("gate", "down")}),
+    )
+    cache = PackedExpertCache(weights, 36, 4, routes=3, resident_experts=18)
+    parts = (TensorRows("gate", 0, (18, 1, 256)), TensorRows("down", 1, (18, 1, 256)))
+    cache.stage_layer(1, parts)
+    assert cache.slab[18].tolist() == [0, 0, 61, 61]
+    assert cache.slab[35].tolist() == [17, 17, 78, 78]
+    assert cache.select(1, [17, 0, 7], parts).tolist() == [[18, 25, 35], [1, 2, 0]]
+    assert (cache.hits, cache.misses) == (3, 0)
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="Triton requires a GPU")
+@pytest.mark.parametrize("ids", [[21, 1, 4], [4, 15, 3, 6, 14, 8, 2, 0]])
+def test_device_routing_preserves_sorted_slots_and_scores(ids: list[int]) -> None:
+    from mini_pd_engine.qwen4_q4k import resident_routing
+
+    base = 39 * 256
+    ordered = sorted(enumerate(ids), key=lambda entry: entry[1])
+    expected = [[base + expert for _, expert in ordered], [position for position, _ in ordered]]
+    routed = resident_routing(torch.tensor([ids], device="cuda"), base)
+    assert routed.tolist() == expected
+
+
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="Triton requires a GPU")
 @pytest.mark.parametrize(("width", "intermediate", "routes"), [(512, 256, 3), (2048, 512, 8)])
 def test_q4k_expert_matvec_matches_bfloat16_reference(width: int, intermediate: int, routes: int) -> None:
@@ -218,3 +248,47 @@ def test_fused_gdn_recurrence_tracks_float32_reference_state() -> None:
         expected = (reference * qf[..., None]).sum(-2).unsqueeze(1).bfloat16()
         torch.testing.assert_close(current, reference, atol=3e-6, rtol=3e-5)
         torch.testing.assert_close(actual, expected, atol=0.00025, rtol=0.009)
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="Triton requires a GPU")
+def test_joined_shared_expert_matches_separate_projections() -> None:
+    from mini_pd_engine.qwen4_q8 import JoinedSharedExpert, Q8Projection
+
+    class Shared(nn.Module):
+        def __init__(self) -> None:
+            super().__init__()
+            for name in ("gate_proj", "up_proj", "down_proj"):
+                codes = torch.randint(-8, 8, (128, 128), dtype=torch.int8, device="cuda")
+                scales = torch.full((128, 4), 0.0078125, dtype=torch.float16, device="cuda")
+                setattr(self, name, Q8Projection(codes, scales))
+            self.act_fn = torch.nn.functional.silu
+
+        def forward(self, x: torch.Tensor) -> torch.Tensor:
+            return self.down_proj(self.act_fn(self.gate_proj(x)) * self.up_proj(x))
+
+    reference = Shared()
+    joined = JoinedSharedExpert(reference)
+    for rows in (1, 3):
+        x = torch.randn(rows, 128, device="cuda", dtype=torch.bfloat16)
+        torch.testing.assert_close(joined(x), reference(x), atol=0.003, rtol=0.025)
+    assert joined.joined.codes.untyped_storage().data_ptr() == reference.up_proj.codes.untyped_storage().data_ptr()
+
+
+@pytest.mark.skipif(not torch.cuda.is_available() or not torch.version.hip, reason="requires ROCm graph capture")
+@torch.inference_mode()
+def test_decode_block_graph_replays_fresh_input_and_preserves_residual_alias() -> None:
+    from mini_pd_engine.qwen4_graph import DecodeBlockGraph
+
+    class Block(nn.Module):
+        def forward(self, x: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+            return x.sigmoid(), x, x.square()
+
+    device = torch.device("cuda", 0)
+    block = Block().eval()
+    graph = DecodeBlockGraph(block, (1, 8), device, torch.cuda.Stream(device=device)).eval()
+    for rows in (1, 1, 3):
+        x = torch.randn(rows, 8, device=device, dtype=torch.bfloat16)
+        expected = block(x)
+        actual = graph(x)
+        assert actual[1] is x
+        torch.testing.assert_close(actual, expected, atol=0, rtol=0)

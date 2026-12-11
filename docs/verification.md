@@ -387,3 +387,25 @@ The 1,024-token greedy runs diverged at output token two. A fixed-token replay f
 At 4,088 prompt tokens, the combined path improved warmed Decode from 6.82 to 7.51 tok/s and P95 from 158.4 to 139.2 ms. Whole-device peak fell from 14.56 to 14.32 GiB. The eight output token IDs matched. The locked test suite passed 187 tests with one overlay-dependent test skipped. That test passed separately with the Qwen4 overlay and covers compressed state and index agreement when crossing 2,052 KV tokens.
 
 [Warmed trials and phase breakdowns](../benchmarks/results/2026-12-11/qwen4-qsa-decode/) · [Long-context baseline trace](../benchmarks/results/2026-12-11/qwen4-qsa-decode/profile-control-4088.json) · [Long-context optimized trace](../benchmarks/results/2026-12-11/qwen4-qsa-decode/profile-indexed-q8-4088.json)
+
+### Qwen4 resident routing and Decode blocks
+
+The resident modes load the same 16.875 GiB Q4_K expert slab in bounded groups. Device addresses use the fixed slot equation `layer * num_experts + expert_id`. CPU mode reads the expert IDs and sends the slot map. GPU mode sorts the route IDs and retains their original score positions on-device. Both accumulate in the same expert order. Packed expert residency applies to the single-token path. Multi-token Prefill uses the Torch expert path.
+
+The shorter test used a 32-token prompt and 24 output tokens with two measured requests. The longer test used a 4,088-token prompt and eight output tokens with one measured request. Each configuration did one unmeasured warmup with the same prompt and output budget. KV was recomputed for each request. The native variants use the previous indexed-Q8 attention, fused Gated DeltaNet and packed projections. The llama.cpp b12973 Vulkan comparison used the same GGUF revision, batch one, a 4,096-token context, greedy sampling, MTP disabled and prompt-cache reuse disabled. Throughput uses the output-token intervals after T1. Native timings include returning the token ID to the host. llama.cpp timings come from the server. VRAM peaks are whole-device samples.
+
+| Mode | 32-token Decode | 32-token peak | 4,088-token Decode | 4,088-token peak |
+|---|---:|---:|---:|---:|
+| 4 GiB on demand | 8.64–8.68 tok/s | 10.65 GiB | 7.18 tok/s | 13.79 GiB |
+| Resident CPU routing | 8.07–8.52 tok/s | 23.52 GiB | 6.91 tok/s | 26.67 GiB |
+| Resident GPU routing | 8.30–9.02 tok/s | 23.55 GiB | 7.31 tok/s | 26.66 GiB |
+| 4 GiB on demand with joined Q8 shared experts | 8.66–8.91 tok/s | 10.56 GiB | | |
+| 4 GiB on demand with graph blocks | 10.43–10.53 tok/s | 10.98 GiB | | |
+| 4 GiB on demand with both | 10.78–10.83 tok/s | 10.90 GiB | 8.41 tok/s | 14.10 GiB |
+| llama.cpp | 43.65–44.96 tok/s | 21.96 GiB | 39.45 tok/s | 21.90 GiB |
+
+Every measured configuration produced the same token IDs within each prompt length. All warmed native trials had zero routed-expert misses on these prompts. The separate ROCm trace of one short Decode step showed 80 `hipMemcpyWithStream` calls inside the 40 expert scopes with CPU routing and zero with GPU routing. The two trace runs showed 280 and 240 GPU dispatches in the same scopes, respectively. The measured advantage of residency was small, with overlapping short-context throughput ranges and roughly 13 GiB more device memory than the on-demand reference.
+
+The graph mode captures only the fixed-shape Hyper-Connection and shared-expert blocks. Stateful attention and expert dispatch run through their existing calls. The joined shared-expert option uses one Q8_0 GEMV for gate and up in Decode. Opening both options reduced short-context token interval P95 from 120.9–122.5 to 97.1–97.6 ms and long-context P95 from 147.7 to 123.4 ms. The locked suite passed 192 tests with one overlay-dependent case skipped. The Qwen4 overlay case passed in a separate run.
+
+[Raw benchmark and traces](../benchmarks/results/2026-12-11/qwen4-resident-decode/) · [CPU routing trace](../benchmarks/results/2026-12-11/qwen4-resident-decode/profile-cpu.json) · [GPU routing trace](../benchmarks/results/2026-12-11/qwen4-resident-decode/profile-gpu.json)

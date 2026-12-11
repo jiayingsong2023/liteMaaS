@@ -57,6 +57,24 @@ def _combine(Values, Routing, Scores, Output, WIDTH: tl.constexpr, ROUTES: tl.co
     tl.store(Output + col, result, col < WIDTH)
 
 
+@triton.jit
+def _resident_route(Experts, Routing, layer_base, ROUTES: tl.constexpr, TILE: tl.constexpr):
+    # Input [top-k score position]; output [sorted slot IDs | original score positions].
+    position = tl.arange(0, TILE)
+    expert = tl.load(Experts + position, position < ROUTES, 0).to(tl.int32)
+    key = tl.where(position < ROUTES, expert * ROUTES + position, 0x7FFFFFFF)
+    ordered = tl.sort(key, descending=False)
+    tl.store(Routing + position, layer_base + ordered // ROUTES, position < ROUTES)
+    tl.store(Routing + ROUTES + position, ordered % ROUTES, position < ROUTES)
+
+
+def resident_routing(expert_ids: torch.Tensor, layer_base: int) -> torch.Tensor:
+    routes = expert_ids.numel()
+    result = torch.empty((2, routes), dtype=torch.int32, device=expert_ids.device)
+    _resident_route[(1,)](expert_ids, result, layer_base, routes, triton.next_power_of_2(routes), num_warps=1)
+    return result
+
+
 def packed_expert_forward(
     hidden: torch.Tensor, slab: torch.Tensor, routing: torch.Tensor, scores: torch.Tensor,
     intermediate: int,

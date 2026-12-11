@@ -22,6 +22,7 @@ def main() -> None:
     parser.add_argument("--config", type=Path, required=True)
     parser.add_argument("--context", type=int, required=True)
     parser.add_argument("--qsa-decode", choices=("indexed", "indexed-q8"))
+    parser.add_argument("--resident-expert-routing", choices=("cpu", "gpu"))
     args = parser.parse_args()
     if not 1 <= args.context <= 4094:
         parser.error("leave room for two Decode steps in the 4096-token context")
@@ -49,6 +50,7 @@ def main() -> None:
         model = load_reference(
             checkpoint, args.config, torch.device("cuda", 0), 4096,
             packed_decode=True, q8_projections="all", fused_gdn=True, qsa_decode=args.qsa_decode,
+            resident_routing=args.resident_expert_routing,
         )
         prompt = ([100, 1200, 456, 25] * ((args.context + 3) // 4))[:args.context]
         flags = {"qsa_unpadded": True} if args.qsa_decode else {}
@@ -60,7 +62,10 @@ def main() -> None:
         torch.cuda.synchronize()
 
         with ExitStack() as hooks:
-            modules = {"self_attn", "indexer", "q_proj", "k_proj", "v_proj", "o_proj", "index_qk_proj"}
+            modules = {
+                "self_attn", "indexer", "q_proj", "k_proj", "v_proj", "o_proj", "index_qk_proj",
+                "experts", "shared_expert", "attn_hyper_connection", "mlp_hyper_connection",
+            }
             for name, module in model.model.named_modules():
                 label = name.rsplit(".", 1)[-1]
                 if label in modules:

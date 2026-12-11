@@ -52,7 +52,10 @@ def sample_memory(path: Path) -> Iterator[dict[str, object]]:
         )
 
 
-def get_llama(args: argparse.Namespace) -> dict[str, object]:
+def get_llama(
+    args: argparse.Namespace, *, prompts: tuple[tuple[int, ...], ...] = PROMPTS,
+    output_tokens: int = OUTPUT, warmup_rounds: int = 0,
+) -> dict[str, object]:
     address = f"http://127.0.0.1:{args.port}"
     command = [
         str(args.llama_server.resolve()), "-m", str(args.model.resolve()), "-ngl", "999",
@@ -74,10 +77,10 @@ def get_llama(args: argparse.Namespace) -> dict[str, object]:
             else:
                 raise RuntimeError(f"llama.cpp failed to become ready; see {log}")
             ready_ns = perf_counter_ns() - start
-            for ids in PROMPTS:
-                for _ in range(args.rounds):
+            for ids in prompts:
+                for trial in range(warmup_rounds + args.rounds):
                     body = json.dumps({
-                        "prompt": ids, "n_predict": OUTPUT, "temperature": 0,
+                        "prompt": ids, "n_predict": output_tokens, "temperature": 0,
                         "ignore_eos": True, "return_tokens": True, "cache_prompt": False,
                     }).encode()
                     request = Request(address + "/completion", body, {"Content-Type": "application/json"})
@@ -85,8 +88,11 @@ def get_llama(args: argparse.Namespace) -> dict[str, object]:
                     with urlopen(request, timeout=120) as response:
                         result = json.load(response)
                     timings = result["timings"]
-                    if timings["cache_n"] or timings["prompt_n"] != len(ids) or len(result["tokens"]) != OUTPUT:
+                    if (timings["cache_n"] or timings["prompt_n"] != len(ids)
+                            or len(result["tokens"]) != output_tokens or timings["predicted_n"] != output_tokens):
                         raise RuntimeError("llama.cpp benchmark did not process the full fixed token workload")
+                    if trial < warmup_rounds:
+                        continue
                     measurements.append({
                         "input_ids": ids, "output_ids": result["tokens"], "wall_ns": perf_counter_ns() - start,
                         "timings": timings,

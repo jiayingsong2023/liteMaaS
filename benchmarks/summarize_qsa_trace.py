@@ -33,8 +33,13 @@ def summarize(root: Path) -> dict[str, Counter[str]]:
         stats[label]["calls"] += 1
         stats[label]["host_ns"] += end - start
     for row in rows(root, "hip_api"):
-        start, _ = interval(row)
-        launches[row["Correlation_Id"]] = [label for first, last, label in ranges if first <= start <= last]
+        start, end = interval(row)
+        labels = [label for first, last, label in ranges if first <= start <= last]
+        launches[row["Correlation_Id"]] = labels
+        if row["Function"] in ("hipMemcpyWithStream", "hipStreamSynchronize"):
+            for label in labels:
+                stats[label][row["Function"] + "_calls"] += 1
+                stats[label][row["Function"] + "_ns"] += end - start
     for row in rows(root, "kernel"):
         start, end = interval(row)
         for label in launches.get(row["Correlation_Id"], ()):

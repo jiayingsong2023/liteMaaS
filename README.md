@@ -306,6 +306,12 @@ PYTHONPATH="$QWEN4_OVERLAY" uv run --locked --offline python benchmarks/run_qwen
 
 Append `--prompt-tokens 4088 --output-tokens 8 --rounds 1` for the near-limit workload. [QSA Decode measurements](docs/verification.md#qwen4-indexed-qsa-decode)
 
+Use `--resident-expert-routing gpu` to load all routed experts into fixed GPU slots and prepare routing on-device, or `--resident-expert-routing cpu` for host routing against the same slots. Both options imply packed expert Decode and require 16.875 GiB for the expert slab with the tested checkpoint. The expert-cache budget controls the on-demand path.
+
+For the 4 GiB on-demand path, add `--q8-shared-experts --graph-decode-blocks`. The shared experts use Q8_0 weights with a joined gate/up Decode projection. HIP Graphs replay the fixed-shape Hyper-Connection and shared-expert blocks. Graph replay is opt-in for single-stream inference.
+
+The Decode benchmark accepts `--llama-server "$LLAMA_SERVER"` to run the same prompt, output budget and warmup against llama.cpp. [Resident routing and Decode results](docs/verification.md#qwen4-resident-routing-and-decode-blocks)
+
 ## Verify
 
 ```bash

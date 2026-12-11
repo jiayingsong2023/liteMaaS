@@ -11,7 +11,7 @@ import torch
 
 from mini_pd_engine.gguf import open_qwen4_gguf
 from mini_pd_engine.qwen4 import ReferenceModel, generate, load_reference
-from run_qwen4_comparison import PROMPTS, sample_memory
+from run_qwen4_comparison import PROMPTS, get_llama, sample_memory
 
 
 @torch.inference_mode()
@@ -60,14 +60,19 @@ def trace_decode(model: ReferenceModel, prompt: list[int], path: Path) -> None:
 def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--model", required=True, type=Path)
-    parser.add_argument("--config", required=True, type=Path)
+    parser.add_argument("--config", type=Path)
     parser.add_argument("--output", required=True, type=Path)
     parser.add_argument("--vram-file", required=True, type=Path)
-    parser.add_argument("--expert-cache-mib", required=True, type=int)
+    parser.add_argument("--llama-server", type=Path, help="Benchmark the pinned llama.cpp server")
+    parser.add_argument("--port", type=int, default=18772)
+    parser.add_argument("--expert-cache-mib", type=int, default=4096)
     parser.add_argument("--packed-expert-decode", action="store_true")
     parser.add_argument("--q8-projections", choices=("gdn", "head", "all"))
     parser.add_argument("--fused-gdn-decode", action="store_true")
     parser.add_argument("--qsa-decode", choices=("indexed", "indexed-q8"))
+    parser.add_argument("--resident-expert-routing", choices=("cpu", "gpu"))
+    parser.add_argument("--q8-shared-experts", action="store_true")
+    parser.add_argument("--graph-decode-blocks", action="store_true")
     parser.add_argument("--prompt-tokens", type=int, default=32)
     parser.add_argument("--output-tokens", type=int, default=24)
     parser.add_argument("--rounds", type=int, default=2)
@@ -77,15 +82,26 @@ def main() -> None:
     args = parser.parse_args()
     if args.output_tokens < 2 or args.rounds < 1 or args.warmup_rounds < 0:
         parser.error("use at least two output tokens, one measured round and nonnegative warmup rounds")
-    if not torch.version.hip or not torch.cuda.is_available():
-        parser.error("the benchmark requires HIP Torch and a visible GPU")
-    device = torch.device("cuda", 0)
     if not 1 <= args.prompt_tokens <= 4096 - args.output_tokens:
         parser.error("prompt and output must fit the 4096-token context")
     original = PROMPTS[-1]
     repeats = (args.prompt_tokens + len(original) - 1) // len(original)
     prompt = list((original * repeats)[:args.prompt_tokens])
     replay = [int(token) for token in args.replay_ids.split(",")] if args.replay_ids is not None else None
+    args.output.parent.mkdir(parents=True, exist_ok=True)
+    if args.llama_server:
+        if replay is not None:
+            parser.error("llama.cpp completion timing uses greedy generation")
+        report = get_llama(args, prompts=(tuple(prompt),), output_tokens=args.output_tokens,
+                           warmup_rounds=args.warmup_rounds)
+        report["warmup_rounds"] = args.warmup_rounds
+        args.output.write_text(json.dumps(report, indent=2) + "\n")
+        return
+    if args.config is None:
+        parser.error("--config is required for the native runner")
+    if not torch.version.hip or not torch.cuda.is_available():
+        parser.error("the benchmark requires HIP Torch and a visible GPU")
+    device = torch.device("cuda", 0)
     trials = []
     with open_qwen4_gguf(args.model) as checkpoint:
         with sample_memory(args.vram_file) as memory:
@@ -93,6 +109,8 @@ def main() -> None:
             model = load_reference(
                 checkpoint, args.config, device, args.expert_cache_mib, packed_decode=args.packed_expert_decode,
                 q8_projections=args.q8_projections, fused_gdn=args.fused_gdn_decode, qsa_decode=args.qsa_decode,
+                resident_routing=args.resident_expert_routing, q8_shared_experts=args.q8_shared_experts,
+                graph_decode_blocks=args.graph_decode_blocks,
             )
             torch.cuda.synchronize()
             load_ns = perf_counter_ns() - start
@@ -115,16 +133,19 @@ def main() -> None:
         "torch": str(torch.__version__),
         "hip": torch.version.hip,
         "expert_cache_mib": args.expert_cache_mib,
-        "packed_expert_decode": args.packed_expert_decode,
+        "packed_expert_decode": args.packed_expert_decode or args.resident_expert_routing is not None,
         "q8_projections": args.q8_projections,
         "fused_gdn_decode": args.fused_gdn_decode,
         "qsa_decode": args.qsa_decode,
         "warmup_rounds": args.warmup_rounds,
+        "resident_expert_routing": args.resident_expert_routing,
+        "q8_shared_experts": args.q8_shared_experts,
+        "graph_decode_blocks": args.graph_decode_blocks,
+        "expert_storage_bytes": model.experts.bytes,
         "load_ns": load_ns,
         "trials": trials,
         "memory": memory,
     }
-    args.output.parent.mkdir(parents=True, exist_ok=True)
     args.output.write_text(json.dumps(report, indent=2) + "\n")
 
 

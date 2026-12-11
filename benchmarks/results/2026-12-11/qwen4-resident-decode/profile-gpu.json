@@ -1,0 +1,91 @@
+{
+  "attn_hyper_connection": {
+    "calls": 40,
+    "host_ns": 17557474,
+    "kernel_ns": 8316369,
+    "kernels": 880
+  },
+  "decode": {
+    "calls": 1,
+    "hipMemcpyWithStream_calls": 4,
+    "hipMemcpyWithStream_ns": 295702,
+    "host_ns": 99711852,
+    "indexed_peak_vgpr": 40,
+    "kernel_ns": 60383650,
+    "kernels": 4503
+  },
+  "experts": {
+    "calls": 40,
+    "host_ns": 6306182,
+    "kernel_ns": 8219594,
+    "kernels": 240
+  },
+  "index_history": {
+    "calls": 10,
+    "host_ns": 891244,
+    "kernel_ns": 491342,
+    "kernels": 30
+  },
+  "index_qk_proj": {
+    "calls": 10,
+    "host_ns": 471705,
+    "kernel_ns": 439525,
+    "kernels": 10
+  },
+  "k_proj": {
+    "calls": 10,
+    "host_ns": 344353,
+    "kernel_ns": 172798,
+    "kernels": 10
+  },
+  "kv_append": {
+    "calls": 10,
+    "host_ns": 337399,
+    "kernel_ns": 96779,
+    "kernels": 20
+  },
+  "kv_read_attention": {
+    "calls": 10,
+    "host_ns": 821528,
+    "indexed_peak_vgpr": 40,
+    "kernel_ns": 48049,
+    "kernels": 20
+  },
+  "mlp_hyper_connection": {
+    "calls": 40,
+    "host_ns": 16267494,
+    "kernel_ns": 8467337,
+    "kernels": 880
+  },
+  "o_proj": {
+    "calls": 10,
+    "host_ns": 341497,
+    "kernel_ns": 1125946,
+    "kernels": 10
+  },
+  "q_proj": {
+    "calls": 10,
+    "host_ns": 522519,
+    "kernel_ns": 1248491,
+    "kernels": 10
+  },
+  "self_attn": {
+    "calls": 10,
+    "host_ns": 9463233,
+    "indexed_peak_vgpr": 40,
+    "kernel_ns": 4192128,
+    "kernels": 460
+  },
+  "shared_expert": {
+    "calls": 40,
+    "host_ns": 5168516,
+    "kernel_ns": 5115826,
+    "kernels": 280
+  },
+  "v_proj": {
+    "calls": 10,
+    "host_ns": 315158,
+    "kernel_ns": 170992,
+    "kernels": 10
+  }
+}

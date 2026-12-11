@@ -83,3 +83,24 @@ def load_q8_projection(
     codes = restore_gdn_order(codes, spec, values_per_column=32).flatten(1)
     scales = restore_gdn_order(scales, spec, values_per_column=32)
     return Q8Projection(codes.contiguous(), scales.contiguous(), prefill_rows=prefill_rows)
+
+
+class JoinedSharedExpert(nn.Module):
+    """Reuse one Q8_0 projection for gate/up during batch-one Decode."""
+
+    def __init__(self, reference: nn.Module) -> None:
+        super().__init__()
+        self.reference = reference
+        gate = reference.gate_proj
+        up = reference.up_proj
+        self.joined = Q8Projection(torch.cat((gate.codes, up.codes)), torch.cat((gate.scales, up.scales)))
+        split = gate.codes.shape[0]
+        gate.codes, up.codes = self.joined.codes.split((split, up.codes.shape[0]))
+        gate.scales, up.scales = self.joined.scales.split((split, up.scales.shape[0]))
+
+    def forward(self, x: torch.Tensor) -> torch.Tensor:
+        layer = self.reference
+        if x.shape != (1, self.joined.codes.shape[1]) or not x.is_cuda or x.dtype != torch.bfloat16:
+            return layer(x)
+        gate, up = self.joined(x).chunk(2, dim=-1)
+        return layer.down_proj(layer.act_fn(gate) * up)
