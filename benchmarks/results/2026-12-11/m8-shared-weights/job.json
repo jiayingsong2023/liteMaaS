@@ -1,0 +1,93 @@
+{
+  "apiVersion": "batch/v1",
+  "kind": "Job",
+  "metadata": {
+    "name": "m8-weights-jyhirq"
+  },
+  "spec": {
+    "backoffLimit": 0,
+    "activeDeadlineSeconds": 480,
+    "template": {
+      "metadata": {
+        "labels": {
+          "app.kubernetes.io/name": "mini-pd-hip-ipc-benchmark"
+        }
+      },
+      "spec": {
+        "restartPolicy": "Never",
+        "automountServiceAccountToken": false,
+        "containers": [
+          {
+            "image": "mini-pd-engine:m7-rocm-464e761",
+            "imagePullPolicy": "Never",
+            "securityContext": {
+              "allowPrivilegeEscalation": false,
+              "capabilities": {
+                "drop": [
+                  "ALL"
+                ]
+              },
+              "seccompProfile": {
+                "type": "RuntimeDefault"
+              }
+            },
+            "resources": {
+              "limits": {
+                "amd.com/gpu": "1"
+              },
+              "requests": {
+                "amd.com/gpu": "1"
+              }
+            },
+            "volumeMounts": [
+              {
+                "mountPath": "/models/qwen",
+                "name": "model",
+                "readOnly": true
+              },
+              {
+                "name": "input",
+                "mountPath": "/opt/m8-input",
+                "readOnly": true
+              }
+            ],
+            "name": "benchmark",
+            "command": [
+              "bash",
+              "/opt/m8-input/run-in-pod.sh"
+            ],
+            "env": [
+              {
+                "name": "M8_SOURCE_COMMIT",
+                "value": "a5316652bfba93429102720e0826306d20460e7c"
+              }
+            ]
+          }
+        ],
+        "securityContext": {
+          "supplementalGroups": [
+            992
+          ]
+        },
+        "nodeSelector": {
+          "mini-pd-engine.io/role": "gpu"
+        },
+        "volumes": [
+          {
+            "hostPath": {
+              "path": "/models/qwen",
+              "type": "Directory"
+            },
+            "name": "model"
+          },
+          {
+            "name": "input",
+            "configMap": {
+              "name": "m8-weights-jyhirq"
+            }
+          }
+        ]
+      }
+    }
+  }
+}

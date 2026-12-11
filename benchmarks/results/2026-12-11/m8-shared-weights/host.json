@@ -1,0 +1,2101 @@
+{
+  "model_revision": "7ae557604adf67be50417f59c2c2f167def9a775",
+  "kv_transport": "hip-ipc",
+  "source_commit": "a5316652bfba93429102720e0826306d20460e7c",
+  "trials": [
+    {
+      "shared": false,
+      "weight_bytes": 988065536,
+      "decode_killed_after_drain": false,
+      "pair_exit_code": 0,
+      "worker_pids": {
+        "prefill": 1151330,
+        "decode": 1151350
+      },
+      "warmup": [
+        {
+          "shape": [
+            1024,
+            32
+          ],
+          "tokens": [
+            16,
+            220,
+            17,
+            220,
+            18,
+            220,
+            19,
+            220,
+            20,
+            220,
+            21,
+            220,
+            22,
+            220,
+            23,
+            220,
+            24,
+            220,
+            16,
+            15,
+            151645
+          ],
+          "finish": "stop"
+        },
+        {
+          "shape": [
+            3968,
+            16
+          ],
+          "tokens": [
+            16,
+            17,
+            18,
+            19,
+            20,
+            21,
+            22,
+            23,
+            24,
+            151645
+          ],
+          "finish": "stop"
+        }
+      ],
+      "concurrent": [
+        {
+          "shape": [
+            1024,
+            32
+          ],
+          "tokens": [
+            16,
+            220,
+            17,
+            220,
+            18,
+            220,
+            19,
+            220,
+            20,
+            220,
+            21,
+            220,
+            22,
+            220,
+            23,
+            220,
+            24,
+            220,
+            16,
+            15,
+            151645
+          ],
+          "finish": "stop"
+        },
+        {
+          "shape": [
+            3968,
+            16
+          ],
+          "tokens": [
+            16,
+            17,
+            18,
+            19,
+            20,
+            21,
+            22,
+            23,
+            24,
+            151645
+          ],
+          "finish": "stop"
+        },
+        {
+          "shape": [
+            1024,
+            32
+          ],
+          "tokens": [
+            16,
+            220,
+            17,
+            220,
+            18,
+            220,
+            19,
+            220,
+            20,
+            220,
+            21,
+            220,
+            22,
+            220,
+            23,
+            220,
+            24,
+            220,
+            16,
+            15,
+            151645
+          ],
+          "finish": "stop"
+        },
+        {
+          "shape": [
+            3968,
+            16
+          ],
+          "tokens": [
+            16,
+            17,
+            18,
+            19,
+            20,
+            21,
+            22,
+            23,
+            24,
+            151645
+          ],
+          "finish": "stop"
+        }
+      ],
+      "recovery": {
+        "wait_ms": 2.935622,
+        "workers": [
+          {
+            "executor_id": "prefill",
+            "executor_epoch": "6ffd44ecba6049c0a148bd2b685fbfbe",
+            "model_revision": "7ae557604adf67be50417f59c2c2f167def9a775",
+            "role": "prefill",
+            "prefill_steps": "6",
+            "layout_id": "bhsd-v1:24:2:64:torch.bfloat16",
+            "cache_budget_bytes": "201326592",
+            "staging_limit_bytes": "67108864",
+            "physical_device_id": "58580000-0000-0000-0000-000000000000",
+            "kv_bytes_per_token": 12288,
+            "prefill_chunks": "30",
+            "prefill_chunk_limit": 512,
+            "decode_burst_limit": 2,
+            "kv_block_size": 16,
+            "free_kv_blocks": 1024,
+            "paged_decode_enabled": true,
+            "kv_transport": "hip-ipc",
+            "active_requests": 0,
+            "active_caches": 0,
+            "reserved_kv_bytes": "0",
+            "decode_steps": "0",
+            "handoffs": "0",
+            "network_kv_bytes": "0",
+            "paged_decode_steps": "0",
+            "active_ipc_slabs": 0,
+            "ipc_slab_bytes": "0",
+            "ipc_imports": "0",
+            "ipc_poisoned": false
+          },
+          {
+            "executor_id": "decode",
+            "executor_epoch": "f25f7406f56247bdb09ba268c929abc8",
+            "model_revision": "7ae557604adf67be50417f59c2c2f167def9a775",
+            "role": "decode",
+            "decode_steps": "87",
+            "layout_id": "bhsd-v1:24:2:64:torch.bfloat16",
+            "cache_budget_bytes": "201326592",
+            "staging_limit_bytes": "67108864",
+            "physical_device_id": "58580000-0000-0000-0000-000000000000",
+            "kv_bytes_per_token": 12288,
+            "prefill_chunk_limit": 512,
+            "decode_burst_limit": 2,
+            "kv_block_size": 16,
+            "free_kv_blocks": 1024,
+            "paged_decode_enabled": true,
+            "paged_decode_steps": "87",
+            "kv_transport": "hip-ipc",
+            "ipc_imports": "6",
+            "active_requests": 0,
+            "active_caches": 0,
+            "reserved_kv_bytes": "0",
+            "prefill_steps": "0",
+            "handoffs": "0",
+            "network_kv_bytes": "0",
+            "prefill_chunks": "0",
+            "active_ipc_slabs": 0,
+            "ipc_slab_bytes": "0",
+            "ipc_poisoned": false
+          }
+        ]
+      },
+      "memory_bytes": {
+        "before": {
+          "vram": [
+            2920615936,
+            2920615936,
+            2920615936,
+            2920615936,
+            2920615936,
+            2920615936,
+            2920615936,
+            2920615936,
+            2920615936,
+            2920615936,
+            2920615936,
+            2920873984
+          ],
+          "gtt": [
+            174895104,
+            176992256,
+            176992256,
+            176992256,
+            176992256,
+            176992256,
+            176992256,
+            176992256,
+            176992256,
+            176992256,
+            176992256,
+            185380864
+          ]
+        },
+        "cold": {
+          "vram": [
+            5378469888,
+            5378469888,
+            5378469888,
+            5378469888,
+            5378469888,
+            5378469888,
+            5378469888,
+            5378469888,
+            5378469888,
+            5378469888,
+            5378469888,
+            5378469888
+          ],
+          "gtt": [
+            187617280,
+            187617280,
+            187617280,
+            187617280,
+            187617280,
+            187617280,
+            187617280,
+            187617280,
+            187617280,
+            187617280,
+            187617280,
+            187617280
+          ]
+        },
+        "warm": {
+          "vram": [
+            6829998080,
+            6829998080,
+            6829998080,
+            6829998080,
+            6829998080,
+            6829998080,
+            6829998080,
+            6829998080,
+            6829998080,
+            6829998080,
+            6829998080,
+            6829998080
+          ],
+          "gtt": [
+            201625600,
+            201625600,
+            201625600,
+            201625600,
+            201625600,
+            201625600,
+            201625600,
+            201625600,
+            201625600,
+            201625600,
+            201625600,
+            201625600
+          ]
+        },
+        "after": {
+          "vram": [
+            2932989952,
+            2932989952,
+            2932989952,
+            2932989952,
+            2932989952,
+            2932989952,
+            2932989952,
+            2932989952,
+            2932989952,
+            2932989952,
+            2932989952,
+            2932989952
+          ],
+          "gtt": [
+            188903424,
+            188903424,
+            188903424,
+            188903424,
+            188903424,
+            188903424,
+            188903424,
+            188903424,
+            188903424,
+            188903424,
+            188903424,
+            188903424
+          ]
+        }
+      },
+      "service_log": "127.0.0.1:55351\n127.0.0.1:55352\n/home/jack/work/liteMaaS/mini-pd-engine/.venv/lib/python3.12/site-packages/transformers/integrations/sdpa_attention.py:96: UserWarning: Flash Efficient attention on Current AMD GPU is still experimental. Enable it with TORCH_ROCM_AOTRITON_ENABLE_EXPERIMENTAL=1. (Triggered internally at /pytorch/aten/src/ATen/native/transformers/hip/sdp_utils.cpp:309.)\n  attn_output = torch.nn.functional.scaled_dot_product_attention(\n/home/jack/work/liteMaaS/mini-pd-engine/.venv/lib/python3.12/site-packages/transformers/integrations/sdpa_attention.py:96: UserWarning: Mem Efficient attention on Current AMD GPU is still experimental. Enable it with TORCH_ROCM_AOTRITON_ENABLE_EXPERIMENTAL=1. (Triggered internally at /pytorch/aten/src/ATen/native/transformers/hip/sdp_utils.cpp:360.)\n  attn_output = torch.nn.functional.scaled_dot_product_attention(\n"
+    },
+    {
+      "shared": true,
+      "weight_bytes": 988065536,
+      "decode_killed_after_drain": false,
+      "pair_exit_code": 0,
+      "worker_pids": {
+        "prefill": 1152120,
+        "decode": 1152140
+      },
+      "warmup": [
+        {
+          "shape": [
+            1024,
+            32
+          ],
+          "tokens": [
+            16,
+            220,
+            17,
+            220,
+            18,
+            220,
+            19,
+            220,
+            20,
+            220,
+            21,
+            220,
+            22,
+            220,
+            23,
+            220,
+            24,
+            220,
+            16,
+            15,
+            151645
+          ],
+          "finish": "stop"
+        },
+        {
+          "shape": [
+            3968,
+            16
+          ],
+          "tokens": [
+            16,
+            17,
+            18,
+            19,
+            20,
+            21,
+            22,
+            23,
+            24,
+            151645
+          ],
+          "finish": "stop"
+        }
+      ],
+      "concurrent": [
+        {
+          "shape": [
+            1024,
+            32
+          ],
+          "tokens": [
+            16,
+            220,
+            17,
+            220,
+            18,
+            220,
+            19,
+            220,
+            20,
+            220,
+            21,
+            220,
+            22,
+            220,
+            23,
+            220,
+            24,
+            220,
+            16,
+            15,
+            151645
+          ],
+          "finish": "stop"
+        },
+        {
+          "shape": [
+            3968,
+            16
+          ],
+          "tokens": [
+            16,
+            17,
+            18,
+            19,
+            20,
+            21,
+            22,
+            23,
+            24,
+            151645
+          ],
+          "finish": "stop"
+        },
+        {
+          "shape": [
+            1024,
+            32
+          ],
+          "tokens": [
+            16,
+            220,
+            17,
+            220,
+            18,
+            220,
+            19,
+            220,
+            20,
+            220,
+            21,
+            220,
+            22,
+            220,
+            23,
+            220,
+            24,
+            220,
+            16,
+            15,
+            151645
+          ],
+          "finish": "stop"
+        },
+        {
+          "shape": [
+            3968,
+            16
+          ],
+          "tokens": [
+            16,
+            17,
+            18,
+            19,
+            20,
+            21,
+            22,
+            23,
+            24,
+            151645
+          ],
+          "finish": "stop"
+        }
+      ],
+      "recovery": {
+        "wait_ms": 3.252108,
+        "workers": [
+          {
+            "executor_id": "prefill",
+            "executor_epoch": "96d6739cf92c4b08bf737411f6e5ba0f",
+            "model_revision": "7ae557604adf67be50417f59c2c2f167def9a775",
+            "role": "prefill",
+            "prefill_steps": "6",
+            "layout_id": "bhsd-v1:24:2:64:torch.bfloat16",
+            "cache_budget_bytes": "201326592",
+            "staging_limit_bytes": "67108864",
+            "physical_device_id": "58580000-0000-0000-0000-000000000000",
+            "kv_bytes_per_token": 12288,
+            "prefill_chunks": "30",
+            "prefill_chunk_limit": 512,
+            "decode_burst_limit": 2,
+            "kv_block_size": 16,
+            "free_kv_blocks": 1024,
+            "paged_decode_enabled": true,
+            "kv_transport": "hip-ipc",
+            "active_requests": 0,
+            "active_caches": 0,
+            "reserved_kv_bytes": "0",
+            "decode_steps": "0",
+            "handoffs": "0",
+            "network_kv_bytes": "0",
+            "paged_decode_steps": "0",
+            "active_ipc_slabs": 0,
+            "ipc_slab_bytes": "0",
+            "ipc_imports": "0",
+            "ipc_poisoned": false
+          },
+          {
+            "executor_id": "decode",
+            "executor_epoch": "ba6825d7f32f485c898440f4cd8498fa",
+            "model_revision": "7ae557604adf67be50417f59c2c2f167def9a775",
+            "role": "decode",
+            "decode_steps": "87",
+            "layout_id": "bhsd-v1:24:2:64:torch.bfloat16",
+            "cache_budget_bytes": "201326592",
+            "staging_limit_bytes": "67108864",
+            "physical_device_id": "58580000-0000-0000-0000-000000000000",
+            "kv_bytes_per_token": 12288,
+            "prefill_chunk_limit": 512,
+            "decode_burst_limit": 2,
+            "kv_block_size": 16,
+            "free_kv_blocks": 1024,
+            "paged_decode_enabled": true,
+            "paged_decode_steps": "87",
+            "kv_transport": "hip-ipc",
+            "ipc_imports": "6",
+            "active_requests": 0,
+            "active_caches": 0,
+            "reserved_kv_bytes": "0",
+            "prefill_steps": "0",
+            "handoffs": "0",
+            "network_kv_bytes": "0",
+            "prefill_chunks": "0",
+            "active_ipc_slabs": 0,
+            "ipc_slab_bytes": "0",
+            "ipc_poisoned": false
+          }
+        ]
+      },
+      "memory_bytes": {
+        "before": {
+          "vram": [
+            2932989952,
+            2932989952,
+            2932989952,
+            2932989952,
+            2932989952,
+            2932989952,
+            2932989952,
+            2932989952,
+            2932989952,
+            2932989952,
+            2932989952,
+            2932989952
+          ],
+          "gtt": [
+            188903424,
+            188903424,
+            188903424,
+            188903424,
+            188903424,
+            188903424,
+            188903424,
+            188903424,
+            188903424,
+            188903424,
+            188903424,
+            188903424
+          ]
+        },
+        "cold": {
+          "vram": [
+            4527333376,
+            4527333376,
+            4527333376,
+            4527333376,
+            4527333376,
+            4527333376,
+            4527333376,
+            4527333376,
+            4527333376,
+            4527333376,
+            4527333376,
+            4527333376
+          ],
+          "gtt": [
+            210067456,
+            210067456,
+            210067456,
+            210067456,
+            210067456,
+            210067456,
+            210067456,
+            210067456,
+            210067456,
+            210067456,
+            210067456,
+            210067456
+          ]
+        },
+        "warm": {
+          "vram": [
+            5921284096,
+            5921284096,
+            5921284096,
+            5921284096,
+            5921284096,
+            5921284096,
+            5921284096,
+            5921284096,
+            5921284096,
+            5921284096,
+            5921284096,
+            5921284096
+          ],
+          "gtt": [
+            210075648,
+            210075648,
+            210075648,
+            210075648,
+            210075648,
+            210075648,
+            210075648,
+            210075648,
+            210075648,
+            210075648,
+            210075648,
+            210075648
+          ]
+        },
+        "after": {
+          "vram": [
+            3933270016,
+            3469860864,
+            2941378560,
+            2941378560,
+            2941378560,
+            2941378560,
+            2941378560,
+            2941378560,
+            2941378560,
+            2941378560,
+            2941378560,
+            2941378560
+          ],
+          "gtt": [
+            191045632,
+            191000576,
+            191000576,
+            191000576,
+            191000576,
+            191000576,
+            191000576,
+            191000576,
+            191000576,
+            191000576,
+            191000576,
+            191000576
+          ]
+        }
+      },
+      "service_log": "owner published 988065536 shared weight bytes in 2 slabs\ndecode mapped 988065536 shared weight bytes\nprefill mapped 988065536 shared weight bytes\n127.0.0.1:55351\n127.0.0.1:55352\n/home/jack/work/liteMaaS/mini-pd-engine/.venv/lib/python3.12/site-packages/transformers/integrations/sdpa_attention.py:96: UserWarning: Flash Efficient attention on Current AMD GPU is still experimental. Enable it with TORCH_ROCM_AOTRITON_ENABLE_EXPERIMENTAL=1. (Triggered internally at /pytorch/aten/src/ATen/native/transformers/hip/sdp_utils.cpp:309.)\n  attn_output = torch.nn.functional.scaled_dot_product_attention(\n/home/jack/work/liteMaaS/mini-pd-engine/.venv/lib/python3.12/site-packages/transformers/integrations/sdpa_attention.py:96: UserWarning: Mem Efficient attention on Current AMD GPU is still experimental. Enable it with TORCH_ROCM_AOTRITON_ENABLE_EXPERIMENTAL=1. (Triggered internally at /pytorch/aten/src/ATen/native/transformers/hip/sdp_utils.cpp:360.)\n  attn_output = torch.nn.functional.scaled_dot_product_attention(\n"
+    },
+    {
+      "shared": true,
+      "weight_bytes": 988065536,
+      "decode_killed_after_drain": false,
+      "pair_exit_code": 0,
+      "worker_pids": {
+        "prefill": 1152903,
+        "decode": 1152923
+      },
+      "warmup": [
+        {
+          "shape": [
+            1024,
+            32
+          ],
+          "tokens": [
+            16,
+            220,
+            17,
+            220,
+            18,
+            220,
+            19,
+            220,
+            20,
+            220,
+            21,
+            220,
+            22,
+            220,
+            23,
+            220,
+            24,
+            220,
+            16,
+            15,
+            151645
+          ],
+          "finish": "stop"
+        },
+        {
+          "shape": [
+            3968,
+            16
+          ],
+          "tokens": [
+            16,
+            17,
+            18,
+            19,
+            20,
+            21,
+            22,
+            23,
+            24,
+            151645
+          ],
+          "finish": "stop"
+        }
+      ],
+      "concurrent": [
+        {
+          "shape": [
+            1024,
+            32
+          ],
+          "tokens": [
+            16,
+            220,
+            17,
+            220,
+            18,
+            220,
+            19,
+            220,
+            20,
+            220,
+            21,
+            220,
+            22,
+            220,
+            23,
+            220,
+            24,
+            220,
+            16,
+            15,
+            151645
+          ],
+          "finish": "stop"
+        },
+        {
+          "shape": [
+            3968,
+            16
+          ],
+          "tokens": [
+            16,
+            17,
+            18,
+            19,
+            20,
+            21,
+            22,
+            23,
+            24,
+            151645
+          ],
+          "finish": "stop"
+        },
+        {
+          "shape": [
+            1024,
+            32
+          ],
+          "tokens": [
+            16,
+            220,
+            17,
+            220,
+            18,
+            220,
+            19,
+            220,
+            20,
+            220,
+            21,
+            220,
+            22,
+            220,
+            23,
+            220,
+            24,
+            220,
+            16,
+            15,
+            151645
+          ],
+          "finish": "stop"
+        },
+        {
+          "shape": [
+            3968,
+            16
+          ],
+          "tokens": [
+            16,
+            17,
+            18,
+            19,
+            20,
+            21,
+            22,
+            23,
+            24,
+            151645
+          ],
+          "finish": "stop"
+        }
+      ],
+      "recovery": {
+        "wait_ms": 3.807725,
+        "workers": [
+          {
+            "executor_id": "prefill",
+            "executor_epoch": "683631fd0ccd4ae3a64e54eafbf27b9f",
+            "model_revision": "7ae557604adf67be50417f59c2c2f167def9a775",
+            "role": "prefill",
+            "prefill_steps": "6",
+            "layout_id": "bhsd-v1:24:2:64:torch.bfloat16",
+            "cache_budget_bytes": "201326592",
+            "staging_limit_bytes": "67108864",
+            "physical_device_id": "58580000-0000-0000-0000-000000000000",
+            "kv_bytes_per_token": 12288,
+            "prefill_chunks": "30",
+            "prefill_chunk_limit": 512,
+            "decode_burst_limit": 2,
+            "kv_block_size": 16,
+            "free_kv_blocks": 1024,
+            "paged_decode_enabled": true,
+            "kv_transport": "hip-ipc",
+            "active_requests": 0,
+            "active_caches": 0,
+            "reserved_kv_bytes": "0",
+            "decode_steps": "0",
+            "handoffs": "0",
+            "network_kv_bytes": "0",
+            "paged_decode_steps": "0",
+            "active_ipc_slabs": 0,
+            "ipc_slab_bytes": "0",
+            "ipc_imports": "0",
+            "ipc_poisoned": false
+          },
+          {
+            "executor_id": "decode",
+            "executor_epoch": "22d891eac56143b989f0c71caa0b2eb6",
+            "model_revision": "7ae557604adf67be50417f59c2c2f167def9a775",
+            "role": "decode",
+            "decode_steps": "87",
+            "layout_id": "bhsd-v1:24:2:64:torch.bfloat16",
+            "cache_budget_bytes": "201326592",
+            "staging_limit_bytes": "67108864",
+            "physical_device_id": "58580000-0000-0000-0000-000000000000",
+            "kv_bytes_per_token": 12288,
+            "prefill_chunk_limit": 512,
+            "decode_burst_limit": 2,
+            "kv_block_size": 16,
+            "free_kv_blocks": 1024,
+            "paged_decode_enabled": true,
+            "paged_decode_steps": "87",
+            "kv_transport": "hip-ipc",
+            "ipc_imports": "6",
+            "active_requests": 0,
+            "active_caches": 0,
+            "reserved_kv_bytes": "0",
+            "prefill_steps": "0",
+            "handoffs": "0",
+            "network_kv_bytes": "0",
+            "prefill_chunks": "0",
+            "active_ipc_slabs": 0,
+            "ipc_slab_bytes": "0",
+            "ipc_poisoned": false
+          }
+        ]
+      },
+      "memory_bytes": {
+        "before": {
+          "vram": [
+            2941378560,
+            2941378560,
+            2941378560,
+            2941378560,
+            2941378560,
+            2941378560,
+            2941378560,
+            2941378560,
+            2941378560,
+            2941378560,
+            2941378560,
+            2941378560
+          ],
+          "gtt": [
+            191000576,
+            191000576,
+            191000576,
+            191000576,
+            191000576,
+            191000576,
+            191000576,
+            191000576,
+            191000576,
+            191000576,
+            191000576,
+            191000576
+          ]
+        },
+        "cold": {
+          "vram": [
+            4535730176,
+            4535730176,
+            4535730176,
+            4535730176,
+            4535730176,
+            4535730176,
+            4535730176,
+            4535730176,
+            4535730176,
+            4535730176,
+            4535730176,
+            4535730176
+          ],
+          "gtt": [
+            210067456,
+            210067456,
+            210067456,
+            210067456,
+            210067456,
+            210067456,
+            210067456,
+            210067456,
+            210067456,
+            210067456,
+            210067456,
+            210067456
+          ]
+        },
+        "warm": {
+          "vram": [
+            5886885888,
+            5886885888,
+            5886885888,
+            5886885888,
+            5886885888,
+            5886885888,
+            5886885888,
+            5886885888,
+            5886885888,
+            5886885888,
+            5886885888,
+            5886885888
+          ],
+          "gtt": [
+            210075648,
+            210075648,
+            210075648,
+            210075648,
+            210075648,
+            210075648,
+            210075648,
+            207978496,
+            207978496,
+            207978496,
+            207978496,
+            207978496
+          ]
+        },
+        "after": {
+          "vram": [
+            3894673408,
+            3431243776,
+            2902761472,
+            2902761472,
+            2902761472,
+            2902761472,
+            2902761472,
+            2902761472,
+            2902761472,
+            2902761472,
+            2902761472,
+            2902761472
+          ],
+          "gtt": [
+            188948480,
+            188903424,
+            188903424,
+            188903424,
+            188903424,
+            188903424,
+            188903424,
+            188903424,
+            188903424,
+            188903424,
+            188903424,
+            188903424
+          ]
+        }
+      },
+      "service_log": "owner published 988065536 shared weight bytes in 2 slabs\nprefill mapped 988065536 shared weight bytes\n127.0.0.1:55351\ndecode mapped 988065536 shared weight bytes\n127.0.0.1:55352\n/home/jack/work/liteMaaS/mini-pd-engine/.venv/lib/python3.12/site-packages/transformers/integrations/sdpa_attention.py:96: UserWarning: Flash Efficient attention on Current AMD GPU is still experimental. Enable it with TORCH_ROCM_AOTRITON_ENABLE_EXPERIMENTAL=1. (Triggered internally at /pytorch/aten/src/ATen/native/transformers/hip/sdp_utils.cpp:309.)\n  attn_output = torch.nn.functional.scaled_dot_product_attention(\n/home/jack/work/liteMaaS/mini-pd-engine/.venv/lib/python3.12/site-packages/transformers/integrations/sdpa_attention.py:96: UserWarning: Mem Efficient attention on Current AMD GPU is still experimental. Enable it with TORCH_ROCM_AOTRITON_ENABLE_EXPERIMENTAL=1. (Triggered internally at /pytorch/aten/src/ATen/native/transformers/hip/sdp_utils.cpp:360.)\n  attn_output = torch.nn.functional.scaled_dot_product_attention(\n"
+    },
+    {
+      "shared": false,
+      "weight_bytes": 988065536,
+      "decode_killed_after_drain": false,
+      "pair_exit_code": 0,
+      "worker_pids": {
+        "prefill": 1153646,
+        "decode": 1153666
+      },
+      "warmup": [
+        {
+          "shape": [
+            1024,
+            32
+          ],
+          "tokens": [
+            16,
+            220,
+            17,
+            220,
+            18,
+            220,
+            19,
+            220,
+            20,
+            220,
+            21,
+            220,
+            22,
+            220,
+            23,
+            220,
+            24,
+            220,
+            16,
+            15,
+            151645
+          ],
+          "finish": "stop"
+        },
+        {
+          "shape": [
+            3968,
+            16
+          ],
+          "tokens": [
+            16,
+            17,
+            18,
+            19,
+            20,
+            21,
+            22,
+            23,
+            24,
+            151645
+          ],
+          "finish": "stop"
+        }
+      ],
+      "concurrent": [
+        {
+          "shape": [
+            1024,
+            32
+          ],
+          "tokens": [
+            16,
+            220,
+            17,
+            220,
+            18,
+            220,
+            19,
+            220,
+            20,
+            220,
+            21,
+            220,
+            22,
+            220,
+            23,
+            220,
+            24,
+            220,
+            16,
+            15,
+            151645
+          ],
+          "finish": "stop"
+        },
+        {
+          "shape": [
+            3968,
+            16
+          ],
+          "tokens": [
+            16,
+            17,
+            18,
+            19,
+            20,
+            21,
+            22,
+            23,
+            24,
+            151645
+          ],
+          "finish": "stop"
+        },
+        {
+          "shape": [
+            1024,
+            32
+          ],
+          "tokens": [
+            16,
+            220,
+            17,
+            220,
+            18,
+            220,
+            19,
+            220,
+            20,
+            220,
+            21,
+            220,
+            22,
+            220,
+            23,
+            220,
+            24,
+            220,
+            16,
+            15,
+            151645
+          ],
+          "finish": "stop"
+        },
+        {
+          "shape": [
+            3968,
+            16
+          ],
+          "tokens": [
+            16,
+            17,
+            18,
+            19,
+            20,
+            21,
+            22,
+            23,
+            24,
+            151645
+          ],
+          "finish": "stop"
+        }
+      ],
+      "recovery": {
+        "wait_ms": 3.167105,
+        "workers": [
+          {
+            "executor_id": "prefill",
+            "executor_epoch": "690651b5dbab46a2bf02db52cbd5a736",
+            "model_revision": "7ae557604adf67be50417f59c2c2f167def9a775",
+            "role": "prefill",
+            "prefill_steps": "6",
+            "layout_id": "bhsd-v1:24:2:64:torch.bfloat16",
+            "cache_budget_bytes": "201326592",
+            "staging_limit_bytes": "67108864",
+            "physical_device_id": "58580000-0000-0000-0000-000000000000",
+            "kv_bytes_per_token": 12288,
+            "prefill_chunks": "30",
+            "prefill_chunk_limit": 512,
+            "decode_burst_limit": 2,
+            "kv_block_size": 16,
+            "free_kv_blocks": 1024,
+            "paged_decode_enabled": true,
+            "kv_transport": "hip-ipc",
+            "active_requests": 0,
+            "active_caches": 0,
+            "reserved_kv_bytes": "0",
+            "decode_steps": "0",
+            "handoffs": "0",
+            "network_kv_bytes": "0",
+            "paged_decode_steps": "0",
+            "active_ipc_slabs": 0,
+            "ipc_slab_bytes": "0",
+            "ipc_imports": "0",
+            "ipc_poisoned": false
+          },
+          {
+            "executor_id": "decode",
+            "executor_epoch": "6531536a1bc1444b9637506fa9c5f9a1",
+            "model_revision": "7ae557604adf67be50417f59c2c2f167def9a775",
+            "role": "decode",
+            "decode_steps": "87",
+            "layout_id": "bhsd-v1:24:2:64:torch.bfloat16",
+            "cache_budget_bytes": "201326592",
+            "staging_limit_bytes": "67108864",
+            "physical_device_id": "58580000-0000-0000-0000-000000000000",
+            "kv_bytes_per_token": 12288,
+            "prefill_chunk_limit": 512,
+            "decode_burst_limit": 2,
+            "kv_block_size": 16,
+            "free_kv_blocks": 1024,
+            "paged_decode_enabled": true,
+            "paged_decode_steps": "87",
+            "kv_transport": "hip-ipc",
+            "ipc_imports": "6",
+            "active_requests": 0,
+            "active_caches": 0,
+            "reserved_kv_bytes": "0",
+            "prefill_steps": "0",
+            "handoffs": "0",
+            "network_kv_bytes": "0",
+            "prefill_chunks": "0",
+            "active_ipc_slabs": 0,
+            "ipc_slab_bytes": "0",
+            "ipc_poisoned": false
+          }
+        ]
+      },
+      "memory_bytes": {
+        "before": {
+          "vram": [
+            2902761472,
+            2902761472,
+            2902761472,
+            2902761472,
+            2902761472,
+            2902761472,
+            2902761472,
+            2902761472,
+            2902761472,
+            2902761472,
+            2902761472,
+            2902761472
+          ],
+          "gtt": [
+            188903424,
+            188903424,
+            188903424,
+            188903424,
+            188903424,
+            188903424,
+            188903424,
+            188903424,
+            188903424,
+            188903424,
+            188903424,
+            188903424
+          ]
+        },
+        "cold": {
+          "vram": [
+            5357985792,
+            5357985792,
+            5357985792,
+            5357985792,
+            5357985792,
+            5357985792,
+            5357985792,
+            5357985792,
+            5357985792,
+            5357985792,
+            5357985792,
+            5357985792
+          ],
+          "gtt": [
+            203722752,
+            203722752,
+            203722752,
+            203722752,
+            203722752,
+            203722752,
+            203722752,
+            203722752,
+            203722752,
+            203722752,
+            203722752,
+            203722752
+          ]
+        },
+        "warm": {
+          "vram": [
+            6778302464,
+            6778302464,
+            6778302464,
+            6778302464,
+            6778302464,
+            6778302464,
+            6778302464,
+            6778302464,
+            6778302464,
+            6778302464,
+            6778302464,
+            6778302464
+          ],
+          "gtt": [
+            205819904,
+            205819904,
+            205819904,
+            205819904,
+            205819904,
+            205819904,
+            205819904,
+            205819904,
+            205819904,
+            205819904,
+            205819904,
+            205819904
+          ]
+        },
+        "after": {
+          "vram": [
+            2906951680,
+            2906951680,
+            2906951680,
+            2906951680,
+            2906951680,
+            2906951680,
+            2906951680,
+            2906951680,
+            2906951680,
+            2906951680,
+            2906951680,
+            2906951680
+          ],
+          "gtt": [
+            191000576,
+            191000576,
+            191000576,
+            191000576,
+            191000576,
+            191000576,
+            191000576,
+            191000576,
+            191000576,
+            191000576,
+            191000576,
+            191000576
+          ]
+        }
+      },
+      "service_log": "127.0.0.1:55352\n127.0.0.1:55351\n/home/jack/work/liteMaaS/mini-pd-engine/.venv/lib/python3.12/site-packages/transformers/integrations/sdpa_attention.py:96: UserWarning: Flash Efficient attention on Current AMD GPU is still experimental. Enable it with TORCH_ROCM_AOTRITON_ENABLE_EXPERIMENTAL=1. (Triggered internally at /pytorch/aten/src/ATen/native/transformers/hip/sdp_utils.cpp:309.)\n  attn_output = torch.nn.functional.scaled_dot_product_attention(\n/home/jack/work/liteMaaS/mini-pd-engine/.venv/lib/python3.12/site-packages/transformers/integrations/sdpa_attention.py:96: UserWarning: Mem Efficient attention on Current AMD GPU is still experimental. Enable it with TORCH_ROCM_AOTRITON_ENABLE_EXPERIMENTAL=1. (Triggered internally at /pytorch/aten/src/ATen/native/transformers/hip/sdp_utils.cpp:360.)\n  attn_output = torch.nn.functional.scaled_dot_product_attention(\n"
+    },
+    {
+      "shared": true,
+      "weight_bytes": 988065536,
+      "decode_killed_after_drain": true,
+      "pair_exit_code": 1,
+      "worker_pids": {
+        "prefill": 1154406,
+        "decode": 1154426
+      },
+      "warmup": [
+        {
+          "shape": [
+            1024,
+            32
+          ],
+          "tokens": [
+            16,
+            220,
+            17,
+            220,
+            18,
+            220,
+            19,
+            220,
+            20,
+            220,
+            21,
+            220,
+            22,
+            220,
+            23,
+            220,
+            24,
+            220,
+            16,
+            15,
+            151645
+          ],
+          "finish": "stop"
+        },
+        {
+          "shape": [
+            3968,
+            16
+          ],
+          "tokens": [
+            16,
+            17,
+            18,
+            19,
+            20,
+            21,
+            22,
+            23,
+            24,
+            151645
+          ],
+          "finish": "stop"
+        }
+      ],
+      "concurrent": [
+        {
+          "shape": [
+            1024,
+            32
+          ],
+          "tokens": [
+            16,
+            220,
+            17,
+            220,
+            18,
+            220,
+            19,
+            220,
+            20,
+            220,
+            21,
+            220,
+            22,
+            220,
+            23,
+            220,
+            24,
+            220,
+            16,
+            15,
+            151645
+          ],
+          "finish": "stop"
+        },
+        {
+          "shape": [
+            3968,
+            16
+          ],
+          "tokens": [
+            16,
+            17,
+            18,
+            19,
+            20,
+            21,
+            22,
+            23,
+            24,
+            151645
+          ],
+          "finish": "stop"
+        },
+        {
+          "shape": [
+            1024,
+            32
+          ],
+          "tokens": [
+            16,
+            220,
+            17,
+            220,
+            18,
+            220,
+            19,
+            220,
+            20,
+            220,
+            21,
+            220,
+            22,
+            220,
+            23,
+            220,
+            24,
+            220,
+            16,
+            15,
+            151645
+          ],
+          "finish": "stop"
+        },
+        {
+          "shape": [
+            3968,
+            16
+          ],
+          "tokens": [
+            16,
+            17,
+            18,
+            19,
+            20,
+            21,
+            22,
+            23,
+            24,
+            151645
+          ],
+          "finish": "stop"
+        }
+      ],
+      "recovery": {
+        "wait_ms": 2.272906,
+        "workers": [
+          {
+            "executor_id": "prefill",
+            "executor_epoch": "7ed54902b6c34ae79a4f6d3d5be4aecb",
+            "model_revision": "7ae557604adf67be50417f59c2c2f167def9a775",
+            "role": "prefill",
+            "prefill_steps": "6",
+            "layout_id": "bhsd-v1:24:2:64:torch.bfloat16",
+            "cache_budget_bytes": "201326592",
+            "staging_limit_bytes": "67108864",
+            "physical_device_id": "58580000-0000-0000-0000-000000000000",
+            "kv_bytes_per_token": 12288,
+            "prefill_chunks": "30",
+            "prefill_chunk_limit": 512,
+            "decode_burst_limit": 2,
+            "kv_block_size": 16,
+            "free_kv_blocks": 1024,
+            "paged_decode_enabled": true,
+            "kv_transport": "hip-ipc",
+            "active_requests": 0,
+            "active_caches": 0,
+            "reserved_kv_bytes": "0",
+            "decode_steps": "0",
+            "handoffs": "0",
+            "network_kv_bytes": "0",
+            "paged_decode_steps": "0",
+            "active_ipc_slabs": 0,
+            "ipc_slab_bytes": "0",
+            "ipc_imports": "0",
+            "ipc_poisoned": false
+          },
+          {
+            "executor_id": "decode",
+            "executor_epoch": "5745313bf49e4046b59855c970e8941c",
+            "model_revision": "7ae557604adf67be50417f59c2c2f167def9a775",
+            "role": "decode",
+            "decode_steps": "87",
+            "layout_id": "bhsd-v1:24:2:64:torch.bfloat16",
+            "cache_budget_bytes": "201326592",
+            "staging_limit_bytes": "67108864",
+            "physical_device_id": "58580000-0000-0000-0000-000000000000",
+            "kv_bytes_per_token": 12288,
+            "prefill_chunk_limit": 512,
+            "decode_burst_limit": 2,
+            "kv_block_size": 16,
+            "free_kv_blocks": 1024,
+            "paged_decode_enabled": true,
+            "paged_decode_steps": "87",
+            "kv_transport": "hip-ipc",
+            "ipc_imports": "6",
+            "active_requests": 0,
+            "active_caches": 0,
+            "reserved_kv_bytes": "0",
+            "prefill_steps": "0",
+            "handoffs": "0",
+            "network_kv_bytes": "0",
+            "prefill_chunks": "0",
+            "active_ipc_slabs": 0,
+            "ipc_slab_bytes": "0",
+            "ipc_poisoned": false
+          }
+        ]
+      },
+      "memory_bytes": {
+        "before": {
+          "vram": [
+            2906951680,
+            2906951680,
+            2906951680,
+            2906951680,
+            2906951680,
+            2906951680,
+            2906951680,
+            2906951680,
+            2906951680,
+            2906951680,
+            2906951680,
+            2906951680
+          ],
+          "gtt": [
+            191000576,
+            191000576,
+            191000576,
+            191000576,
+            191000576,
+            193097728,
+            193097728,
+            193097728,
+            193097728,
+            193097728,
+            193097728,
+            193097728
+          ]
+        },
+        "cold": {
+          "vram": [
+            4503412736,
+            4503412736,
+            4503412736,
+            4503412736,
+            4503412736,
+            4503412736,
+            4503412736,
+            4503412736,
+            4503412736,
+            4503412736,
+            4503412736,
+            4503412736
+          ],
+          "gtt": [
+            212164608,
+            212164608,
+            212164608,
+            212164608,
+            212164608,
+            212164608,
+            212164608,
+            212164608,
+            212164608,
+            210067456,
+            210067456,
+            210067456
+          ]
+        },
+        "warm": {
+          "vram": [
+            5893160960,
+            5893160960,
+            5893160960,
+            5893160960,
+            5893160960,
+            5893160960,
+            5893160960,
+            5893160960,
+            5893160960,
+            5893160960,
+            5893160960,
+            5893160960
+          ],
+          "gtt": [
+            205881344,
+            205881344,
+            205881344,
+            205881344,
+            205881344,
+            205881344,
+            205881344,
+            205881344,
+            205881344,
+            205881344,
+            205881344,
+            205881344
+          ]
+        },
+        "after": {
+          "vram": [
+            3900948480,
+            2909048832,
+            2909048832,
+            2909048832,
+            2909048832,
+            2909048832,
+            2909048832,
+            2909048832,
+            2909048832,
+            2909048832,
+            2909048832,
+            2909048832
+          ],
+          "gtt": [
+            195239936,
+            195194880,
+            195194880,
+            195194880,
+            195194880,
+            195194880,
+            195194880,
+            195194880,
+            195194880,
+            195194880,
+            195194880,
+            195194880
+          ]
+        }
+      },
+      "service_log": "owner published 988065536 shared weight bytes in 2 slabs\nprefill mapped 988065536 shared weight bytes\n127.0.0.1:55351\ndecode mapped 988065536 shared weight bytes\n127.0.0.1:55352\n/home/jack/work/liteMaaS/mini-pd-engine/.venv/lib/python3.12/site-packages/transformers/integrations/sdpa_attention.py:96: UserWarning: Flash Efficient attention on Current AMD GPU is still experimental. Enable it with TORCH_ROCM_AOTRITON_ENABLE_EXPERIMENTAL=1. (Triggered internally at /pytorch/aten/src/ATen/native/transformers/hip/sdp_utils.cpp:309.)\n  attn_output = torch.nn.functional.scaled_dot_product_attention(\n/home/jack/work/liteMaaS/mini-pd-engine/.venv/lib/python3.12/site-packages/transformers/integrations/sdpa_attention.py:96: UserWarning: Mem Efficient attention on Current AMD GPU is still experimental. Enable it with TORCH_ROCM_AOTRITON_ENABLE_EXPERIMENTAL=1. (Triggered internally at /pytorch/aten/src/ATen/native/transformers/hip/sdp_utils.cpp:360.)\n  attn_output = torch.nn.functional.scaled_dot_product_attention(\nmini-pd-remote: resident Executor exited; retiring the pair\n"
+    },
+    {
+      "shared": true,
+      "weight_bytes": 988065536,
+      "decode_killed_after_drain": false,
+      "pair_exit_code": 0,
+      "worker_pids": {
+        "prefill": 1155162,
+        "decode": 1155182
+      },
+      "warmup": [
+        {
+          "shape": [
+            1024,
+            32
+          ],
+          "tokens": [
+            16,
+            220,
+            17,
+            220,
+            18,
+            220,
+            19,
+            220,
+            20,
+            220,
+            21,
+            220,
+            22,
+            220,
+            23,
+            220,
+            24,
+            220,
+            16,
+            15,
+            151645
+          ],
+          "finish": "stop"
+        },
+        {
+          "shape": [
+            3968,
+            16
+          ],
+          "tokens": [
+            16,
+            17,
+            18,
+            19,
+            20,
+            21,
+            22,
+            23,
+            24,
+            151645
+          ],
+          "finish": "stop"
+        }
+      ],
+      "concurrent": [
+        {
+          "shape": [
+            1024,
+            32
+          ],
+          "tokens": [
+            16,
+            220,
+            17,
+            220,
+            18,
+            220,
+            19,
+            220,
+            20,
+            220,
+            21,
+            220,
+            22,
+            220,
+            23,
+            220,
+            24,
+            220,
+            16,
+            15,
+            151645
+          ],
+          "finish": "stop"
+        },
+        {
+          "shape": [
+            3968,
+            16
+          ],
+          "tokens": [
+            16,
+            17,
+            18,
+            19,
+            20,
+            21,
+            22,
+            23,
+            24,
+            151645
+          ],
+          "finish": "stop"
+        },
+        {
+          "shape": [
+            1024,
+            32
+          ],
+          "tokens": [
+            16,
+            220,
+            17,
+            220,
+            18,
+            220,
+            19,
+            220,
+            20,
+            220,
+            21,
+            220,
+            22,
+            220,
+            23,
+            220,
+            24,
+            220,
+            16,
+            15,
+            151645
+          ],
+          "finish": "stop"
+        },
+        {
+          "shape": [
+            3968,
+            16
+          ],
+          "tokens": [
+            16,
+            17,
+            18,
+            19,
+            20,
+            21,
+            22,
+            23,
+            24,
+            151645
+          ],
+          "finish": "stop"
+        }
+      ],
+      "recovery": {
+        "wait_ms": 2.981116,
+        "workers": [
+          {
+            "executor_id": "prefill",
+            "executor_epoch": "df4f4da150ab409abd533ac3c7cc7664",
+            "model_revision": "7ae557604adf67be50417f59c2c2f167def9a775",
+            "role": "prefill",
+            "prefill_steps": "6",
+            "layout_id": "bhsd-v1:24:2:64:torch.bfloat16",
+            "cache_budget_bytes": "201326592",
+            "staging_limit_bytes": "67108864",
+            "physical_device_id": "58580000-0000-0000-0000-000000000000",
+            "kv_bytes_per_token": 12288,
+            "prefill_chunks": "30",
+            "prefill_chunk_limit": 512,
+            "decode_burst_limit": 2,
+            "kv_block_size": 16,
+            "free_kv_blocks": 1024,
+            "paged_decode_enabled": true,
+            "kv_transport": "hip-ipc",
+            "active_requests": 0,
+            "active_caches": 0,
+            "reserved_kv_bytes": "0",
+            "decode_steps": "0",
+            "handoffs": "0",
+            "network_kv_bytes": "0",
+            "paged_decode_steps": "0",
+            "active_ipc_slabs": 0,
+            "ipc_slab_bytes": "0",
+            "ipc_imports": "0",
+            "ipc_poisoned": false
+          },
+          {
+            "executor_id": "decode",
+            "executor_epoch": "1be247f88c6d4176b3d0fc5bc6477b51",
+            "model_revision": "7ae557604adf67be50417f59c2c2f167def9a775",
+            "role": "decode",
+            "decode_steps": "87",
+            "layout_id": "bhsd-v1:24:2:64:torch.bfloat16",
+            "cache_budget_bytes": "201326592",
+            "staging_limit_bytes": "67108864",
+            "physical_device_id": "58580000-0000-0000-0000-000000000000",
+            "kv_bytes_per_token": 12288,
+            "prefill_chunk_limit": 512,
+            "decode_burst_limit": 2,
+            "kv_block_size": 16,
+            "free_kv_blocks": 1024,
+            "paged_decode_enabled": true,
+            "paged_decode_steps": "87",
+            "kv_transport": "hip-ipc",
+            "ipc_imports": "6",
+            "active_requests": 0,
+            "active_caches": 0,
+            "reserved_kv_bytes": "0",
+            "prefill_steps": "0",
+            "handoffs": "0",
+            "network_kv_bytes": "0",
+            "prefill_chunks": "0",
+            "active_ipc_slabs": 0,
+            "ipc_slab_bytes": "0",
+            "ipc_poisoned": false
+          }
+        ]
+      },
+      "memory_bytes": {
+        "before": {
+          "vram": [
+            2909048832,
+            2909048832,
+            2909048832,
+            2909048832,
+            2909048832,
+            2909048832,
+            2909048832,
+            2909048832,
+            2909048832,
+            2909048832,
+            2909048832,
+            2909048832
+          ],
+          "gtt": [
+            195194880,
+            195194880,
+            195194880,
+            191000576,
+            191000576,
+            191000576,
+            191000576,
+            191000576,
+            191000576,
+            191000576,
+            191000576,
+            191000576
+          ]
+        },
+        "cold": {
+          "vram": [
+            4503654400,
+            4503654400,
+            4503654400,
+            4503654400,
+            4503654400,
+            4503650304,
+            4511551488,
+            4511551488,
+            4511551488,
+            4511551488,
+            4529086464,
+            4597530624
+          ],
+          "gtt": [
+            212164608,
+            212164608,
+            212164608,
+            212164608,
+            212164608,
+            214261760,
+            216358912,
+            216358912,
+            216358912,
+            216358912,
+            220553216,
+            254107648
+          ]
+        },
+        "warm": {
+          "vram": [
+            5927522304,
+            5927522304,
+            5927522304,
+            5927522304,
+            5927522304,
+            5927522304,
+            5927522304,
+            5927522304,
+            5927522304,
+            5927522304,
+            5927522304,
+            5927522304
+          ],
+          "gtt": [
+            254590976,
+            254590976,
+            254590976,
+            254590976,
+            254590976,
+            254590976,
+            254590976,
+            254590976,
+            254590976,
+            254590976,
+            254590976,
+            254590976
+          ]
+        },
+        "after": {
+          "vram": [
+            3938537472,
+            3475124224,
+            2946641920,
+            2943414272,
+            2943414272,
+            2943414272,
+            2943414272,
+            2943414272,
+            2943414272,
+            2943414272,
+            2943414272,
+            2943414272
+          ],
+          "gtt": [
+            242393088,
+            242348032,
+            242348032,
+            240250880,
+            240250880,
+            240250880,
+            240250880,
+            240250880,
+            240250880,
+            240250880,
+            240250880,
+            240250880
+          ]
+        }
+      },
+      "service_log": "owner published 988065536 shared weight bytes in 2 slabs\nprefill mapped 988065536 shared weight bytes\n127.0.0.1:55351\ndecode mapped 988065536 shared weight bytes\n127.0.0.1:55352\n/home/jack/work/liteMaaS/mini-pd-engine/.venv/lib/python3.12/site-packages/transformers/integrations/sdpa_attention.py:96: UserWarning: Flash Efficient attention on Current AMD GPU is still experimental. Enable it with TORCH_ROCM_AOTRITON_ENABLE_EXPERIMENTAL=1. (Triggered internally at /pytorch/aten/src/ATen/native/transformers/hip/sdp_utils.cpp:309.)\n  attn_output = torch.nn.functional.scaled_dot_product_attention(\n/home/jack/work/liteMaaS/mini-pd-engine/.venv/lib/python3.12/site-packages/transformers/integrations/sdpa_attention.py:96: UserWarning: Mem Efficient attention on Current AMD GPU is still experimental. Enable it with TORCH_ROCM_AOTRITON_ENABLE_EXPERIMENTAL=1. (Triggered internally at /pytorch/aten/src/ATen/native/transformers/hip/sdp_utils.cpp:360.)\n  attn_output = torch.nn.functional.scaled_dot_product_attention(\n"
+    }
+  ]
+}

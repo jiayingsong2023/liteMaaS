@@ -219,7 +219,7 @@ uv run --locked --offline mini-pd-openai --model-dir "$MODEL_DIR" \
 
 The split Gateway serves `/v1/chat/completions` and exposes per-role `/metrics`, including active IPC slabs and their bytes. Each request owns a separate slab. Decode imports the initialized pages and appends directly into them. Prefill frees the allocation after its local reference and the Decode mapping have both closed. A missing mapping-close acknowledgement retains the allocation and retires the supervised pair. Configure the process or Pod restart policy to start a fresh pair after a failure.
 
-This deployment uses trusted local processes and one physical ROCm GPU. Both workers keep independent model weights. The cluster's existing hybrid Helm deployment uses its normal transport settings.
+This deployment uses trusted local processes and one physical ROCm GPU. The default is one model weight copy per worker. The cluster's existing hybrid Helm deployment uses its normal transport settings.
 
 ```bash
 uv run --locked --offline python benchmarks/run_resident_ipc.py \
@@ -228,6 +228,26 @@ uv run --locked --offline python benchmarks/run_resident_ipc.py \
 ```
 
 The runner starts the same split HTTP service for both transports, alternates transport order, warms each worker pair, and reports end-to-end request throughput, generated-token throughput, P95 latency, and KV recovery after completions and cancellation. [Resident service results](docs/verification.md#k3d-resident-split-service-with-hip-ipc)
+
+### Shared model weights on one GPU
+
+Add `--share-weights` to `serve-pair` to load one BF16 weight copy for the pinned Qwen2.5-0.5B-Instruct snapshot. This option works independently of `--kv-transport`. The supervisor owns the allocation. Both workers bind their parameters to imported views, including the tied input embedding and output head. Each worker initializes its own RoPE buffers and retains its own execution state. Mount the existing model snapshot so the owner can read the verified safetensors file and each worker can load its model configuration.
+
+```bash
+uv run --locked --offline mini-pd-remote --model-dir "$MODEL_DIR" serve-pair \
+  --share-weights --kv-transport hip-ipc --kv-mib 192 \
+  --prefill-chunk-tokens 512 --token-budget 512
+```
+
+The shared mapping is read-only by inference convention. Keep the supervisor alive while the workers use it. A worker failure retires the pair. Ordered shutdown waits for both workers before freeing shared weights. Abrupt loss of the allocation owner is outside the verified lifecycle.
+
+```bash
+uv run --locked --offline python benchmarks/run_shared_weights.py \
+  --model-dir "$MODEL_DIR" --vram-file "$VRAM_FILE" \
+  --source-commit "$(git rev-parse HEAD)" --output /tmp/m8-shared-weights.json
+```
+
+[Weight sharing verification](docs/verification.md#same-gpu-model-weight-sharing)
 
 ## Verify
 
