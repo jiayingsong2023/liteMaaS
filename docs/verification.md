@@ -499,3 +499,24 @@ Decode throughput uses the 23 token intervals after the first token. Native time
 Native Decode throughput fell by 31.5% from 4K to 32K, reaching 41.2% of the median 32K llama.cpp rate. Native time to first token grew by about 21×. The multi-token native Prefill path still materializes individual experts for Torch and builds a dense attention mask from the selected indices. The 32K Prefill counted 49,066 expert cache misses and about 80.86 GiB of logical packed weight reads. The memory sample includes temporary and reserved allocations throughout the run.
 
 [Raw 4K and 32K comparison](../benchmarks/results/2026-12-12/qwen4-context-32k/)
+
+### Optimized Qwen4 Prefill
+
+The native runner can unpack routed experts directly from the GPU-resident Q4_K slab. It sorts the routes once per layer, dequantizes up to eight experts into BF16 at a time and accumulates tokens in expert-ID order. The indexed QSA Prefill path uses the reference indexer's physical KV selections and reads those rows directly. It shares a tile across the query heads in a KV group and merges split softmax states. The probability-weighted value product uses a BF16 high part and a BF16 residual with FP32 accumulation.
+
+For a fixed 8,192-token instrumented prompt, resident expert Prefill reduced the expert stream intervals from 17.55 to 8.24 seconds and removed 13,092 expert cache misses. Adding tiled indexed QSA reduced the complete Prefill from 36.93 to 21.04 seconds against the control, with the same first predicted token. Module events measure elapsed intervals on the GPU stream and can include idle gaps while the host prepares work. The profiles include first-use compilation.
+
+On gfx1151, the selected QSA tile of 64 rows used 216 VGPRs in the synthetic production-shape test. The lower-pressure tile of 16 rows with eight warps used 79 VGPRs, with device time of 6.04 ms versus 3.28 ms for the selected variant. The implementation bounds query tiles to 2,048 rows and slices earlier for the split-merge offset limit.
+
+The full benchmark reused the prompts, model revision, native Decode configuration and 2,048-token Prefill chunks from the 32K comparison. The optimized native configuration completed one full warmup and one measured run per context. Memory peaks cover load, warmup, Prefill and Decode on the whole device.
+
+| Context | Previous native first token | Optimized native first token | Optimized Decode | Previous → optimized peak memory |
+|---|---:|---:|---:|---:|
+| 4,096 | 18.91 s | 10.45 s | 22.49 tok/s | 27.36 → 26.85 GiB |
+| 32,768 | 393.90 s | 83.09 s | 20.44 tok/s | 93.58 → 27.86 GiB |
+
+At 32K the optimization reduced first-token latency by 78.9%, reproduced all 24 greedy output IDs from the previous native and llama.cpp runs, and recorded zero expert cache misses in both phases. Logical packed weight reads counted during Prefill fell from 80.86 GiB to 75,456 bytes. The resident slab is staged at load time before those counters. At 4K, the combined path changed the first greedy token from 17317 to 100, with the remaining 23 tokens matching.
+
+The 4K ablation measured 11.35 seconds with resident expert Prefill alone and matched all 24 tokens. Indexed QSA alone measured 17.71 seconds and produced the same first-token difference as the combined path. The locked suite passed 212 tests and skipped two overlay-dependent cases, which passed separately with the overlay loaded.
+
+[Raw optimized trials and phase profiles](../benchmarks/results/2026-12-12/qwen4-prefill-opt/)

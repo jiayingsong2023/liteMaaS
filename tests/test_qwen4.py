@@ -28,6 +28,35 @@ def test_expert_pair_decodes_only_the_selected_expert() -> None:
         materialize_weight(spec, read, expert=3)
 
 
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="Triton requires a GPU")
+def test_packed_expert_prefill_preserves_reference_bfloat16_outputs() -> None:
+    from mini_pd_engine.gguf_quant import decode_blocks
+    from mini_pd_engine.qwen4_prefill import packed_expert_prefill, unpack_experts
+
+    rng = torch.Generator().manual_seed(43)
+    width = intermediate = 256
+    blocks = 3 * width * intermediate // 256
+    raw = torch.randint(0, 256, (13, blocks, 144), generator=rng, dtype=torch.uint8).to("cuda")
+    raw[..., :4] = torch.tensor([0, 24, 0, 22], device="cuda", dtype=torch.uint8)
+    slab = raw.flatten(1)
+    dense = decode_blocks(raw, 12, dtype=torch.bfloat16).view(13, -1)
+    selected = torch.tensor([1, 0, 8], device="cuda")
+    torch.testing.assert_close(unpack_experts(slab, selected, 3), dense[selected + 3], atol=0, rtol=0)
+    hidden = torch.randn((4, width), generator=rng).to(device="cuda", dtype=torch.bfloat16)
+    topk = torch.tensor([[7, 0, 8], [1, 4, 6], [5, 3, 2], [9, 0, 8]], device="cuda")
+    scores = torch.randn((4, 3), generator=rng).softmax(-1).to(device="cuda", dtype=torch.bfloat16)
+    expected = torch.zeros_like(hidden)
+    for expert in sorted(topk.unique().tolist()):
+        token, route = torch.where(topk == expert)
+        weights = dense[3 + expert]
+        gate_up, down = weights.split((2 * intermediate * width, intermediate * width))
+        gate, up = torch.nn.functional.linear(hidden[token], gate_up.view(-1, width)).chunk(2, dim=-1)
+        value = torch.nn.functional.linear(torch.nn.functional.silu(gate) * up, down.view(width, intermediate))
+        expected.index_add_(0, token, value * scores[token, route, None])
+    actual = packed_expert_prefill(hidden, topk, scores, slab, 3, intermediate)
+    torch.testing.assert_close(actual, expected, atol=0, rtol=0)
+
+
 def test_experts_match_dense_math_and_reuse_cache() -> None:
     matrix = torch.arange(8, dtype=torch.float32).view(4, 2) / 10
     weights = SimpleNamespace(read=lambda n, a, c: matrix[a:a + c])

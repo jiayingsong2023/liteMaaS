@@ -305,7 +305,7 @@ class DiskExperts(nn.Module):
     def __init__(
         self, layer: int, weights: GGUFWeights, cache: ExpertCache, gate_up: WeightSpec, down: WeightSpec,
         packed: PackedExpertCache | None = None, *, device_routing: bool = False,
-        activation_bits: ExpertActivation = "bf16",
+        activation_bits: ExpertActivation = "bf16", packed_prefill: bool = False,
     ) -> None:
         super().__init__()
         self.layer = layer
@@ -316,6 +316,7 @@ class DiskExperts(nn.Module):
         self.packed = packed
         self.device_routing = device_routing
         self.activation_bits = activation_bits
+        self.packed_prefill = packed_prefill
 
     def forward(
         self, hidden_states: torch.Tensor, top_k_index: torch.Tensor, top_k_weights: torch.Tensor,
@@ -333,6 +334,15 @@ class DiskExperts(nn.Module):
             return packed_expert_forward(
                 hidden_states, self.packed.slab, routing, top_k_weights, self.down.shape[-1],
                 activation_bits=self.activation_bits,
+            )
+        if (self.packed_prefill and self.packed is not None and hidden_states.shape[0] > 1
+                and self.packed.resident_experts > 0 and hidden_states.dtype == torch.bfloat16):
+            from .qwen4_prefill import packed_expert_prefill
+
+            self.packed.hits += top_k_index.numel()
+            return packed_expert_prefill(
+                hidden_states, top_k_index, top_k_weights, self.packed.slab,
+                self.layer * self.packed.resident_experts, self.down.shape[-1],
             )
         output = torch.zeros_like(hidden_states)
         for expert in top_k_index.unique().tolist():
@@ -383,6 +393,7 @@ def load_reference(
     integer_q8_projections: bool = False, short_qsa_graph: bool = False,
     fused_gdn_conv: bool = False, direct_qsa_index: bool = False,
     joined_quantized_projections: bool = False, host_ple: bool = False, bf16_hyper_gemv: bool = False,
+    packed_expert_prefill: bool = False, indexed_qsa_prefill: bool = False,
 ) -> ReferenceModel:
     try:
         from transformers import Qwen4MoeForCausalLM, Qwen4MoeTextConfig
@@ -414,12 +425,17 @@ def load_reference(
         raise ValueError("fused convolution requires fused GDN")
     if direct_qsa_index and qsa_decode is None:
         raise ValueError("direct QSA index requires indexed QSA Decode")
+    if indexed_qsa_prefill and (qsa_decode is None or not torch.version.hip or device.type != "cuda"
+                                or torch.cuda.get_device_properties(device).gcnArchName.split(":")[0] != "gfx1151"):
+        raise ValueError("indexed QSA Prefill requires indexed QSA Decode on gfx1151")
     if host_ple and decode_segments is None:
         raise ValueError("host PLE requires the segmented Decode path")
     if short_qsa_graph and (decode_segments != "graph" or qsa_decode is None or cfg.indexer_budget < 128):
         raise ValueError("short QSA graph requires graph Decode segments and indexed QSA with budget ≥128")
     if decode_segments and (resident_routing != "gpu" or not fused_gdn):
         raise ValueError("Decode segments require GPU resident expert routing and fused GDN")
+    if packed_expert_prefill and resident_routing != "gpu":
+        raise ValueError("packed expert Prefill requires GPU resident expert routing")
     weights = GGUFWeights(checkpoint, device, dtype)
     budget = expert_mib * 1024**2
     packed_decode = packed_decode or resident_routing is not None
@@ -458,6 +474,7 @@ def load_reference(
             packed.stage_layer(layer, gate.parts + down.parts)
         module.mlp.experts = DiskExperts(
             layer, weights, experts, gate, down, packed, device_routing=resident_routing == "gpu", activation_bits=expert_activation,
+            packed_prefill=packed_expert_prefill,
         )
     name, _, _ = ple_weight.rpartition(".")
     parent, _, attr = name.rpartition(".")
@@ -512,7 +529,9 @@ def load_reference(
 
         for layer in model.model.layers:
             if hasattr(layer, "self_attn"):
-                layer.self_attn = SingleTokenQSA(layer.self_attn, direct_index=direct_qsa_index)
+                layer.self_attn = SingleTokenQSA(
+                    layer.self_attn, direct_index=direct_qsa_index, indexed_prefill=indexed_qsa_prefill,
+                )
     for qualified, values in plan.ple_buffers.items():
         parent, _, name = qualified.rpartition(".")
         setattr(model.get_submodule(parent), name, torch.tensor(values, dtype=torch.long, device=device))
@@ -693,12 +712,16 @@ def main() -> int:
     parser.add_argument("--config", required=True, type=Path)
     parser.add_argument("--token-ids", required=True, help="Comma-separated input token IDs")
     parser.add_argument("--max-new-tokens", type=int, default=8)
+    parser.add_argument("--context-tokens", type=int, default=_CONTEXT_LIMIT)
+    parser.add_argument("--prefill-chunk-tokens", type=int)
     parser.add_argument("--expert-cache-mib", type=int, default=1024)
     parser.add_argument("--device", choices=("rocm", "cpu"), default="rocm")
     parser.add_argument("--compute-dtype", choices=("bfloat16", "float32"))
     parser.add_argument("--ignore-eos", action="store_true")
     parser.add_argument("--rounds", type=int, default=1)
     parser.add_argument("--packed-expert-decode", action="store_true")
+    parser.add_argument("--packed-expert-prefill", action="store_true")
+    parser.add_argument("--indexed-qsa-prefill", action="store_true")
     parser.add_argument("--q8-projections", choices=("gdn", "head", "all"))
     parser.add_argument("--fused-gdn-decode", action="store_true")
     parser.add_argument("--qsa-decode", choices=("indexed", "indexed-q8"))
@@ -736,14 +759,18 @@ def main() -> int:
                 short_qsa_graph=args.short_qsa_graph, fused_gdn_conv=args.fused_gdn_conv,
                 direct_qsa_index=args.direct_qsa_index, joined_quantized_projections=args.joined_quantized_projections,
                 host_ple=args.host_ple, bf16_hyper_gemv=args.bf16_hyper_gemv,
+                packed_expert_prefill=args.packed_expert_prefill, indexed_qsa_prefill=args.indexed_qsa_prefill,
             )
             if device.type == "cuda":
                 torch.cuda.synchronize(device)
             load_ns = perf_counter_ns() - start
-            results = [generate(model, tokens, args.max_new_tokens, ignore_eos=args.ignore_eos, phase_stats=True)
+            results = [generate(model, tokens, args.max_new_tokens, ignore_eos=args.ignore_eos, phase_stats=True,
+                                context_tokens=args.context_tokens, prefill_chunk_tokens=args.prefill_chunk_tokens)
                        for _ in range(args.rounds)]
             print(json.dumps({
                 "device": str(device), "load_ns": load_ns, "trials": results,
+                "context_tokens": args.context_tokens, "prefill_chunk_tokens": args.prefill_chunk_tokens,
+                "packed_expert_prefill": args.packed_expert_prefill, "indexed_qsa_prefill": args.indexed_qsa_prefill,
                 "packed_expert_decode": args.packed_expert_decode or args.resident_expert_routing is not None, "q8_projections": args.q8_projections,
                 "fused_gdn_decode": args.fused_gdn_decode, "qsa_decode": args.qsa_decode,
                 "resident_expert_routing": args.resident_expert_routing,

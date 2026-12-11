@@ -77,6 +77,8 @@ def main() -> None:
     parser.add_argument("--port", type=int, default=18772)
     parser.add_argument("--expert-cache-mib", type=int, default=4096)
     parser.add_argument("--packed-expert-decode", action="store_true")
+    parser.add_argument("--packed-expert-prefill", action="store_true")
+    parser.add_argument("--indexed-qsa-prefill", action="store_true")
     parser.add_argument("--q8-projections", choices=("gdn", "head", "all"))
     parser.add_argument("--fused-gdn-decode", action="store_true")
     parser.add_argument("--qsa-decode", choices=("indexed", "indexed-q8"))
@@ -142,6 +144,8 @@ def main() -> None:
                 fused_gdn_conv=args.fused_gdn_conv, direct_qsa_index=args.direct_qsa_index,
                 joined_quantized_projections=args.joined_quantized_projections, host_ple=args.host_ple,
                 bf16_hyper_gemv=args.bf16_hyper_gemv,
+                packed_expert_prefill=args.packed_expert_prefill,
+                indexed_qsa_prefill=args.indexed_qsa_prefill,
             )
             torch.cuda.synchronize()
             load_ns = perf_counter_ns() - start
@@ -167,6 +171,8 @@ def main() -> None:
         "hip": torch.version.hip,
         "expert_cache_mib": args.expert_cache_mib,
         "packed_expert_decode": args.packed_expert_decode or args.resident_expert_routing is not None,
+        "packed_expert_prefill": args.packed_expert_prefill,
+        "indexed_qsa_prefill": args.indexed_qsa_prefill,
         "q8_projections": args.q8_projections,
         "fused_gdn_decode": args.fused_gdn_decode,
         "qsa_decode": args.qsa_decode,

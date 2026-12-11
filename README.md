@@ -336,6 +336,8 @@ The short QSA graph applies to batch-one requests with an input plus output budg
 
 For a 32K run, add `--context-tokens 32768 --prompt-tokens 32744 --output-tokens 24 --prefill-chunk-tokens 2048` to the native benchmark. Pass the same context, prompt and output lengths to the `--llama-server` invocation and omit the native Prefill chunk option.
 
+On gfx1151, add `--packed-expert-prefill --indexed-qsa-prefill` to the native runner to reuse the GPU-resident experts and attend directly to QSA's selected KV rows during Prefill. Both switches also work with the native `mini_pd_engine.qwen4` runner. [Prefill measurements](docs/verification.md#optimized-qwen4-prefill)
+
 ## Verify
 
 ```bash

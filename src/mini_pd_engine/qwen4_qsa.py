@@ -85,6 +85,85 @@ def indexed_attention(
     return output
 
 
+@triton.jit(do_not_specialize=["LENGTH", "qhs", "khs", "vhs"])
+def _prefill_indexed_split(
+    Q, K, V, Indices, Partial, LENGTH, qhs, khs, vhs,
+    QTS: tl.constexpr, KTS: tl.constexpr, VTS: tl.constexpr,
+    HEADS: tl.constexpr, GROUP: tl.constexpr, KV_HEADS: tl.constexpr, DIM: tl.constexpr,
+    SELECTED: tl.constexpr, SPLITS: tl.constexpr, TILE: tl.constexpr, SCALE2: tl.constexpr,
+):
+    # CTA [heads sharing one KV head][one tile of the query's selected KV rows].
+    # Q [head][query][channel], K/V [KV head][physical token][channel].
+    query = tl.program_id(0) // KV_HEADS
+    kv_head = tl.program_id(0) % KV_HEADS
+    split = tl.program_id(1)
+    lanes = tl.arange(0, 16)
+    head = kv_head * GROUP + lanes
+    channel = tl.arange(0, 32)
+    logical = split * TILE + tl.arange(0, TILE)
+    physical = tl.load(Indices + query * SELECTED + logical, logical < SELECTED, -1)
+    live = (physical >= 0) & (physical < LENGTH)
+    score = tl.full((16, TILE), 0.0, tl.float32)
+    for start in tl.range(0, DIM, 32, loop_unroll_factor=1):
+        dim = start + channel
+        q = tl.load(Q + head[:, None] * qhs + query * QTS + dim[None, :], lanes[:, None] < GROUP, 0)
+        k = tl.load(K + kv_head * khs + physical[:, None] * KTS + dim[None, :], live[:, None], 0)
+        score = tl.dot(q, tl.trans(k), score)
+    score *= SCALE2
+    score = tl.where(live[None, :], score, -float("inf"))
+    peak = tl.max(score, 1)
+    shift = tl.where(peak == -float("inf"), 0.0, peak)
+    probs = tl.exp2(score - shift[:, None])
+    mass = tl.sum(probs, 1)
+    high = probs.to(tl.bfloat16)
+    low = (probs - high.to(tl.float32)).to(tl.bfloat16)
+    denom = tl.where(mass > 0, mass, 1.0)
+    row = ((query * HEADS + head) * SPLITS + split) * (DIM + 1)
+    for start in tl.range(0, DIM, 32, loop_unroll_factor=1):
+        dim = start + channel
+        v = tl.load(V + kv_head * vhs + physical[:, None] * VTS + dim[None, :], live[:, None], 0)
+        value = tl.dot(low, v, tl.dot(high, v)) / denom[:, None]
+        tl.store(Partial + row[:, None] + dim[None, :], value, lanes[:, None] < GROUP)
+    tl.store(Partial + row + DIM, tl.log2(mass) + shift, lanes < GROUP)
+
+
+def indexed_prefill_attention(
+    query: torch.Tensor, key: torch.Tensor, value: torch.Tensor, indices: torch.Tensor, scale: float,
+    *, tile: int = 64,
+) -> torch.Tensor:
+    """Compute grouped masked attention using the indexer's physical KV rows."""
+    _, heads, length, width = query.shape
+    kv_heads = key.shape[1]
+    selected = indices.shape[-1]
+    if (not length or not kv_heads or heads % kv_heads or heads // kv_heads > 16 or width != 256
+            or indices.shape != (1, length, selected) or not selected or indices.dtype not in (torch.int32, torch.int64)
+            or any(t.shape[0] != 1 or t.stride(-1) != 1 or t.dtype != torch.bfloat16 for t in (query, key, value))
+            or key.shape != value.shape or key.shape[-1] != width or tile not in (16, 64)):
+        raise ValueError("expected batch-one BF16 grouped QSA prefill with physical KV indices")
+    splits = triton.cdiv(selected, tile)
+    # Bound workspace and the merge kernel's 32-bit offsets even for unchunked inputs.
+    row_elements = heads * splits * (width + 1)
+    query_tile = min(length, 2048, (2**31 - 1) // row_elements)
+    if query_tile == 0:
+        raise ValueError("QSA Prefill split workspace exceeds the supported offset range")
+    partial = torch.empty((query_tile, heads, splits, width + 1), device=query.device, dtype=torch.float32)
+    output = query.new_empty((1, length, heads, width))
+    channels = 16
+    for start in range(0, length, query_tile):
+        end = min(start + query_tile, length)
+        queries = end - start
+        _prefill_indexed_split[(queries * kv_heads, splits)](
+            query[:, :, start:end], key, value, indices[:, start:end].contiguous(), partial, key.shape[2],
+            query.stride(1), key.stride(1), value.stride(1),
+            query.stride(2), key.stride(2), value.stride(2), heads, heads // kv_heads, kv_heads,
+            width, selected, splits, tile, scale * log2(e), num_warps=8 if tile == 16 else 4,
+        )
+        _merge_splits[(queries * heads, width // channels)](
+            partial, output[:, start:end], splits, triton.next_power_of_2(splits), width, channels, num_warps=4,
+        )
+    return output
+
+
 def maintain_index_history(
     indexer: nn.Module, hidden: torch.Tensor, position_embeddings: tuple[torch.Tensor, torch.Tensor],
     mask: torch.Tensor, cache: Any, length: int, *, key: torch.Tensor | None = None,
@@ -140,12 +219,13 @@ def select_unpadded_indices(
 
 
 class SingleTokenQSA(nn.Module):
-    """QSA for unpadded greedy decode with Transformers' dynamic compressed cache."""
+    """Indexed QSA for unpadded requests with the dynamic compressed cache."""
 
-    def __init__(self, reference: nn.Module, *, direct_index: bool = False) -> None:
+    def __init__(self, reference: nn.Module, *, direct_index: bool = False, indexed_prefill: bool = False) -> None:
         super().__init__()
         self.reference = reference
         self.direct_index = direct_index
+        self.indexed_prefill = indexed_prefill
 
     def forward(
         self, hidden_states: torch.Tensor, position_embeddings: tuple[torch.Tensor, torch.Tensor],
@@ -156,20 +236,23 @@ class SingleTokenQSA(nn.Module):
         from transformers.models.qwen4_moe.modeling_qwen4_moe import apply_rotary_pos_emb
 
         layer = self.reference
+        length = hidden_states.shape[1]
+        prefill = (self.indexed_prefill and length > 1 and hidden_states.shape[0] == 1
+                   and layer.num_key_value_groups <= 16)
         if qsa_workspace is None:
             if (not qsa_unpadded or self.training or torch.is_grad_enabled() or cache is None
-                    or hidden_states.shape[:2] != (1, 1) or not hidden_states.is_cuda
+                    or (not prefill and hidden_states.shape[:2] != (1, 1)) or not hidden_states.is_cuda
                     or hidden_states.dtype != torch.bfloat16 or layer.head_dim != 256
                     or attention_mask is None or kwargs.get("output_attentions")
                     or kwargs.get("cu_seq_lens_q") is not None):
                 return layer(hidden_states, position_embeddings, attention_mask=attention_mask, cache=cache, **kwargs)
             cached = cache.layers[layer.layer_idx]
             if (type(cached) is not DynamicCompressedLayer or cache.offloading or cached.record_past
-                    or not cached.is_initialized or "indexer" not in cached.compression_tails):
+                    or (not prefill and (not cached.is_initialized or "indexer" not in cached.compression_tails))):
                 return layer(hidden_states, position_embeddings, attention_mask=attention_mask, cache=cache, **kwargs)
 
-        shape = (1, 1, -1, layer.head_dim)
-        q, gate = layer.q_proj(hidden_states).reshape(1, 1, -1, 2 * layer.head_dim).chunk(2, dim=-1)
+        shape = (1, length, -1, layer.head_dim)
+        q, gate = layer.q_proj(hidden_states).reshape(1, length, -1, 2 * layer.head_dim).chunk(2, dim=-1)
         q = layer.q_norm(q).transpose(1, 2)
         k = layer.k_norm(layer.k_proj(hidden_states).view(shape)).transpose(1, 2)
         v = layer.v_proj(hidden_states).view(shape).transpose(1, 2)
@@ -181,6 +264,13 @@ class SingleTokenQSA(nn.Module):
             output = indexed_attention(q, keys, values, None, layer.scaling, position=position)
             return layer.o_proj(output.flatten(2) * gate.reshape(1, 1, -1).sigmoid()), None
         k, v = cache.update(k, v, layer.layer_idx, kwargs=kwargs)
+        if prefill:
+            selection = layer.indexer(
+                hidden_states=hidden_states, position_embeddings=position_embeddings,
+                attention_mask=attention_mask, cache=cache, **kwargs,
+            )
+            output = indexed_prefill_attention(q, k, v, selection, layer.scaling)
+            return layer.o_proj(output.flatten(2) * gate.reshape(1, length, -1).sigmoid()), None
 
         count = k.shape[-2]
         indexer = layer.indexer

@@ -5,6 +5,34 @@ from torch.nn.functional import scaled_dot_product_attention
 from mini_pd_engine.qwen4_qsa import indexed_attention
 
 
+@pytest.mark.skipif(not torch.cuda.is_available() or not torch.version.hip, reason="requires ROCm")
+@pytest.mark.parametrize(("context", "budget", "tile"), [(163, 133, 16), (32_768, 2051, 64)])
+def test_indexed_qsa_prefill_matches_sdpa_across_split_tiles(context: int, budget: int, tile: int) -> None:
+    from mini_pd_engine.qwen4_qsa import indexed_prefill_attention
+
+    if torch.cuda.get_device_properties(0).gcnArchName.split(":")[0] != "gfx1151":
+        pytest.skip("requires gfx1151")
+    generator = torch.Generator().manual_seed(58)
+    query = torch.randn((1, 16, 5, 256), generator=generator).to(device="cuda", dtype=torch.bfloat16)
+    key, value = (
+        torch.randn((1, 2, context, 256), generator=generator).to(device="cuda", dtype=torch.bfloat16)
+        for _ in range(2)
+    )
+    mask = torch.zeros((1, 1, 5, context), dtype=torch.bool, device="cuda")
+    indices = torch.full((1, 5, budget), -1, dtype=torch.int32, device="cuda")
+    for row, length in enumerate((0, 1, 66, budget - 7, budget - 1)):
+        selection = torch.randperm(context, generator=generator)[:length].to("cuda")
+        indices[0, row, :length] = selection.to(torch.int32)
+        mask[0, 0, row, selection] = True
+    indices[..., -1] = key.shape[2]
+    scale = 256 ** -0.5
+    actual = indexed_prefill_attention(query, key, value, indices, scale, tile=tile)
+    expected = scaled_dot_product_attention(
+        query, key.repeat_interleave(8, dim=1), value.repeat_interleave(8, dim=1), mask, scale=scale,
+    ).transpose(1, 2)
+    torch.testing.assert_close(actual, expected, atol=0.002, rtol=0.018)
+
+
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="Triton requires a GPU")
 @pytest.mark.parametrize(("length", "mode"), [(13, "dense"), (2051, "dense"), (2052, "sparse"),
                                               (4096, "sparse"), (128, "masked"), (128, "empty")])
