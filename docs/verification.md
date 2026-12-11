@@ -351,3 +351,39 @@ At 4,088 input tokens plus eight output tokens, both the Torch reference and the
 In a separate warmed 32-token Decode trace, the ROCm kernel time attributed to Gated DeltaNet fell from 68.75 ms to 25.07 ms and the vocabulary head from 12.59 ms to 3.94 ms. Gated DeltaNet kernel launches dropped from 1,830 to 960. The combined trace recorded 30 fused recurrent kernel launches and a peak of 64 allocated VGPRs for Q8_0 GEMV. Sparse attention still accounted for 21.98 ms of cumulative GPU kernel time and 67.00 ms of host range time on that trace. Host ranges can include asynchronous GPU work and are not additive with GPU kernel times.
 
 [Projection microbenchmark](../benchmarks/results/2026-12-11/qwen4-q8-decode/projections.json) · [Raw Decode trials](../benchmarks/results/2026-12-11/qwen4-q8-decode/) · [ROCm trace](../benchmarks/results/2026-12-11/qwen4-q8-decode/rocprof-all-fused.json) · [1,024-token replay](../benchmarks/results/2026-12-11/qwen4-q8-decode/1024-logit-probe.json)
+
+### Qwen4 indexed QSA Decode
+
+The opt-in QSA path consumes the physical token indices produced by the Qwen4 indexer. A split Triton kernel reads selected K/V rows in place and reduces softmax partials. Invalid indices contribute zero. With unpadded single-token input, all rows are eligible until the completed compression groups exceed the 2,048-token budget. The runner skips index scoring and selection at those lengths while maintaining the raw tail and completed compressed keys. The first pruned length for ratio four is 2,052 KV tokens. Q8 mode reuses the resident Q8_0 projection kernel for Q/K/V/O. Prefill expands one of those weights at a time and keeps the BF16 projection shape.
+
+The control retained packed experts, Q8 Gated DeltaNet and vocabulary projections, and fused recurrence, with a 4 GiB expert budget. ROCTx markers distinguish QSA indexer, mask construction, KV append and the attention operator that reads the KV cache. Kernel times are assigned by correlated HIP launch. Nested markers count the same dispatch in both parent and child totals.
+
+Baseline cumulative GPU kernel time across all ten QSA layers for one Decode step follows. Context lengths are the prompts before the warmup and profiled steps.
+
+| Prompt | Indexer | Top-k and rank translation within indexer | Dense mask | KV append | KV read and attention | Q and O projection |
+|---|---:|---:|---:|---:|---:|---:|
+| 32 | 3.92 ms | 1.15 ms | 0.36 ms | 0.11 ms | 0.77 ms | 11.94 ms |
+| 1,024 | 6.33 ms | 1.90 ms | 0.51 ms | 0.48 ms | 2.14 ms | 13.66 ms |
+| 4,088 | 4.94 ms | 1.66 ms | 0.42 ms | 1.28 ms | 4.52 ms | 15.02 ms |
+
+The profile can be repeated from the ROCm environment. Omit `--qsa-decode indexed-q8` for the control.
+
+```bash
+PYTHONPATH="$QWEN4_OVERLAY" uv run --locked --offline /opt/rocm/bin/rocprofv3 \
+  --runtime-trace --output-format csv --output-directory /tmp/qsa-profile -- \
+  python benchmarks/profile_qwen4_qsa.py --model "$QWEN4_GGUF_FIRST_SHARD" \
+  --config "$QWEN4_CONFIG" --context 4088 --qsa-decode indexed-q8
+uv run --locked --offline python benchmarks/summarize_qsa_trace.py /tmp/qsa-profile
+```
+
+The final indexed Q8 trace reduced the ten layers' cumulative attention GPU time from 19.10 to 4.11 ms at 32 tokens and from 28.68 to 7.82 ms at 4,088 tokens. At 4,088 tokens, Q/O projection dropped from 15.02 to 2.34 ms and the KV-consuming attention operator from 4.52 to 0.55 ms. Dense mask construction was eliminated. The indexed kernel still uses the long-context QSA Top-k selection. GPU profiling reported up to 48 allocated VGPRs with the smaller long-context merge tile. KV head strides are runtime arguments so growing the dynamic cache does not require recompiling the kernel.
+
+Each throughput process completed one unmeasured warmup request with the same prompt and output budget before timings. It then ran with a fresh sequence cache and reused the expert cache. The 32-token workload generated 24 output tokens per measured round. Both longer workloads generated eight output tokens.
+
+At 32 input tokens, warmed Decode throughput was 7.30–7.34 tok/s for the control, 8.46–8.72 tok/s for indexed attention with BF16 Q/K/V/O, and 9.07–9.11 tok/s when the Q8_0 projections were enabled. The combined path reduced P95 from 141.1 to 113.8–114.9 ms and peak device VRAM from 11.37 to 11.18 GiB. All three modes generated the same 24 IDs in both measured trials.
+
+The 1,024-token greedy runs diverged at output token two. A fixed-token replay feeds the control's seven Decode input IDs to both modes while recording each mode's own predictions. It measured 7.39 tok/s for the control, 8.79 tok/s for indexed attention with BF16 projections, and 9.20 tok/s with Q8 projections along the same input trajectory. The indexed BF16 path matched every control prediction. The Q8 projection path differed on the second prediction. Optimized QSA remains opt-in.
+
+At 4,088 prompt tokens, the combined path improved warmed Decode from 6.82 to 7.51 tok/s and P95 from 158.4 to 139.2 ms. Whole-device peak fell from 14.56 to 14.32 GiB. The eight output token IDs matched. The locked test suite passed 187 tests with one overlay-dependent test skipped. That test passed separately with the Qwen4 overlay and covers compressed state and index agreement when crossing 2,052 KV tokens.
+
+[Warmed trials and phase breakdowns](../benchmarks/results/2026-12-11/qwen4-qsa-decode/) · [Long-context baseline trace](../benchmarks/results/2026-12-11/qwen4-qsa-decode/profile-control-4088.json) · [Long-context optimized trace](../benchmarks/results/2026-12-11/qwen4-qsa-decode/profile-indexed-q8-4088.json)

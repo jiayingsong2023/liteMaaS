@@ -48,21 +48,21 @@ def _decode_split(
 
 
 @triton.jit
-def _merge_splits(PARTIAL, OUTPUT, splits, SPLIT_TILE: tl.constexpr):
-    # Partial: [query head][split][64 normalized channels, log2 softmax mass]
-    # CTA (query head, channel group): [split tile] x [16 channels]
+def _merge_splits(PARTIAL, OUTPUT, splits, SPLIT_TILE: tl.constexpr, DIM: tl.constexpr, CHANNELS: tl.constexpr):
+    # Partial: [query head][split][DIM normalized channels, log2 softmax mass]
+    # CTA (query head, channel group): [split tile] x [CHANNELS]
     head = tl.program_id(0)
     split = tl.arange(0, SPLIT_TILE)
-    channel = tl.program_id(1) * 16 + tl.arange(0, 16)
-    row = PARTIAL + (head * splits + split) * 65
-    mass = tl.load(row + 64, split < splits, -float("inf"))
+    channel = tl.program_id(1) * CHANNELS + tl.arange(0, CHANNELS)
+    row = PARTIAL + (head * splits + split) * (DIM + 1)
+    mass = tl.load(row + DIM, split < splits, -float("inf"))
     maximum = tl.max(mass, axis=0)
     shift = tl.where(maximum == -float("inf"), 0.0, maximum)
     weights = tl.exp2(mass - shift)
     total = tl.sum(weights, axis=0)
     partial = tl.load(row[:, None] + channel[None, :], split[:, None] < splits, 0.0)
     result = tl.sum(weights[:, None] * partial, axis=0) / tl.where(total > 0, total, 1.0)
-    tl.store(OUTPUT + head * 64 + channel, result)
+    tl.store(OUTPUT + head * DIM + channel, result)
 
 
 def paged_decode(
@@ -93,5 +93,5 @@ def paged_decode(
         splits == 1, num_warps=4,
     )
     if splits > 1:
-        _merge_splits[(heads, 4)](partial, output, splits, triton.next_power_of_2(splits), num_warps=4)
+        _merge_splits[(heads, 4)](partial, output, splits, triton.next_power_of_2(splits), 64, 16, num_warps=4)
     return output

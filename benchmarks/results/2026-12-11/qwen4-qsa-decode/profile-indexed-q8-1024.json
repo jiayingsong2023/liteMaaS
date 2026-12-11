@@ -1,0 +1,66 @@
+{
+  "decode": {
+    "calls": 1,
+    "copy_ns": 6246126,
+    "host_ns": 137903265,
+    "indexed_peak_vgpr": 40,
+    "kernel_ns": 57846027,
+    "kernels": 4543
+  },
+  "index_history": {
+    "calls": 10,
+    "host_ns": 798176,
+    "kernel_ns": 690740,
+    "kernels": 30
+  },
+  "index_qk_proj": {
+    "calls": 10,
+    "host_ns": 421740,
+    "kernel_ns": 636760,
+    "kernels": 10
+  },
+  "k_proj": {
+    "calls": 10,
+    "host_ns": 351551,
+    "kernel_ns": 161174,
+    "kernels": 10
+  },
+  "kv_append": {
+    "calls": 10,
+    "host_ns": 352711,
+    "kernel_ns": 213547,
+    "kernels": 20
+  },
+  "kv_read_attention": {
+    "calls": 10,
+    "host_ns": 782018,
+    "indexed_peak_vgpr": 40,
+    "kernel_ns": 251579,
+    "kernels": 20
+  },
+  "o_proj": {
+    "calls": 10,
+    "host_ns": 327896,
+    "kernel_ns": 1133504,
+    "kernels": 10
+  },
+  "q_proj": {
+    "calls": 10,
+    "host_ns": 443172,
+    "kernel_ns": 1212124,
+    "kernels": 10
+  },
+  "self_attn": {
+    "calls": 10,
+    "host_ns": 9872672,
+    "indexed_peak_vgpr": 40,
+    "kernel_ns": 4619130,
+    "kernels": 460
+  },
+  "v_proj": {
+    "calls": 10,
+    "host_ns": 323557,
+    "kernel_ns": 160372,
+    "kernels": 10
+  }
+}

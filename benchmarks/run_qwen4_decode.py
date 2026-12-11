@@ -22,6 +22,7 @@ def trace_decode(model: ReferenceModel, prompt: list[int], path: Path) -> None:
     cache = getattr(first, "cache", None)
     if cache is None:
         cache = first.past_key_values
+    qsa_args = {"qsa_unpadded": True} if model.qsa_decode else {}
     next_id = first.logits[:, -1].argmax(dim=-1, keepdim=True)
     torch.cuda.synchronize()
     with ExitStack() as hooks:
@@ -43,7 +44,7 @@ def trace_decode(model: ReferenceModel, prompt: list[int], path: Path) -> None:
         activities = [torch.profiler.ProfilerActivity.CPU, torch.profiler.ProfilerActivity.CUDA]
         with torch.profiler.profile(activities=activities) as profile:
             with torch.profiler.record_function("qwen4_decode"):
-                model.model(input_ids=next_id, cache=cache, use_cache=True, logits_to_keep=1)
+                model.model(input_ids=next_id, cache=cache, use_cache=True, logits_to_keep=1, **qsa_args)
                 torch.cuda.synchronize()
     path.parent.mkdir(parents=True, exist_ok=True)
     profile.export_chrome_trace(str(path))
@@ -66,13 +67,16 @@ def main() -> None:
     parser.add_argument("--packed-expert-decode", action="store_true")
     parser.add_argument("--q8-projections", choices=("gdn", "head", "all"))
     parser.add_argument("--fused-gdn-decode", action="store_true")
+    parser.add_argument("--qsa-decode", choices=("indexed", "indexed-q8"))
     parser.add_argument("--prompt-tokens", type=int, default=32)
     parser.add_argument("--output-tokens", type=int, default=24)
     parser.add_argument("--rounds", type=int, default=2)
+    parser.add_argument("--warmup-rounds", type=int, default=0)
+    parser.add_argument("--replay-ids", help="Comma-separated input IDs for the Decode steps")
     parser.add_argument("--trace-decode", type=Path)
     args = parser.parse_args()
-    if args.output_tokens < 2 or args.rounds < 1:
-        parser.error("use at least two output tokens and one round")
+    if args.output_tokens < 2 or args.rounds < 1 or args.warmup_rounds < 0:
+        parser.error("use at least two output tokens, one measured round and nonnegative warmup rounds")
     if not torch.version.hip or not torch.cuda.is_available():
         parser.error("the benchmark requires HIP Torch and a visible GPU")
     device = torch.device("cuda", 0)
@@ -81,18 +85,23 @@ def main() -> None:
     original = PROMPTS[-1]
     repeats = (args.prompt_tokens + len(original) - 1) // len(original)
     prompt = list((original * repeats)[:args.prompt_tokens])
+    replay = [int(token) for token in args.replay_ids.split(",")] if args.replay_ids is not None else None
     trials = []
     with open_qwen4_gguf(args.model) as checkpoint:
         with sample_memory(args.vram_file) as memory:
             start = perf_counter_ns()
             model = load_reference(
                 checkpoint, args.config, device, args.expert_cache_mib, packed_decode=args.packed_expert_decode,
-                q8_projections=args.q8_projections, fused_gdn=args.fused_gdn_decode,
+                q8_projections=args.q8_projections, fused_gdn=args.fused_gdn_decode, qsa_decode=args.qsa_decode,
             )
             torch.cuda.synchronize()
             load_ns = perf_counter_ns() - start
+            for _ in range(args.warmup_rounds):
+                generate(model, prompt, args.output_tokens, ignore_eos=True, replay_ids=replay)
             for _ in range(args.rounds):
-                trial = generate(model, prompt, args.output_tokens, ignore_eos=True, phase_stats=True)
+                trial = generate(
+                    model, prompt, args.output_tokens, ignore_eos=True, phase_stats=True, replay_ids=replay,
+                )
                 timestamps = trial["token_ns"]
                 intervals = [last - first for first, last in zip(timestamps, timestamps[1:])]
                 trial["decode_tok_s"] = len(intervals) * 1e9 / sum(intervals)
@@ -109,6 +118,8 @@ def main() -> None:
         "packed_expert_decode": args.packed_expert_decode,
         "q8_projections": args.q8_projections,
         "fused_gdn_decode": args.fused_gdn_decode,
+        "qsa_decode": args.qsa_decode,
+        "warmup_rounds": args.warmup_rounds,
         "load_ns": load_ns,
         "trials": trials,
         "memory": memory,

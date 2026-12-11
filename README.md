@@ -295,6 +295,17 @@ PYTHONPATH="$QWEN4_OVERLAY" uv run --locked --offline python benchmarks/run_qwen
 
 The same benchmark accepts `--prompt-tokens 4088 --output-tokens 8` for a full 4,096-token context budget. [Qwen4 Q8 projections and recurrence results](docs/verification.md#qwen4-q8-projections-and-fused-recurrence)
 
+For unpadded batch-one generation, add `--qsa-decode indexed-q8` to read selected KV rows directly with Triton and use Q8_0 Q/K/V/O projections. Use `--qsa-decode indexed` to keep the BF16 projection weights. Both options maintain the compressed index history and skip index scoring when all KV rows are eligible. Multi-token Prefill uses the Transformers attention path.
+
+```bash
+PYTHONPATH="$QWEN4_OVERLAY" uv run --locked --offline python benchmarks/run_qwen4_decode.py \
+  --model "$QWEN4_GGUF_FIRST_SHARD" --config "$QWEN4_CONFIG" --vram-file "$VRAM_FILE" \
+  --expert-cache-mib 4096 --packed-expert-decode --q8-projections all --fused-gdn-decode \
+  --qsa-decode indexed-q8 --warmup-rounds 1 --output /tmp/qwen4-qsa-decode.json
+```
+
+Append `--prompt-tokens 4088 --output-tokens 8 --rounds 1` for the near-limit workload. [QSA Decode measurements](docs/verification.md#qwen4-indexed-qsa-decode)
+
 ## Verify
 
 ```bash

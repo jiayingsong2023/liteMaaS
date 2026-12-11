@@ -23,6 +23,7 @@ from .qwen4_weights import TensorRows, WeightSpec, materialize_weight, qwen4_wei
 _CONTEXT_LIMIT = 4096
 _READ_LIMIT = 8 << 20
 Q8Mode = Literal["gdn", "head", "all"]
+QSAMode = Literal["indexed", "indexed-q8"]
 
 
 class GGUFWeights:
@@ -226,6 +227,7 @@ class ReferenceModel:
     experts: ExpertCache | PackedExpertCache
     eos: frozenset[int]
     prefill_experts: ExpertCache | None = None
+    qsa_decode: QSAMode | None = None
 
     def counters(self) -> dict[str, int]:
         prefill = self.prefill_experts
@@ -240,6 +242,7 @@ def load_reference(
     checkpoint: Qwen4GGUF, config_file: Path, device: torch.device, expert_mib: int,
     *, compute_dtype: torch.dtype | None = None, packed_decode: bool = False,
     q8_projections: Q8Mode | None = None, fused_gdn: bool = False,
+    qsa_decode: QSAMode | None = None,
 ) -> ReferenceModel:
     try:
         from transformers import Qwen4MoeForCausalLM, Qwen4MoeTextConfig
@@ -261,8 +264,8 @@ def load_reference(
             or existing[ple_weight].shape != plan.ple_tensor.dimensions[::-1]):
         raise ValueError("Qwen4 config and GGUF parameter layouts disagree")
     dtype = compute_dtype or (torch.bfloat16 if device.type == "cuda" else torch.float32)
-    if q8_projections and (device.type != "cuda" or dtype != torch.bfloat16):
-        raise ValueError("Q8 projections require GPU BF16 compute")
+    if (q8_projections or qsa_decode) and (device.type != "cuda" or dtype != torch.bfloat16):
+        raise ValueError("Q8 projections and QSA Decode require GPU BF16 compute")
     if fused_gdn and (device.type != "cuda" or dtype != torch.bfloat16):
         raise ValueError("fused GDN requires GPU BF16 compute")
     weights = GGUFWeights(checkpoint, device, dtype)
@@ -303,12 +306,18 @@ def load_reference(
             ".linear_attn.in_proj_qkv", ".linear_attn.in_proj_z", ".linear_attn.out_proj",
         ))
         head_q8 = q8_projections in ("head", "all") and parent == "lm_head"
-        if gdn_q8 or head_q8:
+        qsa_q8 = qsa_decode == "indexed-q8" and parent.endswith((
+            ".self_attn.q_proj", ".self_attn.k_proj", ".self_attn.v_proj", ".self_attn.o_proj",
+        ))
+        if gdn_q8 or head_q8 or qsa_q8:
             from .qwen4_q8 import load_q8_projection
 
             container, _, attr = parent.rpartition(".")
             info = checkpoint.tensors[spec.parts[0].tensor]
-            setattr(model.get_submodule(container), attr, load_q8_projection(spec, info, weights.read_packed, device))
+            # Keep the QSA Prefill GEMM shape identical to the dense reference.
+            prefill = {"prefill_rows": spec.shape[0]} if qsa_q8 else {}
+            projection = load_q8_projection(spec, info, weights.read_packed, device, **prefill)
+            setattr(model.get_submodule(container), attr, projection)
             continue
         tensor = materialize_weight(spec, weights.read)
         parameter_dtype = torch.float32 if name == "A_log" else weights.dtype
@@ -321,6 +330,12 @@ def load_reference(
         for layer in model.model.layers:
             if hasattr(layer, "linear_attn"):
                 layer.linear_attn = SingleTokenGatedDeltaNet(layer.linear_attn)
+    if qsa_decode:
+        from .qwen4_qsa import SingleTokenQSA
+
+        for layer in model.model.layers:
+            if hasattr(layer, "self_attn"):
+                layer.self_attn = SingleTokenQSA(layer.self_attn)
     for qualified, values in plan.ple_buffers.items():
         parent, _, name = qualified.rpartition(".")
         setattr(model.get_submodule(parent), name, torch.tensor(values, dtype=torch.long, device=device))
@@ -330,21 +345,29 @@ def load_reference(
     eos = checkpoint.metadata.get("tokenizer.ggml.eos_token_id")
     if type(eos) is not int or not 0 <= eos < cfg.vocab_size:
         raise ValueError("Qwen4 GGUF has an invalid end-of-generation token")
-    return ReferenceModel(model.eval(), weights, packed or experts, frozenset({eos}), experts if packed else None)
+    return ReferenceModel(
+        model.eval(), weights, packed or experts, frozenset({eos}), experts if packed else None, qsa_decode,
+    )
 
 
 @torch.inference_mode()
 def generate(
     model: ReferenceModel, tokens: list[int], limit: int, *,
     ignore_eos: bool = False, phase_stats: bool = False,
+    replay_ids: list[int] | None = None,
 ) -> dict[str, object]:
     vocab = model.model.config.vocab_size
     if not tokens or not 1 <= limit or len(tokens) + limit > _CONTEXT_LIMIT or any(
         not 0 <= token < vocab for token in tokens
     ):
         raise ValueError("invalid prompt IDs or context/output budget")
+    if replay_ids is not None and (not ignore_eos or len(replay_ids) != limit - 1
+                                   or any(not 0 <= token < vocab for token in replay_ids)):
+        raise ValueError("replay requires one valid input ID per Decode step and ignores EOS")
     device = model.weights.device
     ids = torch.tensor([tokens], dtype=torch.long, device=device)
+    replay = (torch.tensor(replay_ids, dtype=torch.long, device=device).view(-1, 1, 1)
+              if replay_ids is not None else None)
     cache = None
     output: list[int] = []
     before = model.counters() if phase_stats else {}
@@ -352,8 +375,11 @@ def generate(
     start = perf_counter_ns()
     timestamps: list[int] = []
     finish = "length"
+    qsa_args = {"qsa_unpadded": True} if model.qsa_decode else {}
     for step in range(limit):
-        result = model.model(input_ids=ids, cache=cache, use_cache=True, logits_to_keep=1)
+        if replay is not None and step:
+            ids = replay[step - 1]
+        result = model.model(input_ids=ids, cache=cache, use_cache=True, logits_to_keep=1, **qsa_args)
         cache = getattr(result, "cache", None)
         if cache is None:
             cache = result.past_key_values
@@ -367,6 +393,8 @@ def generate(
             finish = "stop"
             break
     result = {"input_ids": tokens, "output_ids": output, "finish_reason": finish, "token_ns": timestamps}
+    if replay_ids is not None:
+        result["replay_ids"] = replay_ids
     if phase_stats:
         after = model.counters()
         result["phases"] = {
@@ -390,6 +418,7 @@ def main() -> int:
     parser.add_argument("--packed-expert-decode", action="store_true")
     parser.add_argument("--q8-projections", choices=("gdn", "head", "all"))
     parser.add_argument("--fused-gdn-decode", action="store_true")
+    parser.add_argument("--qsa-decode", choices=("indexed", "indexed-q8"))
     args = parser.parse_args()
     try:
         if args.rounds < 1:
@@ -404,7 +433,7 @@ def main() -> int:
             model = load_reference(
                 gguf, args.config, device, args.expert_cache_mib, compute_dtype=compute_dtype,
                 packed_decode=args.packed_expert_decode, q8_projections=args.q8_projections,
-                fused_gdn=args.fused_gdn_decode,
+                fused_gdn=args.fused_gdn_decode, qsa_decode=args.qsa_decode,
             )
             if device.type == "cuda":
                 torch.cuda.synchronize(device)
@@ -414,7 +443,7 @@ def main() -> int:
             print(json.dumps({
                 "device": str(device), "load_ns": load_ns, "trials": results,
                 "packed_expert_decode": args.packed_expert_decode, "q8_projections": args.q8_projections,
-                "fused_gdn_decode": args.fused_gdn_decode,
+                "fused_gdn_decode": args.fused_gdn_decode, "qsa_decode": args.qsa_decode,
                 **model.counters(),
                 "expert_cache_bytes": model.experts.bytes,
             }, indent=2))

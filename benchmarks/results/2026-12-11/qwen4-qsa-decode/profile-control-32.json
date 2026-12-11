@@ -1,0 +1,87 @@
+{
+  "compressed_append": {
+    "calls": 10,
+    "host_ns": 870909,
+    "kernel_ns": 115331,
+    "kernels": 50
+  },
+  "decode": {
+    "calls": 1,
+    "copy_ns": 8106200,
+    "host_ns": 194467349,
+    "kernel_ns": 91034725,
+    "kernels": 5793
+  },
+  "dense_mask": {
+    "calls": 10,
+    "host_ns": 1723241,
+    "kernel_ns": 360333,
+    "kernels": 80
+  },
+  "groups": {
+    "calls": 10,
+    "host_ns": 3620398,
+    "kernel_ns": 528230,
+    "kernels": 170
+  },
+  "index_qk_proj": {
+    "calls": 10,
+    "host_ns": 440208,
+    "kernel_ns": 478908,
+    "kernels": 10
+  },
+  "indexer": {
+    "calls": 10,
+    "host_ns": 23203686,
+    "kernel_ns": 3921226,
+    "kernels": 1020
+  },
+  "k_proj": {
+    "calls": 10,
+    "host_ns": 733291,
+    "kernel_ns": 460317,
+    "kernels": 20
+  },
+  "kv_append": {
+    "calls": 10,
+    "host_ns": 597013,
+    "kernel_ns": 112844,
+    "kernels": 20
+  },
+  "kv_read_attention": {
+    "calls": 10,
+    "host_ns": 11660745,
+    "kernel_ns": 771671,
+    "kernels": 180
+  },
+  "o_proj": {
+    "calls": 10,
+    "host_ns": 404902,
+    "kernel_ns": 2520698,
+    "kernels": 10
+  },
+  "q_proj": {
+    "calls": 10,
+    "host_ns": 364035,
+    "kernel_ns": 9418746,
+    "kernels": 10
+  },
+  "self_attn": {
+    "calls": 10,
+    "host_ns": 51549624,
+    "kernel_ns": 19097681,
+    "kernels": 1710
+  },
+  "topk_select": {
+    "calls": 10,
+    "host_ns": 6174601,
+    "kernel_ns": 1146033,
+    "kernels": 370
+  },
+  "v_proj": {
+    "calls": 10,
+    "host_ns": 968983,
+    "kernel_ns": 456070,
+    "kernels": 20
+  }
+}

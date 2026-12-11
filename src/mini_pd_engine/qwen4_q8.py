@@ -34,8 +34,9 @@ def _gemv(
 class Q8Projection(nn.Module):
     """Q8_0 with scales and codes stored separately for coalesced reads."""
 
-    def __init__(self, codes: torch.Tensor, scales: torch.Tensor) -> None:
+    def __init__(self, codes: torch.Tensor, scales: torch.Tensor, *, prefill_rows: int = 2048) -> None:
         super().__init__()
+        self.prefill_rows = prefill_rows
         self.register_buffer("codes", codes, persistent=False)
         self.register_buffer("scales", scales, persistent=False)
 
@@ -52,16 +53,18 @@ class Q8Projection(nn.Module):
             return result
         # Limit transient BF16 expansion for multi-token Prefill.
         outputs = []
-        for start in range(0, rows, 2048):
-            codes = self.codes[start:start + 2048].unflatten(1, (-1, 32))
-            scales = self.scales[start:start + 2048, :, None]
+        for start in range(0, rows, self.prefill_rows):
+            end = start + self.prefill_rows
+            codes = self.codes[start:end].unflatten(1, (-1, 32))
+            scales = self.scales[start:end, :, None]
             matrix = (codes.float() * scales.float()).flatten(1).to(hidden.dtype)
             outputs.append(F.linear(hidden, matrix))
-        return torch.cat(outputs, dim=-1)
+        return outputs[0] if len(outputs) == 1 else torch.cat(outputs, dim=-1)
 
 
 def load_q8_projection(
     spec: WeightSpec, info: TensorInfo, read: Callable[[str, int, int], torch.Tensor], device: torch.device,
+    *, prefill_rows: int = 2048,
 ) -> Q8Projection:
     part, = spec.parts
     rows, width = spec.shape
@@ -79,4 +82,4 @@ def load_q8_projection(
         codes[start:start + count].copy_(raw[..., 2:].view(torch.int8))
     codes = restore_gdn_order(codes, spec, values_per_column=32).flatten(1)
     scales = restore_gdn_order(scales, spec, values_per_column=32)
-    return Q8Projection(codes.contiguous(), scales.contiguous())
+    return Q8Projection(codes.contiguous(), scales.contiguous(), prefill_rows=prefill_rows)

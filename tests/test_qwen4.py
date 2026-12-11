@@ -61,6 +61,8 @@ def test_expert_cache_evicts_least_recently_used() -> None:
 
 
 def test_qwen4_generation_rejects_invalid_context_and_tracks_cache() -> None:
+    pending_decode_inputs = [3]
+
     class FakeModel(nn.Module):
         config = SimpleNamespace(vocab_size=4)
 
@@ -72,7 +74,7 @@ def test_qwen4_generation_rejects_invalid_context_and_tracks_cache() -> None:
                 logits = torch.tensor([[[0, 1, 2, 3]]])
             else:
                 counters.packed_bytes_read += 3
-                assert input_ids.tolist() == [[3]]
+                assert input_ids.tolist() == [[pending_decode_inputs.pop(0)]]
                 logits = torch.tensor([[[2, 1, 0, 0]]])
             return SimpleNamespace(logits=logits, past_key_values=self)
 
@@ -87,6 +89,13 @@ def test_qwen4_generation_rejects_invalid_context_and_tracks_cache() -> None:
     assert result["finish_reason"] == "stop"
     assert result["phases"]["prefill"]["packed_weight_bytes_read"] == 7
     assert result["phases"]["decode"]["packed_weight_bytes_read"] == 3
+    with pytest.raises(ValueError, match="replay"):
+        generate(model, [1, 2], 3, ignore_eos=True, replay_ids=[3])
+    pending_decode_inputs.extend((1, 2))
+    result = generate(model, [1, 2], 3, ignore_eos=True, replay_ids=[1, 2])
+    assert result["output_ids"] == [3, 0, 0]
+    assert result["replay_ids"] == [1, 2]
+    assert not pending_decode_inputs
 
 
 def test_packed_cache_preserves_current_routes_when_reusing_slots() -> None:
