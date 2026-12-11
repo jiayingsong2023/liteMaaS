@@ -15,7 +15,7 @@ from run_qwen4_comparison import PROMPTS, get_llama, sample_memory
 
 
 @torch.inference_mode()
-def trace_decode(model: ReferenceModel, prompt: list[int], path: Path) -> None:
+def trace_decode(model: ReferenceModel, prompt: list[int], path: Path, output_tokens: int) -> None:
     """Capture one warmed Decode step after the uninstrumented trials."""
     ids = torch.tensor([prompt], device=model.weights.device)
     first = model.model(input_ids=ids, use_cache=True, logits_to_keep=1)
@@ -24,8 +24,12 @@ def trace_decode(model: ReferenceModel, prompt: list[int], path: Path) -> None:
         cache = first.past_key_values
     qsa_args = {"qsa_unpadded": True} if model.qsa_decode else {}
     next_id = first.logits[:, -1].argmax(dim=-1, keepdim=True)
-    if model.segments is not None:
-        model.segments.begin_request(cache)
+    segments = model.segments
+    if model.short_segments is not None and len(prompt) + output_tokens <= model.short_segments.short.capacity:
+        segments = model.short_segments
+    if segments is not None:
+        segments.begin_request(cache)
+    history = prompt + [int(next_id.item())] if model.host_ple else None
     torch.cuda.synchronize()
     with ExitStack() as hooks:
         for name, module in model.model.named_modules():
@@ -46,8 +50,10 @@ def trace_decode(model: ReferenceModel, prompt: list[int], path: Path) -> None:
         activities = [torch.profiler.ProfilerActivity.CPU, torch.profiler.ProfilerActivity.CUDA]
         with torch.profiler.profile(activities=activities) as profile:
             with torch.profiler.record_function("qwen4_decode"):
-                if model.segments is not None:
-                    model.segments.step(next_id, cache, len(prompt), qsa_unpadded=model.qsa_decode is not None)
+                if segments is not None:
+                    segments.step(
+                        next_id, cache, len(prompt), qsa_unpadded=model.qsa_decode is not None, ple_history=history,
+                    )
                 else:
                     model.model(input_ids=next_id, cache=cache, use_cache=True, logits_to_keep=1, **qsa_args)
                 torch.cuda.synchronize()
@@ -79,6 +85,15 @@ def main() -> None:
     parser.add_argument("--q8-shared-experts", action="store_true")
     parser.add_argument("--graph-decode-blocks", action="store_true")
     parser.add_argument("--decode-segments", choices=("eager", "graph"))
+    parser.add_argument("--expert-activation", choices=("bf16", "gate-up", "all"), default="bf16")
+    parser.add_argument("--fused-hyper-connection", action="store_true")
+    parser.add_argument("--integer-q8-projections", action="store_true")
+    parser.add_argument("--short-qsa-graph", action="store_true")
+    parser.add_argument("--fused-gdn-conv", action="store_true")
+    parser.add_argument("--direct-qsa-index", action="store_true")
+    parser.add_argument("--joined-quantized-projections", action="store_true")
+    parser.add_argument("--host-ple", action="store_true")
+    parser.add_argument("--bf16-hyper-gemv", action="store_true")
     parser.add_argument("--prompt-tokens", type=int, default=32)
     parser.add_argument("--output-tokens", type=int, default=24)
     parser.add_argument("--rounds", type=int, default=2)
@@ -117,6 +132,11 @@ def main() -> None:
                 q8_projections=args.q8_projections, fused_gdn=args.fused_gdn_decode, qsa_decode=args.qsa_decode,
                 resident_routing=args.resident_expert_routing, q8_shared_experts=args.q8_shared_experts,
                 graph_decode_blocks=args.graph_decode_blocks, decode_segments=args.decode_segments,
+                expert_activation=args.expert_activation, fused_hyper_connection=args.fused_hyper_connection,
+                integer_q8_projections=args.integer_q8_projections, short_qsa_graph=args.short_qsa_graph,
+                fused_gdn_conv=args.fused_gdn_conv, direct_qsa_index=args.direct_qsa_index,
+                joined_quantized_projections=args.joined_quantized_projections, host_ple=args.host_ple,
+                bf16_hyper_gemv=args.bf16_hyper_gemv,
             )
             torch.cuda.synchronize()
             load_ns = perf_counter_ns() - start
@@ -133,7 +153,7 @@ def main() -> None:
                 trial["decode_p95_ms"] = sorted(intervals)[(95 * len(intervals) - 1) // 100] / 1e6
                 trials.append(trial)
         if args.trace_decode:
-            trace_decode(model, prompt, args.trace_decode)
+            trace_decode(model, prompt, args.trace_decode, args.output_tokens)
     report = {
         "device": torch.cuda.get_device_name(device),
         "torch": str(torch.__version__),
@@ -149,6 +169,16 @@ def main() -> None:
         "graph_decode_blocks": args.graph_decode_blocks,
         "expert_storage_bytes": model.experts.bytes,
         "decode_segments": args.decode_segments,
+        "expert_activation": args.expert_activation,
+        "fused_hyper_connection": args.fused_hyper_connection,
+        "integer_q8_projections": args.integer_q8_projections,
+        "short_qsa_graph": args.short_qsa_graph,
+        "short_qsa_graph_replays": model.short_segments.replays if model.short_segments else 0,
+        "fused_gdn_conv": args.fused_gdn_conv,
+        "direct_qsa_index": args.direct_qsa_index,
+        "joined_quantized_projections": args.joined_quantized_projections,
+        "host_ple": args.host_ple,
+        "bf16_hyper_gemv": args.bf16_hyper_gemv,
         "segment_graph_replays": model.segments.replays if model.segments else 0,
         "load_ns": load_ns,
         "trials": trials,

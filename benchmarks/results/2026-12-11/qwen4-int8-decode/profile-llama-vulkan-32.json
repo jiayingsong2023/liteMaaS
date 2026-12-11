@@ -1,0 +1,550 @@
+{
+  "llama_build": 12973,
+  "commit": "59b716523",
+  "context_tokens": 32,
+  "output_tokens": 12,
+  "warmup_requests": 1,
+  "measured_requests": 1,
+  "timing_env": {
+    "GGML_VK_PERF_LOGGER": "1",
+    "GGML_VK_PERF_LOGGER_CONCURRENT": "1"
+  },
+  "decode_total_us": [
+    27082.4,
+    25484.7,
+    20886.9,
+    22233.8,
+    20343.2,
+    20753.3,
+    20461.4,
+    20991.2,
+    20884.1,
+    20080.8,
+    20779.1,
+    25563.1,
+    21948.4,
+    20329.1,
+    20642.7,
+    20290.2,
+    21258.1,
+    21801.4,
+    20903.5,
+    21859.9,
+    20313.1,
+    21752.9
+  ],
+  "operator_groups": {
+    "MUL_MAT_VEC q8_0 m=12288 n=1 k=2048": {
+      "median_us": 3996.44,
+      "us": [
+        4759.27,
+        4748.09,
+        3860.6,
+        4272.02,
+        3832.95,
+        3863.2,
+        3909.01,
+        3962.52,
+        4033.89,
+        3846.61,
+        3838.96,
+        4794.85,
+        4247.3,
+        3847.58,
+        3904.04,
+        3854.75,
+        4044.55,
+        4087.99,
+        4030.36,
+        4199.4,
+        3854.19,
+        4228.1
+      ]
+    },
+    "MUL_MAT_VEC q8_0 m=2048 n=1 k=4096": {
+      "median_us": 1744.58,
+      "us": [
+        2151.27,
+        2106.14,
+        1717.36,
+        1876.42,
+        1692.47,
+        1720.33,
+        1729.55,
+        1754.28,
+        1760.36,
+        1683.46,
+        1709.35,
+        2146.62,
+        1844.53,
+        1709.99,
+        1729.71,
+        1717.4,
+        1801.08,
+        1824.57,
+        1734.88,
+        1824.2,
+        1701.41,
+        1874.18
+      ]
+    },
+    "MUL_MAT_ID_VEC q4_K m=512 n=8 k=2048 n_expert=256, MUL_MAT_ID_VEC q4_K m=512 n=8 k=2048 n_expert=256": {
+      "median_us": 2035.365,
+      "us": [
+        2566.53,
+        2456.89,
+        2027.47,
+        2183.29,
+        1984.35,
+        2031.2,
+        2024.98,
+        2021.02,
+        2029.96,
+        1966.23,
+        1996.45,
+        2507.15,
+        2149.1,
+        1983.75,
+        2053.04,
+        2039.53,
+        2112.67,
+        2151.79,
+        2022.3,
+        2142.45,
+        2008.36,
+        2151.62
+      ]
+    },
+    "MUL_MAT_VEC bf16 m=260 n=1 k=8192": {
+      "median_us": 1149.9450000000002,
+      "us": [
+        1425.17,
+        1403.21,
+        1127.04,
+        1234.05,
+        1113.57,
+        1138.02,
+        1139.51,
+        1144.23,
+        1171.12,
+        1098.67,
+        1125.24,
+        1371.99,
+        1193.41,
+        1123.24,
+        1155.66,
+        1119.63,
+        1175.97,
+        1187.36,
+        1135.86,
+        1184.83,
+        1114.82,
+        1219.38
+      ]
+    },
+    "MUL_MAT_VEC bf16 m=8192 n=1 k=256": {
+      "median_us": 824.527,
+      "us": [
+        1041.16,
+        1000.04,
+        821.783,
+        887.868,
+        807.474,
+        821.262,
+        812.924,
+        830.879,
+        827.271,
+        798.259,
+        811.042,
+        1029.13,
+        864.301,
+        807.673,
+        820.657,
+        815.249,
+        845.266,
+        879.81,
+        811.243,
+        870.795,
+        816.211,
+        877.49
+      ]
+    }
+  },
+  "last_decode_block": {
+    "total_us": 21752.9,
+    "ops": {
+      "ABS": {
+        "calls": 1,
+        "us": 2.604
+      },
+      "ADD": {
+        "calls": 11,
+        "us": 30.852
+      },
+      "ADD, MUL_MAT_VEC q8_0 m=512 n=1 k=2048": {
+        "calls": 10,
+        "us": 121.066
+      },
+      "ADD, SCALE": {
+        "calls": 2,
+        "us": 9.216
+      },
+      "ADD, SCALE, FILL": {
+        "calls": 1,
+        "us": 4.648
+      },
+      "CLAMP": {
+        "calls": 1,
+        "us": 2.725
+      },
+      "CONCAT": {
+        "calls": 11,
+        "us": 32.858
+      },
+      "CONCAT, FILL": {
+        "calls": 30,
+        "us": 160.811
+      },
+      "CONT": {
+        "calls": 2,
+        "us": 6.331
+      },
+      "CONT, RMS_NORM_MUL RMS_NORM(256,16,1,1)": {
+        "calls": 10,
+        "us": 114.493
+      },
+      "CPY, GET_ROWS, SSM_CONV_SILU SSM_CONV, CPY": {
+        "calls": 30,
+        "us": 184.298
+      },
+      "CPY, IM2COL": {
+        "calls": 1,
+        "us": 15.108
+      },
+      "CPY, RMS_NORM_MUL RMS_NORM(128,32,1,1)": {
+        "calls": 26,
+        "us": 378.745
+      },
+      "DSV4_HC_POST": {
+        "calls": 52,
+        "us": 173.385
+      },
+      "DSV4_HC_POST, GET_ROWS": {
+        "calls": 28,
+        "us": 81.983
+      },
+      "DSV4_HC_PRE": {
+        "calls": 80,
+        "us": 237.139
+      },
+      "DUP, REPEAT, SET_ROWS": {
+        "calls": 1,
+        "us": 2.925
+      },
+      "FLASH_ATTN_EXT dst(256,16,1,1),  q(256,1,16,1),  k(256,256,2,1),  v(256,256,2,1),  m(256,1,1,1)": {
+        "calls": 9,
+        "us": 114.374
+      },
+      "FLASH_ATTN_EXT dst(256,16,1,1),  q(256,1,16,1),  k(256,256,2,1),  v(256,256,2,1),  m(256,1,1,1), SIGMOID": {
+        "calls": 1,
+        "us": 13.505
+      },
+      "GATED_DELTA_NET, SCALE": {
+        "calls": 26,
+        "us": 442.789
+      },
+      "GET_ROWS": {
+        "calls": 1,
+        "us": 2.604
+      },
+      "GET_ROWS, MUL_MAT_VEC q8_0 m=8192 n=1 k=2048": {
+        "calls": 10,
+        "us": 1042.98
+      },
+      "GLU": {
+        "calls": 13,
+        "us": 74.016
+      },
+      "GLU, MULTI_ADD ADD": {
+        "calls": 34,
+        "us": 219.48
+      },
+      "GLU, MUL_MAT_VEC q8_0 m=512 n=1 k=2048": {
+        "calls": 21,
+        "us": 231.31
+      },
+      "GLU, MUL_MAT_VEC q8_0 m=512 n=1 k=2048, MUL_MAT_VEC q8_0 m=512 n=1 k=2048": {
+        "calls": 6,
+        "us": 100.99
+      },
+      "LIGHTNING_INDEXER, CONT": {
+        "calls": 10,
+        "us": 83.594
+      },
+      "MUL": {
+        "calls": 41,
+        "us": 114.12
+      },
+      "MUL, SCALE": {
+        "calls": 2,
+        "us": 9.618
+      },
+      "MULTI_ADD ADD": {
+        "calls": 1,
+        "us": 2.805
+      },
+      "MULTI_ADD ADD, GET_ROWS": {
+        "calls": 1,
+        "us": 2.965
+      },
+      "MULTI_ADD ADD, GET_ROWS, MUL_MAT_VEC q8_0 m=2048 n=1 k=2048, CPY, MUL_MAT_VEC q8_0 m=8192 n=1 k=2048, MUL_MAT_VEC q8_0 m=512 n=1 k=2048, MUL_MAT_VEC q8_0 m=512 n=1 k=2048, MUL_MAT_VEC f32 m=1 n=1 k=2048, CPY": {
+        "calls": 1,
+        "us": 135.176
+      },
+      "MULTI_ADD ADD, MUL_MAT_VEC q8_0 m=2048 n=1 k=512, MUL_MAT_VEC f32 m=1 n=1 k=2048": {
+        "calls": 5,
+        "us": 64.6
+      },
+      "MUL_MAT_ID_MUL MUL_MAT_ID_VEC q4_K m=2048 n=8 k=512 n_expert=256": {
+        "calls": 1,
+        "us": 29.896
+      },
+      "MUL_MAT_ID_MUL MUL_MAT_ID_VEC q4_K m=2048 n=8 k=512 n_expert=256, FILL": {
+        "calls": 1,
+        "us": 28.534
+      },
+      "MUL_MAT_ID_MUL MUL_MAT_ID_VEC q4_K m=2048 n=8 k=512 n_expert=256, GLU": {
+        "calls": 5,
+        "us": 170.842
+      },
+      "MUL_MAT_ID_VEC q4_K m=512 n=8 k=2048 n_expert=256, MUL_MAT_ID_VEC q4_K m=512 n=8 k=2048 n_expert=256": {
+        "calls": 40,
+        "us": 2151.62
+      },
+      "MUL_MAT_VEC bf16 m=1 n=1 k=4 batch=8192": {
+        "calls": 1,
+        "us": 13.345
+      },
+      "MUL_MAT_VEC bf16 m=128 n=1 k=2048": {
+        "calls": 10,
+        "us": 73.456
+      },
+      "MUL_MAT_VEC bf16 m=256 n=1 k=8192": {
+        "calls": 1,
+        "us": 28.253
+      },
+      "MUL_MAT_VEC bf16 m=260 n=1 k=8192": {
+        "calls": 40,
+        "us": 1219.38
+      },
+      "MUL_MAT_VEC bf16 m=512 n=1 k=2048, GET_ROWS, FILL": {
+        "calls": 2,
+        "us": 47.449
+      },
+      "MUL_MAT_VEC bf16 m=8192 n=1 k=256": {
+        "calls": 41,
+        "us": 877.49
+      },
+      "MUL_MAT_VEC f32 m=1 n=1 k=2048": {
+        "calls": 16,
+        "us": 43.235
+      },
+      "MUL_MAT_VEC f32 m=256 n=1 k=2048": {
+        "calls": 40,
+        "us": 511.872
+      },
+      "MUL_MAT_VEC q8_0 m=12288 n=1 k=2048": {
+        "calls": 30,
+        "us": 4228.1
+      },
+      "MUL_MAT_VEC q8_0 m=2048 n=1 k=4096": {
+        "calls": 40,
+        "us": 1874.18
+      },
+      "MUL_MAT_VEC q8_0 m=2048 n=1 k=512": {
+        "calls": 16,
+        "us": 121.864
+      },
+      "MUL_MAT_VEC q8_0 m=2048 n=1 k=512, MUL_MAT_VEC f32 m=1 n=1 k=2048": {
+        "calls": 18,
+        "us": 221.171
+      },
+      "MUL_MAT_VEC q8_0 m=2048 n=1 k=512, SIGMOID": {
+        "calls": 1,
+        "us": 9.618
+      },
+      "MUL_MAT_VEC q8_0 m=260 n=1 k=8192": {
+        "calls": 39,
+        "us": 617.634
+      },
+      "MUL_MAT_VEC q8_0 m=260 n=1 k=8192, GET_ROWS": {
+        "calls": 1,
+        "us": 13.946
+      },
+      "MUL_MAT_VEC q8_0 m=512 n=1 k=2048, MUL_MAT_ID_MUL MUL_MAT_ID_VEC q4_K m=2048 n=8 k=512 n_expert=256": {
+        "calls": 21,
+        "us": 724.245
+      },
+      "MUL_MAT_VEC q8_0 m=512 n=1 k=2048, MUL_MAT_VEC q8_0 m=512 n=1 k=2048, MUL_MAT_ID_MUL MUL_MAT_ID_VEC q4_K m=2048 n=8 k=512 n_expert=256": {
+        "calls": 12,
+        "us": 520.745
+      },
+      "MUL_MAT_VEC q8_0 m=8192 n=1 k=256": {
+        "calls": 40,
+        "us": 568.981
+      },
+      "REPEAT, RMS_NORM_MUL RMS_NORM(2048,4,1,1), GLU, SIGMOID": {
+        "calls": 1,
+        "us": 9.417
+      },
+      "RMS_NORM(128,16,1,1), RMS_NORM(128,16,1,1), MUL_MAT_VEC bf16 m=64 n=1 k=2048, CPY": {
+        "calls": 30,
+        "us": 238.279
+      },
+      "RMS_NORM_MUL RMS_NORM(128,1,1,1)": {
+        "calls": 10,
+        "us": 54.339
+      },
+      "RMS_NORM_MUL RMS_NORM(128,4,1,1)": {
+        "calls": 10,
+        "us": 39.549
+      },
+      "RMS_NORM_MUL RMS_NORM(2048,4,1,1)": {
+        "calls": 53,
+        "us": 340.301
+      },
+      "RMS_NORM_MUL RMS_NORM(2048,4,1,1), CPY": {
+        "calls": 29,
+        "us": 181.25
+      },
+      "RMS_NORM_MUL RMS_NORM(2048,4,1,1), FILL": {
+        "calls": 1,
+        "us": 7.414
+      },
+      "RMS_NORM_MUL RMS_NORM(256,2,1,1)": {
+        "calls": 10,
+        "us": 43.439
+      },
+      "ROPE": {
+        "calls": 20,
+        "us": 56.818
+      },
+      "ROPE, ADD, MUL_MAT_VEC q8_0 m=512 n=1 k=2048": {
+        "calls": 10,
+        "us": 135.855
+      },
+      "ROPE_VIEW_SET_ROWS ROPE, FILL": {
+        "calls": 2,
+        "us": 19.436
+      },
+      "ROPE_VIEW_SET_ROWS ROPE, FILL, MUL_MAT_VEC bf16 m=512 n=1 k=2048, GET_ROWS, FILL": {
+        "calls": 8,
+        "us": 200.657
+      },
+      "SCALE": {
+        "calls": 72,
+        "us": 237.221
+      },
+      "SCALE, CPY": {
+        "calls": 30,
+        "us": 144.221
+      },
+      "SCALE, CPY, RMS_NORM_MUL RMS_NORM(128,32,1,1)": {
+        "calls": 4,
+        "us": 65.201
+      },
+      "SCALE, FILL": {
+        "calls": 27,
+        "us": 95.091
+      },
+      "SCALE, SCALE, ADD": {
+        "calls": 30,
+        "us": 198.442
+      },
+      "SET_ROWS": {
+        "calls": 10,
+        "us": 31.015
+      },
+      "SET_ROWS, SET_ROWS": {
+        "calls": 10,
+        "us": 43.758
+      },
+      "SGN": {
+        "calls": 1,
+        "us": 2.564
+      },
+      "SIGMOID, ADD": {
+        "calls": 28,
+        "us": 162.976
+      },
+      "SIGMOID, FILL, ADD": {
+        "calls": 8,
+        "us": 60.069
+      },
+      "SIGMOID, GATED_DELTA_NET": {
+        "calls": 4,
+        "us": 83.516
+      },
+      "SIGMOID_MUL SIGMOID": {
+        "calls": 38,
+        "us": 134.878
+      },
+      "SIGMOID_MUL SIGMOID, SIGMOID": {
+        "calls": 1,
+        "us": 4.608
+      },
+      "SIGMOID_MUL SIGMOID, SIGMOID, FILL": {
+        "calls": 2,
+        "us": 16.871
+      },
+      "SILU": {
+        "calls": 80,
+        "us": 267.716
+      },
+      "SILU, CPY": {
+        "calls": 1,
+        "us": 2.564
+      },
+      "SILU, FILL": {
+        "calls": 1,
+        "us": 2.725
+      },
+      "SOFTPLUS_MUL SOFTPLUS, SIGMOID, SIGMOID": {
+        "calls": 4,
+        "us": 26.207
+      },
+      "SOFTPLUS_MUL SOFTPLUS, SIGMOID, SIGMOID, SIGMOID": {
+        "calls": 26,
+        "us": 215.073
+      },
+      "SQRT": {
+        "calls": 1,
+        "us": 2.604
+      },
+      "SUM_ROWS": {
+        "calls": 1,
+        "us": 7.814
+      },
+      "TOPK_MOE_EARLY_SOFTMAX_NORM SOFT_MAX": {
+        "calls": 40,
+        "us": 185.574
+      },
+      "TOP_K K=64 (64,1,1,1), SIGMOID, GET_ROWS": {
+        "calls": 1,
+        "us": 6.412
+      },
+      "TOP_K K=64 (64,1,1,1), SIGMOID, SIGMOID": {
+        "calls": 9,
+        "us": 50.211
+      },
+      "TOP_K_MASK, GET_ROWS": {
+        "calls": 1,
+        "us": 14.427
+      },
+      "TOP_K_MASK, SCALE": {
+        "calls": 9,
+        "us": 54.38
+      }
+    }
+  }
+}

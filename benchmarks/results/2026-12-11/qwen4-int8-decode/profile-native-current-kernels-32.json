@@ -1,0 +1,181 @@
+{
+  "context_tokens": 32,
+  "implementation": "HIP eager segments before fused Top-k",
+  "kernels": [
+    {
+      "kernel": "_integer_matvec",
+      "calls": 80,
+      "total_ns": 6194911
+    },
+    {
+      "kernel": "_q8_grouped_matvec n=12288",
+      "calls": 30,
+      "total_ns": 4920777
+    },
+    {
+      "kernel": "_bf16_gemv",
+      "calls": 122,
+      "total_ns": 3713044
+    },
+    {
+      "kernel": "rocBLAS GEMM",
+      "calls": 52,
+      "total_ns": 3710440
+    },
+    {
+      "kernel": "_q8_grouped_matvec n=2048",
+      "calls": 40,
+      "total_ns": 3133325
+    },
+    {
+      "kernel": "void at::native::vectorized_elementwise_kernel",
+      "calls": 726,
+      "total_ns": 3003672
+    },
+    {
+      "kernel": "_q8_grouped_matvec n=248320",
+      "calls": 1,
+      "total_ns": 2882494
+    },
+    {
+      "kernel": "void at::native::vectorized_templated_elementwise_kernel",
+      "calls": 30,
+      "total_ns": 2198860
+    },
+    {
+      "kernel": "_q8_matvec n=260",
+      "calls": 40,
+      "total_ns": 1791181
+    },
+    {
+      "kernel": "void at::native::elementwise_kernel_manual_unroll",
+      "calls": 281,
+      "total_ns": 1775349
+    },
+    {
+      "kernel": "_recurrent",
+      "calls": 30,
+      "total_ns": 1662820
+    },
+    {
+      "kernel": "_q8_matvec n=1024",
+      "calls": 40,
+      "total_ns": 1568523
+    },
+    {
+      "kernel": "void at::native::sbtopk::gatherTopK",
+      "calls": 40,
+      "total_ns": 1138242
+    },
+    {
+      "kernel": "_q8_grouped_matvec n=8192",
+      "calls": 10,
+      "total_ns": 1136279
+    },
+    {
+      "kernel": "_quantize32",
+      "calls": 341,
+      "total_ns": 1088545
+    },
+    {
+      "kernel": "_q8_matvec n=8192",
+      "calls": 40,
+      "total_ns": 1026155
+    },
+    {
+      "kernel": "void at::native::reduce_kernel",
+      "calls": 94,
+      "total_ns": 849544
+    },
+    {
+      "kernel": "void at::native::",
+      "calls": 77,
+      "total_ns": 796488
+    },
+    {
+      "kernel": "_q8_matvec n=2048",
+      "calls": 40,
+      "total_ns": 674101
+    },
+    {
+      "kernel": "void at::native::bitonicSortKVInPlace",
+      "calls": 40,
+      "total_ns": 478409
+    },
+    {
+      "kernel": "_q8_matvec n=512",
+      "calls": 20,
+      "total_ns": 436294
+    },
+    {
+      "kernel": "__amd_rocclr_copyBuffer",
+      "calls": 43,
+      "total_ns": 411089
+    },
+    {
+      "kernel": "_mix",
+      "calls": 81,
+      "total_ns": 324612
+    },
+    {
+      "kernel": "void (anonymous namespace)::softmax_warp_forward<float, float, float, 8, false, false>(float*, float const*, int, int, int, bool const*, int, bool)",
+      "calls": 40,
+      "total_ns": 298794
+    },
+    {
+      "kernel": "_gates",
+      "calls": 81,
+      "total_ns": 258596
+    },
+    {
+      "kernel": "_normalize",
+      "calls": 81,
+      "total_ns": 257801
+    },
+    {
+      "kernel": "_inject",
+      "calls": 78,
+      "total_ns": 228544
+    },
+    {
+      "kernel": "_gdn_gates",
+      "calls": 30,
+      "total_ns": 191355
+    },
+    {
+      "kernel": "_combine",
+      "calls": 40,
+      "total_ns": 157853
+    },
+    {
+      "kernel": "_convolution",
+      "calls": 30,
+      "total_ns": 115577
+    },
+    {
+      "kernel": "_resident_route",
+      "calls": 40,
+      "total_ns": 109326
+    },
+    {
+      "kernel": "_indexed_split",
+      "calls": 10,
+      "total_ns": 67284
+    },
+    {
+      "kernel": "_merge_splits",
+      "calls": 10,
+      "total_ns": 38472
+    },
+    {
+      "kernel": "void (anonymous namespace)::elementwise_kernel_with_index<int, at::native::arange_cuda_out(c10::Scalar const&, c10::Scalar const&, c10::Scalar const&, at::Tensor&)::{lambda()#1}::operator()() const::{lambda()#4}::operator()() const::{lambda(long)#1}>(int, at::native::arange_cuda_out(c10::Scalar const&, c10::Scalar const&, c10::Scalar const&, at::Tensor&)::{lambda()#1}::operator()() const::{lambda()#4}::operator()() const::{lambda(long)#1}, function_traits<at::native::arange_cuda_out(c10::Scalar const&, c10::Scalar const&, c10::Scalar const&, at::Tensor&)::{lambda()#1}::operator()() const::{lambda()#4}::operator()() const::{lambda(long)#1}>::result_type*)",
+      "calls": 1,
+      "total_ns": 15428
+    },
+    {
+      "kernel": "void at::native::index_elementwise_kernel",
+      "calls": 1,
+      "total_ns": 10259
+    }
+  ]
+}

@@ -26,6 +26,15 @@ def main() -> None:
     parser.add_argument("--decode-segments", choices=("eager", "graph"))
     parser.add_argument("--graph-decode-blocks", action="store_true")
     parser.add_argument("--q8-shared-experts", action="store_true")
+    parser.add_argument("--expert-activation", choices=("bf16", "gate-up", "all"), default="bf16")
+    parser.add_argument("--fused-hyper-connection", action="store_true")
+    parser.add_argument("--integer-q8-projections", action="store_true")
+    parser.add_argument("--fused-gdn-conv", action="store_true")
+    parser.add_argument("--direct-qsa-index", action="store_true")
+    parser.add_argument("--joined-quantized-projections", action="store_true")
+    parser.add_argument("--host-ple", action="store_true")
+    parser.add_argument("--short-qsa-graph", action="store_true")
+    parser.add_argument("--bf16-hyper-gemv", action="store_true")
     args = parser.parse_args()
     if not 1 <= args.context <= 4094:
         parser.error("leave room for two Decode steps in the 4096-token context")
@@ -55,28 +64,39 @@ def main() -> None:
             packed_decode=True, q8_projections="all", fused_gdn=True, qsa_decode=args.qsa_decode,
             resident_routing=args.resident_expert_routing,
             decode_segments=args.decode_segments, graph_decode_blocks=args.graph_decode_blocks,
-            q8_shared_experts=args.q8_shared_experts,
+            q8_shared_experts=args.q8_shared_experts, expert_activation=args.expert_activation,
+            fused_hyper_connection=args.fused_hyper_connection, integer_q8_projections=args.integer_q8_projections,
+            fused_gdn_conv=args.fused_gdn_conv, direct_qsa_index=args.direct_qsa_index,
+            joined_quantized_projections=args.joined_quantized_projections, host_ple=args.host_ple,
+            short_qsa_graph=args.short_qsa_graph, bf16_hyper_gemv=args.bf16_hyper_gemv,
         )
         prompt = ([100, 1200, 456, 25] * ((args.context + 3) // 4))[:args.context]
         flags = {"qsa_unpadded": True} if args.qsa_decode else {}
         initial = model.model(input_ids=torch.tensor([prompt], device="cuda"), use_cache=True, logits_to_keep=1)
         token = initial.logits[:, -1].argmax(-1, keepdim=True)
         cache = initial.past_key_values
+        segments = model.short_segments if args.short_qsa_graph and args.context <= 126 else model.segments
+        history = prompt.copy() if args.host_ple else None
 
         def step(ids: torch.Tensor, position: int) -> torch.Tensor:
-            if model.segments is not None:
-                return model.segments.step(ids, cache, position, qsa_unpadded=bool(flags))
+            if segments is not None:
+                return segments.step(ids, cache, position, qsa_unpadded=bool(flags), ple_history=history)
             return model.model(input_ids=ids, cache=cache, use_cache=True, logits_to_keep=1, **flags).logits
 
-        if model.segments is not None:
-            model.segments.begin_request(cache)
+        if segments is not None:
+            segments.begin_request(cache)
+        if history is not None:
+            history.append(int(token.item()))
         token = step(token, args.context)[:, -1].argmax(-1, keepdim=True)
+        if history is not None:
+            history.append(int(token.item()))
         torch.cuda.synchronize()
 
         with ExitStack() as hooks:
             modules = {
                 "self_attn", "indexer", "q_proj", "k_proj", "v_proj", "o_proj", "index_qk_proj",
-                "experts", "shared_expert", "attn_hyper_connection", "mlp_hyper_connection",
+                "experts", "shared_expert", "attn_hyper_connection", "mlp_hyper_connection", "ple", "lm_head",
+                "linear_attn", "in_proj_a", "in_proj_b", "norm", "gate",
             }
             for name, module in model.model.named_modules():
                 label = name.rsplit(".", 1)[-1]

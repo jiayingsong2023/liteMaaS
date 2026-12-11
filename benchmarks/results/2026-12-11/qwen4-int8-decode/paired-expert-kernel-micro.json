@@ -1,0 +1,186 @@
+{
+  "hardware": "Radeon 8060S (gfx1151)",
+  "experts": 8,
+  "input_activation": "BF16 then Q8",
+  "weight_storage": "synthetic packed Q4_K",
+  "timing": "Triton do_bench with 5 ms warmup and 15 ms repetition, event mean",
+  "results": [
+    {
+      "rows": 1024,
+      "width": 2048,
+      "baseline_vgpr": 44,
+      "baseline_us": 163.3696655432383,
+      "candidates": [
+        {
+          "us": 112.45,
+          "rows_per_cta": 4,
+          "paired_groups": 16,
+          "warps": 4,
+          "vgpr": 49
+        },
+        {
+          "us": 118.58,
+          "rows_per_cta": 2,
+          "paired_groups": 4,
+          "warps": 1,
+          "vgpr": 39
+        },
+        {
+          "us": 120.61,
+          "rows_per_cta": 4,
+          "paired_groups": 4,
+          "warps": 2,
+          "vgpr": 38
+        },
+        {
+          "us": 124.13,
+          "rows_per_cta": 2,
+          "paired_groups": 8,
+          "warps": 2,
+          "vgpr": 43
+        },
+        {
+          "us": 143.52,
+          "rows_per_cta": 8,
+          "paired_groups": 4,
+          "warps": 4,
+          "vgpr": 39
+        },
+        {
+          "us": 145.59,
+          "rows_per_cta": 1,
+          "paired_groups": 4,
+          "warps": 1,
+          "vgpr": 35
+        },
+        {
+          "us": 145.99,
+          "rows_per_cta": 4,
+          "paired_groups": 4,
+          "warps": 4,
+          "vgpr": 39
+        },
+        {
+          "us": 150.94,
+          "rows_per_cta": 2,
+          "paired_groups": 4,
+          "warps": 2,
+          "vgpr": 38
+        },
+        {
+          "us": 159.4,
+          "rows_per_cta": 1,
+          "paired_groups": 8,
+          "warps": 2,
+          "vgpr": 37
+        },
+        {
+          "us": 160.56,
+          "rows_per_cta": 1,
+          "paired_groups": 16,
+          "warps": 4,
+          "vgpr": 45
+        },
+        {
+          "us": 161.04,
+          "rows_per_cta": 2,
+          "paired_groups": 16,
+          "warps": 4,
+          "vgpr": 47
+        },
+        {
+          "us": 172.87,
+          "rows_per_cta": 4,
+          "paired_groups": 8,
+          "warps": 4,
+          "vgpr": 40
+        },
+        {
+          "us": 178.27,
+          "rows_per_cta": 2,
+          "paired_groups": 8,
+          "warps": 4,
+          "vgpr": 40
+        }
+      ]
+    },
+    {
+      "rows": 2048,
+      "width": 512,
+      "baseline_vgpr": 42,
+      "baseline_us": 113.82181942462921,
+      "candidates": [
+        {
+          "us": 74.95,
+          "rows_per_cta": 4,
+          "paired_groups": 8,
+          "warps": 4,
+          "vgpr": 26
+        },
+        {
+          "us": 75.07,
+          "rows_per_cta": 2,
+          "paired_groups": 8,
+          "warps": 2,
+          "vgpr": 26
+        },
+        {
+          "us": 87.9,
+          "rows_per_cta": 8,
+          "paired_groups": 4,
+          "warps": 4,
+          "vgpr": 43
+        },
+        {
+          "us": 92.34,
+          "rows_per_cta": 2,
+          "paired_groups": 4,
+          "warps": 1,
+          "vgpr": 45
+        },
+        {
+          "us": 99.89,
+          "rows_per_cta": 4,
+          "paired_groups": 4,
+          "warps": 2,
+          "vgpr": 46
+        },
+        {
+          "us": 100.06,
+          "rows_per_cta": 4,
+          "paired_groups": 4,
+          "warps": 4,
+          "vgpr": 44
+        },
+        {
+          "us": 105.69,
+          "rows_per_cta": 2,
+          "paired_groups": 4,
+          "warps": 2,
+          "vgpr": 45
+        },
+        {
+          "us": 108.16,
+          "rows_per_cta": 1,
+          "paired_groups": 4,
+          "warps": 1,
+          "vgpr": 33
+        },
+        {
+          "us": 110.62,
+          "rows_per_cta": 1,
+          "paired_groups": 8,
+          "warps": 2,
+          "vgpr": 25
+        },
+        {
+          "us": 115.9,
+          "rows_per_cta": 2,
+          "paired_groups": 8,
+          "warps": 4,
+          "vgpr": 25
+        }
+      ]
+    }
+  ]
+}

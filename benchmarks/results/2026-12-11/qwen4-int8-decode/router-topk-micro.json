@@ -1,0 +1,16 @@
+{
+  "device": "AMD Radeon 8060S (gfx1151)",
+  "experts": 256,
+  "topk": 8,
+  "renormalize": true,
+  "dtype": "BF16",
+  "seed": 84,
+  "matching_expert_sets": 4096,
+  "random_rows": 4096,
+  "score_differences": 0,
+  "vgpr": 34,
+  "event_microbenchmark": {
+    "torch_us": 95.29016663630803,
+    "fused_us": 16.11366659580242
+  }
+}

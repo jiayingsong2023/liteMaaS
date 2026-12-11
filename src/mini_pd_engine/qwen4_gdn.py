@@ -34,6 +34,54 @@ def _recurrent(
     tl.store(Out + head * DIM + lane_v, tl.sum(state * q[:, None], axis=0))
 
 
+@triton.jit
+def _convolution(X, State, W, Y, CHANNELS: tl.constexpr, TILE: tl.constexpr):
+    # Each channel has a four-token cached row. One CTA tiles channels.
+    ch = tl.program_id(0) * TILE + tl.arange(0, TILE)
+    lag = tl.arange(0, 4)
+    live = ch < CHANNELS
+    old = tl.load(State + ch[:, None] * 4 + tl.minimum(lag + 1, 3)[None, :], live[:, None], 0)
+    x = tl.load(X + ch, live, 0)
+    updated = tl.where(lag[None, :] == 3, x[:, None], old)
+    weight = tl.load(W + ch[:, None] * 4 + lag[None, :], live[:, None], 0)
+    value = tl.sum(updated.to(tl.float32) * weight.to(tl.float32), axis=1)
+    value = value.to(Y.dtype.element_ty).to(tl.float32)
+    tl.store(State + ch[:, None] * 4 + lag[None, :], updated, live[:, None])
+    tl.store(Y + ch, value * tl.sigmoid(value), live)
+
+
+def decode_convolution(hidden: torch.Tensor, state: torch.Tensor, weight: torch.Tensor) -> torch.Tensor:
+    channels = hidden.shape[1]
+    result = torch.empty_like(hidden, memory_format=torch.contiguous_format)
+    _convolution[(triton.cdiv(channels, 128),)](hidden, state, weight, result, channels, 128, num_warps=4)
+    return result
+
+
+@triton.jit
+def _gdn_gates(X, Alpha, Beta, Bias, Decay, G, B, WIDTH: tl.constexpr):
+    # Each CTA owns one recurrent head and reduces both input rows across WIDTH.
+    head = tl.program_id(0)
+    channel = tl.arange(0, WIDTH)
+    offset = head * WIDTH + channel
+    x = tl.load(X + channel).to(tl.float32)
+    a = tl.sum(x * tl.load(Alpha + offset).to(tl.float32), 0).to(X.dtype.element_ty).to(tl.float32)
+    b = tl.sum(x * tl.load(Beta + offset).to(tl.float32), 0).to(X.dtype.element_ty).to(tl.float32)
+    biased = a + tl.load(Bias + head).to(tl.float32)
+    softplus = tl.maximum(biased, 0.0) + tl.log(1.0 + tl.exp(-tl.abs(biased)))
+    tl.store(G + head, -tl.exp(tl.load(Decay + head)) * softplus)
+    tl.store(B + head, tl.sigmoid(b))
+
+
+def decode_gates(
+    hidden: torch.Tensor, alpha: torch.Tensor, beta: torch.Tensor, bias: torch.Tensor, decay: torch.Tensor,
+) -> tuple[torch.Tensor, torch.Tensor]:
+    heads, width = alpha.shape
+    g = torch.empty((*hidden.shape[:-1], heads), dtype=torch.float32, device=hidden.device)
+    b = hidden.new_empty(g.shape)
+    _gdn_gates[(heads,)](hidden, alpha, beta, bias, decay, g, b, width, num_warps=4)
+    return g, b
+
+
 def recurrent_step(
     query: torch.Tensor, key: torch.Tensor, value: torch.Tensor,
     g: torch.Tensor, beta: torch.Tensor, state: torch.Tensor,
@@ -53,9 +101,18 @@ def recurrent_step(
 class SingleTokenGatedDeltaNet(nn.Module):
     """Use fused recurrence on this model's cached batch-one Decode calls."""
 
-    def __init__(self, reference: nn.Module) -> None:
+    def __init__(
+        self, reference: nn.Module, *, fused_convolution: bool = False, join_projections: bool = False,
+    ) -> None:
         super().__init__()
         self.reference = reference
+        self.fused_convolution = fused_convolution
+        self.joined = None
+        if join_projections:
+            from .qwen4_q8 import Q8Projection, join_projections as join_q8
+
+            if isinstance(reference.in_proj_qkv, Q8Projection) and isinstance(reference.in_proj_z, Q8Projection):
+                self.joined = join_q8(reference.in_proj_qkv, reference.in_proj_z)
 
     def forward(
         self, hidden_states: torch.Tensor, cache: Any = None, attention_mask: torch.Tensor | None = None,
@@ -77,12 +134,24 @@ class SingleTokenGatedDeltaNet(nn.Module):
             return layer(hidden_states, cache=cache, attention_mask=attention_mask, **kwargs)
 
         x = apply_mask_to_padding_states(hidden_states, attention_mask)
-        mixed = layer.in_proj_qkv(x).transpose(1, 2)
-        z = layer.in_proj_z(x)
-        beta = layer.in_proj_b(x).sigmoid()
-        a = layer.in_proj_a(x)
-        g = -layer.A_log.float().exp() * F.softplus(a.float() + layer.dt_bias)
-        mixed = causal_conv1d_forward(layer.conv1d, mixed, cache, layer.layer_idx, activation=layer.activation, **kwargs)
+        if self.joined is None:
+            mixed, z = layer.in_proj_qkv(x), layer.in_proj_z(x)
+        else:
+            mixed, z = self.joined(x).split((2 * layer.key_dim + layer.value_dim, layer.value_dim), dim=-1)
+        mixed = mixed.transpose(1, 2)
+        width = x.shape[-1]
+        if self.joined is not None and x.is_contiguous() and (width & (width - 1)) == 0:
+            g, beta = decode_gates(x, layer.in_proj_a.weight, layer.in_proj_b.weight, layer.dt_bias, layer.A_log)
+        else:
+            beta = layer.in_proj_b(x).sigmoid()
+            a = layer.in_proj_a(x)
+            g = -layer.A_log.float().exp() * F.softplus(a.float() + layer.dt_bias)
+        conv = cache.get_conv_state(layer.layer_idx) if self.fused_convolution else None
+        if conv is not None and conv.shape[-1] == 4 and layer.conv1d.bias is None and layer.activation == "silu":
+            cache.increase_count(layer.layer_idx, 0)
+            mixed = decode_convolution(mixed, conv, layer.conv1d.weight)
+        else:
+            mixed = causal_conv1d_forward(layer.conv1d, mixed, cache, layer.layer_idx, activation=layer.activation, **kwargs)
         q, k, v = mixed.transpose(1, 2).split((layer.key_dim, layer.key_dim, layer.value_dim), dim=-1)
         attended, fresh = recurrent_step(
             q.view(1, 1, -1, 128), k.view(1, 1, -1, 128), v.view(1, 1, -1, 128), g, beta, state,

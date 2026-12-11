@@ -35,14 +35,15 @@ def test_indexed_qsa_matches_sdpa(length: int, mode: str) -> None:
     torch.testing.assert_close(actual, expected, atol=0.002, rtol=0.018)
 
 
+@pytest.mark.parametrize("direct", [False, True])
 @torch.inference_mode()
-def test_unpadded_index_history_survives_first_sparse_step() -> None:
+def test_unpadded_index_history_survives_first_sparse_step(direct: bool) -> None:
     from types import SimpleNamespace
 
     qwen4 = pytest.importorskip("transformers.models.qwen4_moe.modeling_qwen4_moe")
     from transformers.cache_utils import Cache, DynamicCompressedLayer
 
-    from mini_pd_engine.qwen4_qsa import maintain_index_history
+    from mini_pd_engine.qwen4_qsa import maintain_index_history, select_unpadded_indices
 
     config = SimpleNamespace(
         indexer_n_heads=4, indexer_kv_heads=1, indexer_head_dim=16, indexer_budget=2048,
@@ -66,7 +67,10 @@ def test_unpadded_index_history_survives_first_sparse_step() -> None:
         if length <= 2051:
             maintain_index_history(indexer, x, position, mask, fast, length)
         else:
-            selected = indexer(x, position, mask, cache=fast)
+            selected = (select_unpadded_indices(indexer, x, position, mask, fast, length)
+                        if direct else indexer(x, position, mask, cache=fast))
+            if direct:
+                expected = expected.masked_fill(expected < 0, -1)
             torch.testing.assert_close(selected, expected, rtol=0, atol=0)
         torch.testing.assert_close(
             fast.get_compression_tail(0), reference.get_compression_tail(0), rtol=0, atol=0,
@@ -77,3 +81,15 @@ def test_unpadded_index_history_survives_first_sparse_step() -> None:
             reference.layers[0].compressed_states["indexer"][:, :complete],
             rtol=0, atol=0,
         )
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="Triton requires a GPU")
+def test_static_kv_uses_live_device_position() -> None:
+    q = torch.randn((1, 16, 1, 256), device="cuda", dtype=torch.bfloat16)
+    key, value = (torch.randn((1, 2, 128, 256), device="cuda", dtype=torch.bfloat16) for _ in range(2))
+    position = torch.empty(1, device="cuda", dtype=torch.long)
+    for length in (1, 17, 128):
+        position.fill_(length - 1)
+        expected = indexed_attention(q, key[:, :, :length], value[:, :, :length], None, 0.0625)
+        actual = indexed_attention(q, key, value, None, 0.0625, position=position)
+        torch.testing.assert_close(actual, expected, atol=0, rtol=0)

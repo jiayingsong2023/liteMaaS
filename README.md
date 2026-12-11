@@ -324,6 +324,16 @@ PYTHONPATH="$QWEN4_OVERLAY" uv run --locked --offline python benchmarks/run_qwen
 
 [Continuous Decode segment measurements](docs/verification.md#qwen4-continuous-recurrent-decode-segments)
 
+The experimental gfx1151 integer Decode path uses a signed Q8 activation group for packed expert dot products. Use `--expert-activation gate-up` to test the input projection alone or `--expert-activation all` for both expert projections. To reproduce the combined result, add the following switches to the continuous segment benchmark above.
+
+```bash
+--expert-activation all --integer-q8-projections --fused-hyper-connection \
+  --fused-gdn-conv --direct-qsa-index --joined-quantized-projections \
+  --short-qsa-graph --host-ple --bf16-hyper-gemv
+```
+
+The short QSA graph applies to batch-one requests with an input plus output budget of at most 128 tokens. Longer requests use the recurrent segment graphs and dynamic QSA. See numerical and performance limits in the [integer Decode report](docs/verification.md#qwen4-integer-decode-and-static-qsa).
+
 ## Verify
 
 ```bash

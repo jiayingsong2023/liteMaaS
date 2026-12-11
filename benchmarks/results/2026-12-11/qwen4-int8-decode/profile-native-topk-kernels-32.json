@@ -1,0 +1,171 @@
+{
+  "context_tokens": 32,
+  "implementation": "HIP eager segments with fused Top-k",
+  "kernels": [
+    {
+      "kernel": "_integer_matvec",
+      "calls": 80,
+      "total_ns": 5385052
+    },
+    {
+      "kernel": "_q8_grouped_matvec n=12288",
+      "calls": 30,
+      "total_ns": 4843177
+    },
+    {
+      "kernel": "rocBLAS GEMM",
+      "calls": 52,
+      "total_ns": 3877927
+    },
+    {
+      "kernel": "_bf16_gemv",
+      "calls": 122,
+      "total_ns": 3614961
+    },
+    {
+      "kernel": "_q8_grouped_matvec n=2048",
+      "calls": 40,
+      "total_ns": 3074732
+    },
+    {
+      "kernel": "void at::native::vectorized_elementwise_kernel",
+      "calls": 646,
+      "total_ns": 3002167
+    },
+    {
+      "kernel": "_q8_grouped_matvec n=248320",
+      "calls": 1,
+      "total_ns": 2962842
+    },
+    {
+      "kernel": "void at::native::vectorized_templated_elementwise_kernel",
+      "calls": 30,
+      "total_ns": 2296501
+    },
+    {
+      "kernel": "_q8_matvec n=260",
+      "calls": 40,
+      "total_ns": 1825555
+    },
+    {
+      "kernel": "void at::native::elementwise_kernel_manual_unroll",
+      "calls": 241,
+      "total_ns": 1815566
+    },
+    {
+      "kernel": "_recurrent",
+      "calls": 30,
+      "total_ns": 1766761
+    },
+    {
+      "kernel": "_q8_matvec n=1024",
+      "calls": 40,
+      "total_ns": 1598657
+    },
+    {
+      "kernel": "_quantize32",
+      "calls": 341,
+      "total_ns": 1322024
+    },
+    {
+      "kernel": "_q8_grouped_matvec n=8192",
+      "calls": 10,
+      "total_ns": 1142059
+    },
+    {
+      "kernel": "_q8_matvec n=8192",
+      "calls": 40,
+      "total_ns": 968421
+    },
+    {
+      "kernel": "void at::native::",
+      "calls": 77,
+      "total_ns": 882822
+    },
+    {
+      "kernel": "_q8_matvec n=2048",
+      "calls": 40,
+      "total_ns": 672396
+    },
+    {
+      "kernel": "void at::native::reduce_kernel",
+      "calls": 54,
+      "total_ns": 533026
+    },
+    {
+      "kernel": "_q8_matvec n=512",
+      "calls": 20,
+      "total_ns": 441211
+    },
+    {
+      "kernel": "__amd_rocclr_copyBuffer",
+      "calls": 43,
+      "total_ns": 414881
+    },
+    {
+      "kernel": "_mix",
+      "calls": 81,
+      "total_ns": 359942
+    },
+    {
+      "kernel": "_normalize",
+      "calls": 81,
+      "total_ns": 312815
+    },
+    {
+      "kernel": "_gates",
+      "calls": 81,
+      "total_ns": 302871
+    },
+    {
+      "kernel": "_inject",
+      "calls": 78,
+      "total_ns": 288767
+    },
+    {
+      "kernel": "_router_topk",
+      "calls": 40,
+      "total_ns": 262557
+    },
+    {
+      "kernel": "_gdn_gates",
+      "calls": 30,
+      "total_ns": 212591
+    },
+    {
+      "kernel": "_combine",
+      "calls": 40,
+      "total_ns": 173317
+    },
+    {
+      "kernel": "_convolution",
+      "calls": 30,
+      "total_ns": 151840
+    },
+    {
+      "kernel": "_resident_route",
+      "calls": 40,
+      "total_ns": 129440
+    },
+    {
+      "kernel": "_indexed_split",
+      "calls": 10,
+      "total_ns": 82233
+    },
+    {
+      "kernel": "_merge_splits",
+      "calls": 10,
+      "total_ns": 39874
+    },
+    {
+      "kernel": "void at::native::index_elementwise_kernel",
+      "calls": 1,
+      "total_ns": 10099
+    },
+    {
+      "kernel": "void (anonymous namespace)::elementwise_kernel_with_index<int, at::native::arange_cuda_out(c10::Scalar const&, c10::Scalar const&, c10::Scalar const&, at::Tensor&)::{lambda()#1}::operator()() const::{lambda()#4}::operator()() const::{lambda(long)#1}>(int, at::native::arange_cuda_out(c10::Scalar const&, c10::Scalar const&, c10::Scalar const&, at::Tensor&)::{lambda()#1}::operator()() const::{lambda()#4}::operator()() const::{lambda(long)#1}, function_traits<at::native::arange_cuda_out(c10::Scalar const&, c10::Scalar const&, c10::Scalar const&, at::Tensor&)::{lambda()#1}::operator()() const::{lambda()#4}::operator()() const::{lambda(long)#1}>::result_type*)",
+      "calls": 1,
+      "total_ns": 4408
+    }
+  ]
+}

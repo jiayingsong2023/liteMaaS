@@ -10,7 +10,7 @@ from math import prod
 from pathlib import Path
 import sys
 from time import perf_counter_ns
-from typing import TYPE_CHECKING, Literal
+from typing import TYPE_CHECKING, Any, Literal
 
 import torch
 from torch import nn
@@ -30,6 +30,7 @@ Q8Mode = Literal["gdn", "head", "all"]
 QSAMode = Literal["indexed", "indexed-q8"]
 ResidentRouting = Literal["cpu", "gpu"]
 SegmentMode = Literal["eager", "graph"]
+ExpertActivation = Literal["bf16", "gate-up", "all"]
 
 
 class GGUFWeights:
@@ -86,6 +87,73 @@ class DiskEmbedding(nn.Module):
 
     def forward(self, indices: torch.Tensor) -> torch.Tensor:
         return self.weights.gather(self.name, indices)
+
+
+def ple_row_ids(
+    history: list[int], eos: int, multipliers: tuple[int, ...],
+    sizes: tuple[int, ...], offsets: tuple[int, ...],
+) -> list[int]:
+    """Match the signed int64 PLE hash for one token, including EOS-delimited history."""
+    mask = (1 << 64) - 1
+    shifted = [history[-1]]
+    cut = False
+    for position in range(1, len(multipliers)):
+        previous = history[-1 - position] if len(history) > position else eos
+        cut = cut or previous == eos
+        shifted.append(eos if cut else previous)
+
+    per_order = len(sizes) // (len(multipliers) - 1)
+    mixed = shifted[0] * multipliers[0] & mask
+    ids = []
+    for position in range(1, len(multipliers)):
+        mixed ^= shifted[position] * multipliers[position] & mask
+        signed = mixed - (1 << 64) if mixed >= 1 << 63 else mixed
+        start = (position - 1) * per_order
+        ids.extend(signed % sizes[i] + offsets[i] for i in range(start, start + per_order))
+    return ids
+
+
+class HostPLEEmbedding(nn.Module):
+    """Reuse the host's token history to stage the Qwen4 PLE rows directly."""
+
+    def __init__(
+        self, reference: nn.Module, multipliers: tuple[int, ...], sizes: tuple[int, ...], offsets: tuple[int, ...],
+    ) -> None:
+        super().__init__()
+        self.reference = reference
+        self.multipliers = multipliers
+        self.sizes = sizes
+        self.offsets = offsets
+        embedding = reference.ngram_embedding
+        info = embedding.weights.checkpoint.tensors[embedding.name]
+        size = len(sizes) * info.row_bytes
+        self._pinned = torch.empty(size, dtype=torch.uint8, pin_memory=True)
+        self._device_rows = torch.empty(size, dtype=torch.uint8, device=embedding.weights.device)
+        self._copy_done = torch.cuda.Event()
+        self._copy_pending = False
+
+    def forward(
+        self, ids: torch.Tensor, cache: Any, *, ple_history: list[int] | None = None, **kwargs: Any,
+    ) -> torch.Tensor:
+        if ple_history is None:
+            return self.reference(ids, cache, **kwargs)
+        embedding = self.reference.ngram_embedding
+        rows = ple_row_ids(ple_history, self.reference.eos_token_id, self.multipliers, self.sizes, self.offsets)
+        weights = embedding.weights
+        info = weights.checkpoint.tensors[embedding.name]
+        data = bytearray()
+        for row in rows:
+            with weights.checkpoint.tensor_rows(embedding.name, row, 1) as packed:
+                data.extend(packed)
+        if self._copy_pending and not self._copy_done.query():
+            self._copy_done.synchronize()
+        self._pinned.copy_(torch.frombuffer(data, dtype=torch.uint8))
+        self._device_rows.copy_(self._pinned, non_blocking=True)
+        self._copy_done.record(torch.cuda.current_stream(weights.device))
+        self._copy_pending = True
+        weights.packed_bytes_read += len(data)
+        cache.update_conv_state(ids, self.reference.layer_idx, state_idx=2, conv_kernel_size=len(self.multipliers) - 1)
+        return decode_blocks(self._device_rows, info.type_id).view(1, 1, -1).to(weights.dtype)
 
 
 class ExpertCache:
@@ -209,10 +277,35 @@ class PackedExpertCache:
         )
 
 
+class SingleTokenRouter(nn.Module):
+    """Use an on-device vector projection and routing for one unpadded token."""
+
+    def __init__(self, reference: nn.Module) -> None:
+        super().__init__()
+        self.reference = reference
+
+    def forward(self, hidden_states: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+        from .qwen4_hyper import bf16_hyper_projection
+        from .qwen4_q4k import single_token_topk
+
+        layer = self.reference
+        width = layer.hidden_dim
+        if (self.training or torch.is_grad_enabled() or hidden_states.shape != (1, width)
+                or not hidden_states.is_cuda or hidden_states.dtype != torch.bfloat16
+                or (width & (width - 1)) != 0 or not hidden_states.is_contiguous()
+                or not layer.weight.is_contiguous() or layer.weight.dtype != torch.bfloat16
+                or layer.weight.shape[0] != 256):
+            return layer(hidden_states)
+        logits = bf16_hyper_projection(hidden_states, layer.weight)
+        values, indices = single_token_topk(logits, layer.top_k, normalize=layer.norm_topk_prob)
+        return logits, values, indices
+
+
 class DiskExperts(nn.Module):
     def __init__(
         self, layer: int, weights: GGUFWeights, cache: ExpertCache, gate_up: WeightSpec, down: WeightSpec,
         packed: PackedExpertCache | None = None, *, device_routing: bool = False,
+        activation_bits: ExpertActivation = "bf16",
     ) -> None:
         super().__init__()
         self.layer = layer
@@ -222,6 +315,7 @@ class DiskExperts(nn.Module):
         self.down = down
         self.packed = packed
         self.device_routing = device_routing
+        self.activation_bits = activation_bits
 
     def forward(
         self, hidden_states: torch.Tensor, top_k_index: torch.Tensor, top_k_weights: torch.Tensor,
@@ -238,6 +332,7 @@ class DiskExperts(nn.Module):
                 )
             return packed_expert_forward(
                 hidden_states, self.packed.slab, routing, top_k_weights, self.down.shape[-1],
+                activation_bits=self.activation_bits,
             )
         output = torch.zeros_like(hidden_states)
         for expert in top_k_index.unique().tolist():
@@ -265,6 +360,8 @@ class ReferenceModel:
     prefill_experts: ExpertCache | None = None
     qsa_decode: QSAMode | None = None
     segments: SegmentedDecode | None = None
+    short_segments: SegmentedDecode | None = None
+    host_ple: bool = False
 
     def counters(self) -> dict[str, int]:
         prefill = self.prefill_experts
@@ -282,6 +379,10 @@ def load_reference(
     qsa_decode: QSAMode | None = None, resident_routing: ResidentRouting | None = None,
     q8_shared_experts: bool = False, graph_decode_blocks: bool = False,
     decode_segments: SegmentMode | None = None,
+    expert_activation: ExpertActivation = "bf16", fused_hyper_connection: bool = False,
+    integer_q8_projections: bool = False, short_qsa_graph: bool = False,
+    fused_gdn_conv: bool = False, direct_qsa_index: bool = False,
+    joined_quantized_projections: bool = False, host_ple: bool = False, bf16_hyper_gemv: bool = False,
 ) -> ReferenceModel:
     try:
         from transformers import Qwen4MoeForCausalLM, Qwen4MoeTextConfig
@@ -309,11 +410,25 @@ def load_reference(
         raise ValueError("Q8 projections, QSA Decode and graph blocks require GPU BF16 compute")
     if fused_gdn and (device.type != "cuda" or dtype != torch.bfloat16):
         raise ValueError("fused GDN requires GPU BF16 compute")
+    if fused_gdn_conv and not fused_gdn:
+        raise ValueError("fused convolution requires fused GDN")
+    if direct_qsa_index and qsa_decode is None:
+        raise ValueError("direct QSA index requires indexed QSA Decode")
+    if host_ple and decode_segments is None:
+        raise ValueError("host PLE requires the segmented Decode path")
+    if short_qsa_graph and (decode_segments != "graph" or qsa_decode is None or cfg.indexer_budget < 128):
+        raise ValueError("short QSA graph requires graph Decode segments and indexed QSA with budget ≥128")
     if decode_segments and (resident_routing != "gpu" or not fused_gdn):
         raise ValueError("Decode segments require GPU resident expert routing and fused GDN")
     weights = GGUFWeights(checkpoint, device, dtype)
     budget = expert_mib * 1024**2
     packed_decode = packed_decode or resident_routing is not None
+    if expert_activation != "bf16" or integer_q8_projections:
+        if device.type != "cuda" or not torch.version.hip or (expert_activation != "bf16" and not packed_decode):
+            raise ValueError("Integer activations require ROCm and packed expert weights for MoE")
+        architecture = torch.cuda.get_device_properties(device).gcnArchName.split(":")[0]
+        if architecture != "gfx1151":
+            raise ValueError("Q8 expert activations are verified on gfx1151")
     experts = ExpertCache(0 if packed_decode else budget)
     packed = None
     if packed_decode:
@@ -342,7 +457,7 @@ def load_reference(
         if packed is not None and resident_routing:
             packed.stage_layer(layer, gate.parts + down.parts)
         module.mlp.experts = DiskExperts(
-            layer, weights, experts, gate, down, packed, device_routing=resident_routing == "gpu",
+            layer, weights, experts, gate, down, packed, device_routing=resident_routing == "gpu", activation_bits=expert_activation,
         )
     name, _, _ = ple_weight.rpartition(".")
     parent, _, attr = name.rpartition(".")
@@ -362,13 +477,20 @@ def load_reference(
         shared_q8 = q8_shared_experts and parent.endswith((
             ".shared_expert.gate_proj", ".shared_expert.up_proj", ".shared_expert.down_proj",
         ))
-        if gdn_q8 or head_q8 or qsa_q8 or shared_q8:
+        hyper_q8 = (
+            joined_quantized_projections and fused_hyper_connection
+            and (".attn_hyper_connection." in qualified or ".mlp_hyper_connection." in qualified
+                 or ".hyper_connection_mixer." in qualified)
+            and spec.operation == "identity" and len(spec.shape) == 2
+            and checkpoint.tensors[spec.parts[0].tensor].type_id == 8
+        )
+        if gdn_q8 or head_q8 or qsa_q8 or shared_q8 or hyper_q8:
             from .qwen4_q8 import load_q8_projection
 
             container, _, attr = parent.rpartition(".")
             info = checkpoint.tensors[spec.parts[0].tensor]
             # Keep the QSA Prefill GEMM shape identical to the dense reference.
-            prefill = {"prefill_rows": spec.shape[0]} if qsa_q8 or shared_q8 else {}
+            prefill = {"prefill_rows": spec.shape[0]} if qsa_q8 or shared_q8 or hyper_q8 else {}
             projection = load_q8_projection(spec, info, weights.read_packed, device, **prefill)
             setattr(model.get_submodule(container), attr, projection)
             continue
@@ -382,16 +504,27 @@ def load_reference(
 
         for layer in model.model.layers:
             if hasattr(layer, "linear_attn"):
-                layer.linear_attn = SingleTokenGatedDeltaNet(layer.linear_attn)
+                layer.linear_attn = SingleTokenGatedDeltaNet(
+                    layer.linear_attn, fused_convolution=fused_gdn_conv, join_projections=joined_quantized_projections,
+                )
     if qsa_decode:
         from .qwen4_qsa import SingleTokenQSA
 
         for layer in model.model.layers:
             if hasattr(layer, "self_attn"):
-                layer.self_attn = SingleTokenQSA(layer.self_attn)
+                layer.self_attn = SingleTokenQSA(layer.self_attn, direct_index=direct_qsa_index)
     for qualified, values in plan.ple_buffers.items():
         parent, _, name = qualified.rpartition(".")
         setattr(model.get_submodule(parent), name, torch.tensor(values, dtype=torch.long, device=device))
+    if host_ple:
+        parent = ple_weight.rsplit(".", 2)[0]
+        owner, _, name = parent.rpartition(".")
+        setattr(model.get_submodule(owner), name, HostPLEEmbedding(
+            model.get_submodule(parent),
+            plan.ple_buffers[parent + ".layer_multipliers"],
+            plan.ple_buffers[parent + ".ngram_heads_vocab_sizes"],
+            plan.ple_buffers[parent + ".ngram_heads_offsets"],
+        ))
     model.model.rotary_emb = Qwen4MoeTextRotaryEmbedding(cfg).to(device=device)
     if any(t.device != device for t in (*model.parameters(), *model.buffers())):
         raise RuntimeError("Qwen4 reference model retains uninitialized tensors")
@@ -401,7 +534,26 @@ def load_reference(
 
         for layer in model.model.layers:
             layer.mlp.shared_expert = JoinedSharedExpert(layer.mlp.shared_expert).eval()
+    if integer_q8_projections:
+        from .qwen4_q8 import Q8Projection
+
+        for module in model.modules():
+            if isinstance(module, Q8Projection):
+                module.integer_activations = True
+    if fused_hyper_connection:
+        from .qwen4_hyper import FusedHyperConnection
+
+        for layer in model.model.layers:
+            layer.attn_hyper_connection = FusedHyperConnection(layer.attn_hyper_connection, bf16_gemv=bf16_hyper_gemv).eval()
+            layer.mlp_hyper_connection = FusedHyperConnection(layer.mlp_hyper_connection, bf16_gemv=bf16_hyper_gemv).eval()
+        model.model.hyper_connection_mixer = FusedHyperConnection(
+            model.model.hyper_connection_mixer, bf16_gemv=bf16_hyper_gemv,
+        ).eval()
+    if expert_activation != "bf16":
+        for layer in model.model.layers:
+            layer.mlp.gate = SingleTokenRouter(layer.mlp.gate).eval()
     segments = None
+    short_segments = None
     covered: set[int] = set()
     if decode_segments:
         from .qwen4_graph import SegmentedDecode, recurrent_segments
@@ -409,7 +561,22 @@ def load_reference(
         assert packed is not None
         spans = recurrent_segments(model.model.layers)
         covered = {index for start, stop in spans.items() for index in range(start, stop)}
-        segments = SegmentedDecode(model, packed, spans, replay=decode_segments == "graph")
+        segments = SegmentedDecode(
+            model, packed, spans, replay=decode_segments == "graph", fused_residuals=fused_hyper_connection,
+        )
+    if short_qsa_graph:
+        from .qwen4_graph import ShortQSAWorkspace
+
+        assert packed is not None
+        qsa_layers = tuple(i for i, layer in enumerate(model.model.layers) if hasattr(layer, "self_attn"))
+        if not qsa_layers or any(model.model.layers[i].ple is not None for i in qsa_layers):
+            raise ValueError("short QSA graph requires separate PLE and QSA layers")
+        spans = recurrent_segments(model.model.layers, include_qsa=True)
+        covered.update(index for start, stop in spans.items() for index in range(start, stop))
+        short_segments = SegmentedDecode(
+            model, packed, spans, replay=True, short=ShortQSAWorkspace(qsa_layers, capacity=128),
+            fused_residuals=fused_hyper_connection,
+        )
     if graph_decode_blocks:
         from .qwen4_graph import DecodeBlockGraph
 
@@ -428,7 +595,7 @@ def load_reference(
     if type(eos) is not int or not 0 <= eos < cfg.vocab_size:
         raise ValueError("Qwen4 GGUF has an invalid end-of-generation token")
     return ReferenceModel(
-        model.eval(), weights, packed or experts, frozenset({eos}), experts if packed else None, qsa_decode, segments,
+        model.eval(), weights, packed or experts, frozenset({eos}), experts if packed else None, qsa_decode, segments, short_segments, host_ple,
     )
 
 
@@ -458,13 +625,21 @@ def generate(
     timestamps: list[int] = []
     finish = "length"
     qsa_args = {"qsa_unpadded": True} if model.qsa_decode else {}
+    segments = model.segments
+    if model.short_segments is not None and len(tokens) + limit <= model.short_segments.short.capacity:
+        segments = model.short_segments
+    history = list(tokens) if model.host_ple else None
     for step in range(limit):
         if replay is not None and step:
             ids = replay[step - 1]
-        if step and model.segments is not None:
+        if step and segments is not None:
             if step == 1:
-                model.segments.begin_request(cache)
-            logits = model.segments.step(ids, cache, len(tokens) + step - 1, qsa_unpadded=model.qsa_decode is not None)
+                segments.begin_request(cache)
+            if history is not None:
+                history.append(replay_ids[step - 1] if replay_ids is not None else output[-1])
+            logits = segments.step(
+                ids, cache, len(tokens) + step - 1, qsa_unpadded=model.qsa_decode is not None, ple_history=history,
+            )
         else:
             result = model.model(input_ids=ids, cache=cache, use_cache=True, logits_to_keep=1, **qsa_args)
             cache = getattr(result, "cache", None)
@@ -511,6 +686,15 @@ def main() -> int:
     parser.add_argument("--q8-shared-experts", action="store_true")
     parser.add_argument("--graph-decode-blocks", action="store_true")
     parser.add_argument("--decode-segments", choices=("eager", "graph"))
+    parser.add_argument("--expert-activation", choices=("bf16", "gate-up", "all"), default="bf16")
+    parser.add_argument("--fused-hyper-connection", action="store_true")
+    parser.add_argument("--integer-q8-projections", action="store_true")
+    parser.add_argument("--short-qsa-graph", action="store_true")
+    parser.add_argument("--fused-gdn-conv", action="store_true")
+    parser.add_argument("--direct-qsa-index", action="store_true")
+    parser.add_argument("--joined-quantized-projections", action="store_true")
+    parser.add_argument("--host-ple", action="store_true")
+    parser.add_argument("--bf16-hyper-gemv", action="store_true")
     args = parser.parse_args()
     try:
         if args.rounds < 1:
@@ -527,7 +711,11 @@ def main() -> int:
                 packed_decode=args.packed_expert_decode, q8_projections=args.q8_projections,
                 fused_gdn=args.fused_gdn_decode, qsa_decode=args.qsa_decode, resident_routing=args.resident_expert_routing,
                 q8_shared_experts=args.q8_shared_experts, graph_decode_blocks=args.graph_decode_blocks,
-                decode_segments=args.decode_segments,
+                decode_segments=args.decode_segments, expert_activation=args.expert_activation,
+                fused_hyper_connection=args.fused_hyper_connection, integer_q8_projections=args.integer_q8_projections,
+                short_qsa_graph=args.short_qsa_graph, fused_gdn_conv=args.fused_gdn_conv,
+                direct_qsa_index=args.direct_qsa_index, joined_quantized_projections=args.joined_quantized_projections,
+                host_ple=args.host_ple, bf16_hyper_gemv=args.bf16_hyper_gemv,
             )
             if device.type == "cuda":
                 torch.cuda.synchronize(device)
@@ -540,8 +728,15 @@ def main() -> int:
                 "fused_gdn_decode": args.fused_gdn_decode, "qsa_decode": args.qsa_decode,
                 "resident_expert_routing": args.resident_expert_routing,
                 "q8_shared_experts": args.q8_shared_experts, "graph_decode_blocks": args.graph_decode_blocks,
-                "decode_segments": args.decode_segments,
+                "decode_segments": args.decode_segments, "expert_activation": args.expert_activation,
                 "segment_graph_replays": model.segments.replays if model.segments else 0,
+                "fused_hyper_connection": args.fused_hyper_connection,
+                "integer_q8_projections": args.integer_q8_projections,
+                "short_qsa_graph_replays": model.short_segments.replays if model.short_segments else 0,
+                "fused_gdn_conv": args.fused_gdn_conv, "direct_qsa_index": args.direct_qsa_index,
+                "joined_quantized_projections": args.joined_quantized_projections,
+                "host_ple": args.host_ple,
+                "bf16_hyper_gemv": args.bf16_hyper_gemv,
                 **model.counters(),
                 "expert_cache_bytes": model.experts.bytes,
             }, indent=2))

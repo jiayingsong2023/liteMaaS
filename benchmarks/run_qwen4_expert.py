@@ -50,7 +50,17 @@ def main() -> None:
         difference = actual.float() - expected.float()
         result["max_absolute_error"] = difference.abs().max().item()
         result["rmse"] = difference.square().mean().sqrt().item()
-        for module, name in ((baseline, "torch"), (packed, "packed")):
+        variants = [(baseline, "torch"), (packed, "packed")]
+        if torch.cuda.get_device_properties(device).gcnArchName.split(":")[0] == "gfx1151":
+            for mode in ("gate-up", "all"):
+                module = DiskExperts(0, weights, ExpertCache(0), gate, down, slots, activation_bits=mode)
+                difference = module(x, ids, scores).float() - actual.float()
+                result[mode + "_error"] = {
+                    "max_absolute": difference.abs().max().item(),
+                    "rmse": difference.square().mean().sqrt().item(),
+                }
+                variants.append((module, mode))
+        for module, name in variants:
             for _ in range(10):
                 module(x, ids, scores)
             torch.cuda.synchronize()

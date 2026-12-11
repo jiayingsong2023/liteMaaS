@@ -431,3 +431,56 @@ In a separate ROCm trace of one warmed short-context step, direct host kernel la
 A fixed-token replay check reused the same eleven graphs across five successive requests with prompt lengths 1, 32, 6, 1,024 and 1. All eight predictions per request and all phase counters matched the reference route on the same loaded weights. The locked suite passed 194 tests, with one Qwen4 overlay test skipped. That test passed with the overlay loaded.
 
 [Raw Decode trials and ROCm traces](../benchmarks/results/2026-12-11/qwen4-segment-decode/) · [Cross-request fixed-token replay](../benchmarks/results/2026-12-11/qwen4-segment-decode/mixed-request-parity.json)
+
+### Qwen4 integer Decode and static QSA
+
+The tested gfx1151 uses an aligned four-lane integer dot product with unsigned Q4_K codes and signed Q8 activation bytes. The kernel accounts for the Q4_K group minimum in the accumulator. Gate/up quantizes the input once for all eight selected experts. Optional down quantizes the activated vector once per expert. The 32-value quantization groups use symmetric rounding with a scale per group. The Q8_0 projection path applies signed dot products to the resident Q8 weight bytes and Q8 activation bytes. All of these paths are opt-in.
+
+On the fixed real layer-0 input, the median packed-expert forward was 345.6 µs with BF16 activation, 257.7 µs with integer gate/up, and 218.0 µs with both integer projections. Timings include activation quantization and GPU completion. Integer gate/up differed from the packed BF16 output by 0.00417 RMSE and 0.0234375 maximum absolute error. Integer gate/up/down differed by 0.00563 RMSE and 0.0390625 maximum absolute error. Unit tests compare integer dot products with a dequantized reference, including half-step rounding and zero input.
+
+The combined path also fuses Hyper-Connection normalization and mixing, joins GDN QKV and Z, uses packed GGUF Q8 projections where supported, fuses GDN convolution with its in-place history update, and uses direct physical-index translation for unpadded QSA. PLE computes the signed hash on the host from the known token history and stages the same GGUF rows on demand.
+
+When the complete input plus output budget is at most 128 tokens, the optional short QSA graph uses fixed KV storage seeded once from the request's Prefill cache. A device position controls which rows may participate in attention. The complete request fits below the index pruning budget and its cache is private to generation. GDN and QSA share two replay segments, with PLE outside. Longer requests use the dynamic QSA path.
+
+The final Q8_0 kernel sums the eight integer dot products in each 32-value group before applying both quantization scales for the large GDN and vocabulary shapes. On synthetic inputs with the same widths and row counts as the model, the median synchronized GEMV moved from 318 to 251 µs for 12,288 × 2,048 and from 222 to 137 µs for 2,048 × 4,096. The selected variants used 26 and 35 VGPRs per thread as reported by Triton. A separate tiling candidate changed the fifth greedy prediction at 4,088 input tokens and was discarded.
+
+The following trials use the same Qwen4 Q4_K_M shards and Radeon 8060S as the continuous-segment tests. The native runner and llama.cpp b12973 on Vulkan used greedy batch-one generation and a 4,096-token context limit. MTP and llama.cpp prompt-cache reuse were disabled. Each runner did one warmup request. Throughput excludes time to first token. The short workload generated 24 tokens per trial and the long workload generated eight. VRAM is the sampled whole-device peak. The native measurement includes copying the greedy token ID to the host, while llama.cpp throughput comes from server timings.
+
+| Mode | 32-token Decode | Short P95 | Short peak | 4,088-token Decode | Long P95 | Long peak |
+|---|---:|---:|---:|---:|---:|---:|
+| Native recurrent graphs with BF16 expert activations | 13.73–13.86 tok/s | 73.19–74.98 ms | 25.07 GiB | 12.39 tok/s | 81.47 ms | 28.32 GiB |
+| Native early integer rounding and grouped Q8 | 22.16–22.56 tok/s | 45.72–46.66 ms | 24.48 GiB | 20.01 tok/s | 52.30 ms | 28.53 GiB |
+| Native exact half-step rounding and grouped Q8 | 21.97–23.54 tok/s | 44.92–46.56 ms | 24.48 GiB | 20.31 tok/s | 51.47 ms | 28.52 GiB |
+| llama.cpp Vulkan | 43.65–44.96 tok/s | | 21.96 GiB | 39.45 tok/s | | 21.90 GiB |
+
+The early grouped run produced the same greedy token IDs as both controls at both lengths. A dequantized reference test then identified an activation whose magnitude rounded down at a half step with the reciprocal approximation. The revised encoder uses the normalized magnitude, applies round-to-nearest with ties away from zero, and passes the check at 512, 2,048 and 4,096 channels. With exact half-step rounding, the short prompt still matched both baselines and the long prompt's fifth output changed from token 100 to token 17317. Eight mixed requests also check fixed-token replay and phase counters with graph reuse. Their request budgets include both 128 and 129 tokens.
+
+In a separate instrumented Decode step at 4,088 prompt tokens, the combined kernels before grouped Q8 tiling accumulated about 42.15 ms of GPU execution with eager segment dispatch. Q8 GEMVs accounted for 16.29 ms, rocBLAS GEMMs for 9.59 ms and integer Q4_K expert GEMVs for 4.50 ms. These are aggregated kernel durations for an instrumented configuration. Full ROCm kernel tracing crashed during optimized graph replay on this machine. The lighter HIP API trace completed and recorded 115 direct kernel submissions and six graph launches for one short step. The throughput table uses uninstrumented runs.
+
+#### Paired Q4 expert reads and same-session Vulkan comparison
+
+The Q4_K GEMV now loads each packed word once and uses its low and high nibbles in two dot products. It applies each 32-value scale and minimum after reducing the integer products. The down path fuses SwiGLU with activation quantization and preserves the BF16 intermediate roundings. The combined runner also fuses the GDN gate projections and Hyper-Connection residual additions, and uses a single-vector router projection. An in-place GDN state experiment and a fused Hyper-Connection up-projection experiment were reverted. Their runs remain available in the raw results.
+
+In the Q4 synthetic kernel comparison with the same dimensions and eight experts, the 1,024 × 2,048 expert gate/up matrix went from 163 to 112 µs and the 2,048 × 512 down matrix went from 114 to 75 µs. The paired kernels reported 49 and 26 VGPRs per thread. The end-to-end paired Q4 runs reached 19.34–19.81 tok/s at 32 input tokens and 17.80 tok/s at 4,088 input tokens. The preceding configuration in the same session reached 17.78–19.58 and 15.98 tok/s, respectively.
+
+A separate llama.cpp b12973 Vulkan trace used a 32-token prompt and 12 output tokens. The median per-Decode aggregate was 20.90 ms across 22 single-token trace groups. The two large GDN Q8 projection families accounted for 4.00 and 1.74 ms of median aggregate device time. In the native eager trace before paired Q4, those families accounted for 4.72 and 3.10 ms across one step, and the expert GEMVs for 9.81 ms. Operator timing counts and durations include profiler effects. The uninstrumented rerun of llama.cpp recorded 44.05–44.19 tok/s short and 36.12 tok/s long.
+
+With Torch Top-k, the combined Decode path measured 20.35–20.52 tok/s short with 50.23–50.87 ms P95, and 17.55 tok/s long with 61.36 ms P95. Device peaks were 24.79 and 28.81 GiB, respectively. Three additional long trials measured 17.35–17.49 tok/s and 59.90–62.35 ms P95. A standalone microbenchmark on real weights measured 416.8 µs with BF16 activations, 257.2 µs with integer gate/up and 157.5 µs after also enabling the integer down path with fused SwiGLU.
+
+An eager HIP trace at 32 prompt tokens after pairing the Q4 reads and fusing the GDN gates recorded 2,740 GPU dispatches totaling 46.66 ms. Q4 expert projections took 6.20 ms, the two large GDN Q8 projection families took 4.92 and 3.13 ms, and the Q8 vocabulary projection took 2.88 ms. This trace used Torch Top-k and direct dispatch instead of replay. It measures operator costs under tracing, and the throughput measurements below use uninstrumented graph replay.
+
+Re-running the earlier native BF16 expert path in the same session measured 10.19–10.47 tok/s short and 8.69 tok/s long. Earlier native trials were faster in absolute terms, including a 23.54 tok/s short trial and a 20.31 tok/s long trial with a different rounding result. Use the same-session controls for the speedup comparison.
+
+For single-token routing with 256 experts, a single Triton kernel now performs FP32 softmax, Top-k selection and optional renormalization. Tied probabilities are ordered by expert ID. The kernel matched the selected expert sets and BF16 scores of the Torch control across 4,096 synthetic rows. Its event microbenchmark measured 16.1 µs compared with 95.3 µs for the unfused Torch operations, and Triton reported 34 VGPRs.
+
+With fused Top-k, the eager HIP trace recorded 2,500 dispatches totaling 44.77 ms. The 40 Top-k launches totaled 0.26 ms. The expert GEMVs, the two large GDN Q8 projection families and the Q8 vocabulary projection still contributed 5.39, 4.84, 3.08 and 2.96 ms, respectively.
+
+| Same-session mode | 32-token Decode | Short P95 | 4,088-token Decode | Long P95 |
+|---|---:|---:|---:|---:|
+| Native BF16 expert control | 10.19–10.47 tok/s | 99.48–100.93 ms | 8.69 tok/s | 118.65 ms |
+| Native combined path with fused Top-k | 21.50–21.80 tok/s | 46.74–48.59 ms | 18.57 tok/s | 55.57 ms |
+| llama.cpp Vulkan | 44.05–44.19 tok/s | | 36.12 tok/s | |
+
+The fused Top-k configuration reached 49% and 51% of llama.cpp throughput with 24.81 and 28.86 GiB of peak device memory. It matched the greedy token IDs on both fixed prompts and all timed Decode trials had zero routed-expert cache misses. On eight additional mixed-length requests, fixed-token replay reproduced the same-weight, same-precision eager predictions and phase counters. The locked suite passed 208 tests and skipped two overlay-dependent cases, which passed separately with the overlay loaded.
+
+[Raw native trials and traces](../benchmarks/results/2026-12-11/qwen4-int8-decode/) · [Cross-request replay](../benchmarks/results/2026-12-11/qwen4-int8-decode/mixed-request-parity-topk.json) · [Same-model Vulkan profile](../benchmarks/results/2026-12-11/qwen4-int8-decode/profile-llama-vulkan-32.json)

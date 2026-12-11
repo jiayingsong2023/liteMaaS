@@ -75,9 +75,37 @@ def resident_routing(expert_ids: torch.Tensor, layer_base: int) -> torch.Tensor:
     return result
 
 
+@triton.jit
+def _router_topk(Logits, Scores, Indices, EXPERTS: tl.constexpr, TOP: tl.constexpr, NORMALIZE: tl.constexpr):
+    # One CTA loads the whole expert row, then sorts [FP32 probability | expert key].
+    expert = tl.arange(0, EXPERTS)
+    logits = tl.load(Logits + expert).to(tl.float32)
+    exp = tl.exp(logits - tl.max(logits, 0))
+    probs = exp / tl.sum(exp, 0)
+    bits = probs.to(tl.uint32, bitcast=True).to(tl.uint64)
+    # For equal probabilities, select the lowest expert IDs at the cutoff.
+    key = (bits << 32) | (EXPERTS - expert).to(tl.uint64)
+    ordered = tl.sort(key, descending=True)
+    selected = (ordered >> 32).to(tl.uint32).to(tl.float32, bitcast=True)
+    if NORMALIZE:
+        selected /= tl.sum(tl.where(expert < TOP, selected, 0.0), 0)
+    index = EXPERTS - (ordered & 0xffffffff).to(tl.int32)
+    tl.store(Scores + expert, selected, expert < TOP)
+    tl.store(Indices + expert, index, expert < TOP)
+
+
+def single_token_topk(
+    logits: torch.Tensor, top: int, *, normalize: bool,
+) -> tuple[torch.Tensor, torch.Tensor]:
+    scores = logits.new_empty((1, top))
+    indices = torch.empty((1, top), dtype=torch.long, device=logits.device)
+    _router_topk[(1,)](logits, scores, indices, logits.shape[-1], top, normalize, num_warps=4)
+    return scores, indices
+
+
 def packed_expert_forward(
     hidden: torch.Tensor, slab: torch.Tensor, routing: torch.Tensor, scores: torch.Tensor,
-    intermediate: int,
+    intermediate: int, *, activation_bits: str = "bf16",
 ) -> torch.Tensor:
     """Evaluate one token using packed slots and the score positions in routing[1]."""
     width = hidden.shape[-1]
@@ -86,17 +114,25 @@ def packed_expert_forward(
     values = hidden.new_empty((routes, width))
     factors = slab.view(torch.float16)
     rows = 1
-    _matvec[(triton.cdiv(2 * intermediate, rows), routes)](
-        slab, factors, routing, hidden, projections, slab.shape[1], 0, width, 2 * intermediate,
-        rows, 256, True, num_warps=2, enable_fp_fusion=False,
-    )
-    gate, up = projections.chunk(2, dim=-1)
-    activated = F.silu(gate) * up
+    if activation_bits == "bf16":
+        _matvec[(triton.cdiv(2 * intermediate, rows), routes)](
+            slab, factors, routing, hidden, projections, slab.shape[1], 0, width, 2 * intermediate,
+            rows, 256, True, num_warps=2, enable_fp_fusion=False,
+        )
+    else:
+        from .qwen4_int8 import integer_projection
+
+        integer_projection(hidden, slab, routing, projections)
     down_offset = 2 * intermediate * (width // 256 * 144)
-    _matvec[(triton.cdiv(width, rows), routes)](
-        slab, factors, routing, activated, values, slab.shape[1], down_offset, intermediate, width,
-        rows, min(intermediate, 512), False, num_warps=2, enable_fp_fusion=False,
-    )
+    if activation_bits == "all":
+        integer_projection(projections, slab, routing, values, offset=down_offset, shared=False, fused_swiglu=True)
+    else:
+        gate, up = projections.chunk(2, dim=-1)
+        activated = F.silu(gate) * up
+        _matvec[(triton.cdiv(width, rows), routes)](
+            slab, factors, routing, activated, values, slab.shape[1], down_offset, intermediate, width,
+            rows, min(intermediate, 512), False, num_warps=2, enable_fp_fusion=False,
+        )
     output = torch.empty_like(hidden)
     _combine[(triton.cdiv(width, 256),)](values, routing, scores, output, width, routes, 256)
     return output

@@ -342,3 +342,204 @@ def test_segment_replay_restores_capture_state_and_rebinds_new_requests() -> Non
     assert other.layers[1] is fixed
     assert segment.replay(x).tolist() == [62, 62]
     assert fixed.cumulative_length_linear.item() == 6
+
+
+@pytest.mark.skipif(not torch.cuda.is_available() or not torch.version.hip, reason="requires ROCm")
+def test_integer_expert_matches_dequantized_int8_reference() -> None:
+    from mini_pd_engine.gguf_quant import decode_blocks
+    from mini_pd_engine.qwen4_int8 import integer_projection
+
+    if torch.cuda.get_device_properties(0).gcnArchName.split(":")[0] != "gfx1151":
+        pytest.skip("requires gfx1151 integer dot product")
+    torch.manual_seed(981)
+    x = torch.randn((1, 512), device="cuda", dtype=torch.bfloat16)
+    grouped = x.float().reshape(-1, 32)
+    maximum = grouped.abs().amax(-1, keepdim=True)
+    quantized_x = ((grouped.abs() * 127 / maximum + 0.5).floor() * grouped.sign() * (maximum / 127)).reshape(-1)
+    packed = torch.randint(256, (2, 12, 2, 144), dtype=torch.uint8, device="cuda")
+    packed[..., :4] = torch.tensor([0, 35, 0, 32], dtype=torch.uint8, device="cuda")
+    routing = torch.tensor([[1, 0], [0, 1]], dtype=torch.int32, device="cuda")
+    output = torch.empty((2, 12), device="cuda")
+    integer_projection(x, packed.flatten(1), routing, output)
+    expected = torch.stack([
+        decode_blocks(packed[i], 12).reshape(12, 512) @ quantized_x for i in (1, 0)
+    ])
+    torch.testing.assert_close(output, expected, atol=0.0002, rtol=0.00004)
+
+    projections = torch.randn((2, 1024), device="cuda", dtype=x.dtype)
+    gate, up = projections.chunk(2, dim=-1)
+    activated = (torch.nn.functional.silu(gate) * up).float().reshape(2, -1, 32)
+    maximum = activated.abs().amax(-1, keepdim=True)
+    quantized = (activated.abs() * 127 / maximum + 0.5).floor() * activated.sign() * (maximum / 127)
+    integer_projection(projections, packed.flatten(1), routing, output, shared=False, fused_swiglu=True)
+    expected = torch.stack([
+        decode_blocks(packed[i], 12).reshape(12, 512) @ quantized[j].flatten() for j, i in enumerate((1, 0))
+    ])
+    torch.testing.assert_close(output, expected, atol=0.0002, rtol=0.00004)
+
+
+@pytest.mark.skipif(not torch.cuda.is_available() or not torch.version.hip, reason="requires ROCm")
+@pytest.mark.parametrize(("rows", "width"), [(7, 512), (8193, 2048), (2048, 4096)])
+def test_integer_q8_projection_matches_dequantized_int8_reference(rows: int, width: int) -> None:
+    from mini_pd_engine.qwen4_int8 import integer_q8_projection
+
+    if torch.cuda.get_device_properties(0).gcnArchName.split(":")[0] != "gfx1151":
+        pytest.skip("requires gfx1151 integer dot product")
+    torch.manual_seed(981)
+    x = torch.randn((1, width), device="cuda", dtype=torch.bfloat16)
+    grouped = x.float().reshape(-1, 32)
+    maximum = grouped.abs().amax(-1, keepdim=True)
+    quantized_x = ((grouped.abs() * 127 / maximum + 0.5).floor() * grouped.sign() * (maximum / 127)).reshape(-1)
+    codes = torch.randint(-127, 128, (rows, width), dtype=torch.int8, device="cuda")
+    factors = torch.rand((rows, width // 32), device="cuda").half() / 127
+    output = torch.empty(rows, device="cuda")
+    integer_q8_projection(x, codes, factors, output)
+    dense = (codes.float().reshape(rows, width // 32, 32) * factors.float()[..., None]).reshape(rows, width)
+    torch.testing.assert_close(output, dense @ quantized_x, atol=0.0001, rtol=0.00004)
+    integer_q8_projection(torch.zeros_like(x), codes, factors, output)
+    assert output.count_nonzero().item() == 0
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="requires a visible GPU")
+@pytest.mark.parametrize("gemv", [False, True])
+def test_fused_hyper_connection_preserves_branch_gates_and_prefill(gemv: bool) -> None:
+    from mini_pd_engine.qwen4_hyper import FusedHyperConnection
+
+    class Hyper(nn.Module):
+        def __init__(self) -> None:
+            super().__init__()
+            self.hc_count, self.hidden_size = 4, 128
+            self.hc_norm = nn.Module()
+            self.hc_norm.eps = 1e-6
+            self.hc_norm.weight = nn.Parameter(torch.randn(512) * 0.1)
+            self.input_mix_weight_down = nn.Linear(512, 32, bias=False)
+            self.input_mix_weight_up = nn.Linear(32, 512, bias=False)
+            self.block_inject_weight = nn.Linear(512, 4, bias=False)
+
+        def forward(self, x: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+            xf = x.float().unflatten(-1, (4, 128))
+            normalized = xf * torch.rsqrt(xf.square().mean(-1, keepdim=True) + self.hc_norm.eps)
+            norm = (normalized.flatten(-2) * (1 + self.hc_norm.weight.float())).to(x.dtype)
+            rank = torch.nn.functional.silu(self.input_mix_weight_down(norm) / 4)
+            mix = self.input_mix_weight_up(rank).sigmoid()
+            out = (mix * norm).unflatten(-1, (4, 128)).mean(-2)
+            return out, x, 2 * (self.block_inject_weight(norm) / 4).sigmoid()
+
+    reference = Hyper().to(device="cuda", dtype=torch.bfloat16)
+    fused = FusedHyperConnection(reference, bf16_gemv=gemv)
+    for length in (1, 3):
+        hidden = torch.randn((1, length, 512), device="cuda", dtype=torch.bfloat16)
+        expected = reference(hidden)
+        actual = fused(hidden)
+        assert actual[1] is hidden
+        torch.testing.assert_close(actual, expected, atol=0.005, rtol=0.012)
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="requires a visible GPU")
+@pytest.mark.parametrize("normalize", [False, True])
+@torch.inference_mode()
+def test_single_token_router_preserves_selection_and_scores(normalize: bool) -> None:
+    from mini_pd_engine.qwen4 import SingleTokenRouter
+
+    class Router(nn.Module):
+        def __init__(self) -> None:
+            super().__init__()
+            self.hidden_dim = 2048
+            self.top_k = 8
+            self.norm_topk_prob = normalize
+            self.weight = nn.Parameter(torch.randn((256, 2048)) / 32)
+
+        def forward(self, hidden: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+            logits = torch.nn.functional.linear(hidden, self.weight)
+            values, indices = logits.softmax(-1, dtype=torch.float32).topk(self.top_k, dim=-1)
+            if self.norm_topk_prob:
+                values /= values.sum(-1, keepdim=True)
+            return logits, values.to(logits.dtype), indices
+
+    torch.manual_seed(12)
+    reference = Router().to(device="cuda", dtype=torch.bfloat16).eval()
+    optimized = SingleTokenRouter(reference).eval()
+    for length in (1, 3):
+        hidden = torch.randn((length, 2048), device="cuda", dtype=torch.bfloat16)
+        logits, scores, ids = optimized(hidden)
+        expected_logits, expected_scores, expected_ids = reference(hidden)
+        torch.testing.assert_close(logits, expected_logits, atol=0.001, rtol=0.008)
+        actual_sorted = ids.sort(dim=-1)
+        expected_sorted = expected_ids.sort(dim=-1)
+        torch.testing.assert_close(
+            scores.gather(-1, actual_sorted.indices), expected_scores.gather(-1, expected_sorted.indices),
+            atol=0.001, rtol=0.008,
+        )
+        torch.testing.assert_close(actual_sorted.values, expected_sorted.values, atol=0, rtol=0)
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="Triton requires a GPU")
+def test_single_token_router_breaks_cutoff_ties_by_expert_id() -> None:
+    from mini_pd_engine.qwen4_q4k import single_token_topk
+
+    logits = torch.zeros((1, 256), device="cuda", dtype=torch.bfloat16)
+    scores, ids = single_token_topk(logits, 8, normalize=True)
+    assert ids.flatten().tolist() == list(range(8))
+    torch.testing.assert_close(scores, torch.full_like(scores, 1 / 8), atol=0, rtol=0)
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="requires a visible GPU")
+def test_residual_injection_preserves_bfloat16_rounding() -> None:
+    from mini_pd_engine.qwen4_hyper import inject_residual
+
+    block = torch.randn((1, 1, 409), device="cuda", dtype=torch.bfloat16)
+    residual = torch.randn((1, 1, 1636), device="cuda", dtype=torch.bfloat16)
+    weights = torch.rand((1, 1, 4), device="cuda", dtype=torch.bfloat16)
+    expected = residual + (block.unsqueeze(-2) * weights.unsqueeze(-1)).flatten(-2)
+    torch.testing.assert_close(inject_residual(block, residual, weights), expected, atol=0, rtol=0)
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="requires a visible GPU")
+def test_fused_gdn_gates_match_linear_projections() -> None:
+    from mini_pd_engine.qwen4_gdn import decode_gates
+
+    hidden = torch.randn((1, 1, 2048), device="cuda", dtype=torch.bfloat16)
+    alpha, beta = (torch.randn((32, 2048), device="cuda", dtype=hidden.dtype) / 32 for _ in range(2))
+    bias = torch.randn((32,), device="cuda", dtype=hidden.dtype)
+    decay = torch.linspace(-2, 2, 32, device="cuda")
+    g, b = decode_gates(hidden, alpha, beta, bias, decay)
+    ref_g = -decay.exp() * torch.nn.functional.softplus(torch.nn.functional.linear(hidden, alpha).float() + bias)
+    ref_b = torch.nn.functional.linear(hidden, beta).sigmoid()
+    torch.testing.assert_close(g, ref_g, atol=0.001, rtol=0.005)
+    torch.testing.assert_close(b, ref_b, atol=0.001, rtol=0.005)
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="requires a visible GPU")
+def test_fused_gdn_convolution_advances_state_with_reference_math() -> None:
+    from mini_pd_engine.qwen4_gdn import decode_convolution
+
+    channels = 131
+    x = torch.randn((1, channels, 1), device="cuda", dtype=torch.bfloat16)
+    state = torch.randn((1, channels, 4), device="cuda", dtype=torch.bfloat16)
+    weight = torch.randn((channels, 1, 4), device="cuda", dtype=torch.bfloat16)
+    ref = state.clone()
+    for _ in range(4):
+        ref = torch.cat((ref[..., 1:], x), dim=-1)
+        expected = torch.nn.functional.silu(torch.nn.functional.conv1d(ref, weight, groups=channels))
+        output = decode_convolution(x, state, weight)
+        torch.testing.assert_close(state, ref, atol=0, rtol=0)
+        torch.testing.assert_close(output, expected, atol=0.003, rtol=0.012)
+        x = -x
+
+
+def test_host_ple_hash_preserves_signed_remainder_and_eos() -> None:
+    from mini_pd_engine.qwen4 import ple_row_ids
+
+    eos = 9
+    sizes = (31, 37, 41, 43)
+    offsets = (0, 31, 68, 109)
+    multipliers = ((1 << 61) + 43, (1 << 60) + 211, (1 << 62) + 5)
+    for history, shifted in (([7], [7, 9, 9]), ([3, 9, 5], [5, 9, 9]),
+                             ([9, 4, 5, 7], [7, 5, 4]), ([2, 5, 9], [9, 5, 2])):
+        mixed = torch.tensor(shifted[0], dtype=torch.long) * multipliers[0]
+        expected = []
+        for position in (1, 2):
+            mixed = mixed ^ (torch.tensor(shifted[position], dtype=torch.long) * multipliers[position])
+            expected.extend(int(mixed.remainder(sizes[i])) + offsets[i]
+                            for i in range(2 * (position - 1), 2 * position))
+        assert ple_row_ids(history, eos, multipliers, sizes, offsets) == expected

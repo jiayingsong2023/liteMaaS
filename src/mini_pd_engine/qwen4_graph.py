@@ -44,13 +44,15 @@ class DecodeBlockGraph(nn.Module):
         return self.output
 
 
-def recurrent_segments(layers: nn.ModuleList) -> dict[int, int]:
+def recurrent_segments(layers: nn.ModuleList, *, include_qsa: bool = False) -> dict[int, int]:
     """Map the beginning of each contiguous recurrent span to its exclusive end."""
     spans = {}
     start = 0
     while start < len(layers):
         stop = start
-        while stop < len(layers) and layers[stop].ple is None and hasattr(layers[stop], "linear_attn"):
+        while stop < len(layers) and layers[stop].ple is None and (
+            include_qsa or hasattr(layers[stop], "linear_attn")
+        ):
             stop += 1
         if stop > start:
             spans[start] = stop
@@ -68,10 +70,10 @@ class RecurrentSegmentGraph:
     def __init__(
         self, x: torch.Tensor, cache: Any, start: int, stop: int,
         execute: Callable[[torch.Tensor], torch.Tensor], experts: "PackedExpertCache",
+        *, static_kv_layers: frozenset[int] = frozenset(),
     ) -> None:
-        self.start = start
-        self.layers = tuple(cache.layers[start:stop])
-        states = tuple(state for layer in self.layers for state in _state_tensors(layer))
+        self.layers = tuple((i, cache.layers[i]) for i in range(start, stop) if i not in static_kv_layers)
+        states = tuple(state for _, layer in self.layers for state in _state_tensors(layer))
         snapshots = tuple(state.clone() for state in states)
         hits = experts.hits
         self.input = torch.zeros_like(x)
@@ -93,7 +95,7 @@ class RecurrentSegmentGraph:
             experts.hits = hits
 
     def bind(self, cache: Any) -> None:
-        for index, fixed in enumerate(self.layers, self.start):
+        for index, fixed in self.layers:
             incoming = cache.layers[index]
             if incoming is not fixed:
                 for target, source in zip(_state_tensors(fixed), _state_tensors(incoming), strict=True):
@@ -106,44 +108,113 @@ class RecurrentSegmentGraph:
         return self.output
 
 
+class ShortQSAWorkspace:
+    """Fixed-size KV for a request that finishes before any QSA pruning."""
+
+    def __init__(self, layers: tuple[int, ...], capacity: int) -> None:
+        self.layers = layers
+        self.capacity = capacity
+        self.kv: dict[int, tuple[torch.Tensor, torch.Tensor]] = {}
+        self.position: torch.Tensor | None = None
+
+    def begin_request(self, cache: Any) -> None:
+        for index in self.layers:
+            layer = cache.layers[index]
+            if index not in self.kv:
+                self.kv[index] = tuple(
+                    x.new_empty((*x.shape[:-2], self.capacity, x.shape[-1])) for x in (layer.keys, layer.values)
+                )
+            k, v = self.kv[index]
+            k[..., :layer.keys.shape[-2], :].copy_(layer.keys)
+            v[..., :layer.values.shape[-2], :].copy_(layer.values)
+        if self.position is None:
+            self.position = torch.zeros(1, dtype=torch.long, device=cache.layers[self.layers[0]].keys.device)
+
+    def workspace(self, index: int) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+        assert self.position is not None
+        return *self.kv[index], self.position
+
+
 class SegmentedDecode:
     """Batch-one unpadded Decode. Prefill and each QSA/PLE layer use the reference calls."""
 
     def __init__(
         self, model: nn.Module, experts: "PackedExpertCache", spans: dict[int, int], *, replay: bool,
+        short: ShortQSAWorkspace | None = None, fused_residuals: bool = False,
     ) -> None:
         self.model = model
         self.experts = experts
         self.spans = spans
         self.replay = replay
+        self.short = short
+        self.fused_residuals = fused_residuals
         self.graphs: dict[int, RecurrentSegmentGraph] = {}
         self.replays = 0
 
     def begin_request(self, cache: Any) -> None:
+        if self.short is not None:
+            self.short.begin_request(cache)
         for graph in self.graphs.values():
             graph.bind(cache)
 
     def _span(self, x: torch.Tensor, cache: Any, start: int, stop: int) -> torch.Tensor:
+        body = self.model.model
+        rotary = None
+        if self.short is not None and any(start <= i < stop for i in self.short.layers):
+            assert self.short.position is not None
+            rotary = body.rotary_emb(x, self.short.position.view(1, 1, 1).expand(3, 1, 1))
         for index in range(start, stop):
-            x = self.model.model.layers[index](x, position_embeddings=None, cache=cache)
+            if self.short is not None and index in self.short.kv:
+                x = self._layer(index, x, cache, rotary, qsa_workspace=self.short.workspace(index))
+            else:
+                x = self._layer(index, x, cache, None)
         return x
 
-    def step(self, ids: torch.Tensor, cache: Any, position: int, *, qsa_unpadded: bool) -> torch.Tensor:
+    def _layer(
+        self, index: int, x: torch.Tensor, cache: Any, rotary: tuple[torch.Tensor, torch.Tensor] | None,
+        *, ple_input_ids: torch.Tensor | None = None, ple_history: list[int] | None = None,
+        **kwargs: Any,
+    ) -> torch.Tensor:
+        layer = self.model.model.layers[index]
+        if not self.fused_residuals or layer.ple is not None:
+            if layer.ple is not None:
+                kwargs.update(ple_input_ids=ple_input_ids, ple_history=ple_history)
+            return layer(x, cache=cache, position_embeddings=rotary, **kwargs)
+        from .qwen4_hyper import inject_residual
+
+        hidden, residual, weights = layer.attn_hyper_connection(x)
+        if hasattr(layer, "linear_attn"):
+            hidden = layer.linear_attn(hidden, cache=cache)
+        else:
+            hidden, _ = layer.self_attn(hidden, cache=cache, position_embeddings=rotary, **kwargs)
+        hidden = inject_residual(hidden, residual, weights)
+        hidden, residual, weights = layer.mlp_hyper_connection(hidden)
+        return inject_residual(layer.mlp(hidden), residual, weights)
+
+    def step(
+        self, ids: torch.Tensor, cache: Any, position: int, *, qsa_unpadded: bool,
+        ple_history: list[int] | None = None,
+    ) -> torch.Tensor:
         from transformers.masking_utils import create_compression_mask
 
         body = self.model.model
         x = body.embed_tokens(ids)
-        pos = torch.full((3, 1, 1), position, device=ids.device, dtype=torch.long)
-        rotary = body.rotary_emb(x, pos)
-        attention_mask = create_compression_mask(body.config, x, None, cache=cache)
+        if self.short is None:
+            pos = torch.full((3, 1, 1), position, device=ids.device, dtype=torch.long)
+            rotary = body.rotary_emb(x, pos)
+            attention_mask = create_compression_mask(body.config, x, None, cache=cache)
+        else:
+            assert self.short.position is not None
+            self.short.position.fill_(position)
+            rotary, attention_mask = None, None
         x = x.repeat(1, 1, body.config.hc_count)
         index = 0
         while index < len(body.layers):
             stop = self.spans.get(index)
             if stop is None:
-                x = body.layers[index](
-                    x, position_embeddings=rotary, attention_mask=attention_mask, cache=cache,
-                    ple_input_ids=ids, qsa_unpadded=qsa_unpadded,
+                x = self._layer(
+                    index, x, cache, rotary, attention_mask=attention_mask,
+                    ple_input_ids=ids, qsa_unpadded=qsa_unpadded, ple_history=ple_history,
                 )
                 index += 1
                 continue
@@ -151,6 +222,7 @@ class SegmentedDecode:
                 if index not in self.graphs:
                     self.graphs[index] = RecurrentSegmentGraph(
                         x, cache, index, stop, partial(self._span, cache=cache, start=index, stop=stop), self.experts,
+                        static_kv_layers=frozenset(self.short.layers) if self.short else frozenset(),
                     )
                 x = self.graphs[index].replay(x)
                 self.experts.hits += (stop - index) * body.config.num_experts_per_tok

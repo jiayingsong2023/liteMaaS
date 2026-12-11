@@ -1,0 +1,199 @@
+{
+  "attn_hyper_connection": {
+    "calls": 40,
+    "hipModuleLaunchKernel_calls": 280,
+    "hipModuleLaunchKernel_ns": 2460341,
+    "host_ns": 11378254,
+    "kernel_ns": 3455342,
+    "kernels": 280
+  },
+  "decode": {
+    "calls": 1,
+    "hipExtModuleLaunchKernel_calls": 152,
+    "hipExtModuleLaunchKernel_ns": 2155104,
+    "hipLaunchKernel_calls": 1776,
+    "hipLaunchKernel_ns": 16577563,
+    "hipMemcpyWithStream_calls": 1,
+    "hipMemcpyWithStream_ns": 58194,
+    "hipModuleLaunchKernel_calls": 1167,
+    "hipModuleLaunchKernel_ns": 11666170,
+    "host_ns": 121656365,
+    "indexed_peak_vgpr": 40,
+    "kernel_ns": 58128318,
+    "kernels": 3108
+  },
+  "experts": {
+    "calls": 40,
+    "hipLaunchKernel_calls": 80,
+    "hipLaunchKernel_ns": 724641,
+    "hipModuleLaunchKernel_calls": 240,
+    "hipModuleLaunchKernel_ns": 2550871,
+    "host_ns": 12793082,
+    "kernel_ns": 11211080,
+    "kernels": 320
+  },
+  "gate": {
+    "calls": 40,
+    "hipExtModuleLaunchKernel_calls": 40,
+    "hipExtModuleLaunchKernel_ns": 482199,
+    "hipLaunchKernel_calls": 280,
+    "hipLaunchKernel_ns": 2582206,
+    "host_ns": 10896283,
+    "kernel_ns": 4914546,
+    "kernels": 320
+  },
+  "in_proj_a": {
+    "calls": 30,
+    "hipExtModuleLaunchKernel_calls": 30,
+    "hipExtModuleLaunchKernel_ns": 520901,
+    "host_ns": 1809462,
+    "kernel_ns": 1112186,
+    "kernels": 30
+  },
+  "in_proj_b": {
+    "calls": 30,
+    "hipExtModuleLaunchKernel_calls": 30,
+    "hipExtModuleLaunchKernel_ns": 532639,
+    "host_ns": 3105902,
+    "kernel_ns": 1399290,
+    "kernels": 30
+  },
+  "index_history": {
+    "calls": 10,
+    "hipExtModuleLaunchKernel_calls": 10,
+    "hipExtModuleLaunchKernel_ns": 147966,
+    "hipLaunchKernel_calls": 10,
+    "hipLaunchKernel_ns": 163724,
+    "host_ns": 1431393,
+    "kernel_ns": 797189,
+    "kernels": 30
+  },
+  "index_qk_proj": {
+    "calls": 10,
+    "hipExtModuleLaunchKernel_calls": 10,
+    "hipExtModuleLaunchKernel_ns": 147966,
+    "host_ns": 797106,
+    "kernel_ns": 692431,
+    "kernels": 10
+  },
+  "k_proj": {
+    "calls": 10,
+    "hipModuleLaunchKernel_calls": 20,
+    "hipModuleLaunchKernel_ns": 188589,
+    "host_ns": 738614,
+    "kernel_ns": 264018,
+    "kernels": 20
+  },
+  "kv_append": {
+    "calls": 10,
+    "hipLaunchKernel_calls": 20,
+    "hipLaunchKernel_ns": 163646,
+    "host_ns": 388701,
+    "kernel_ns": 231637,
+    "kernels": 20
+  },
+  "kv_read_attention": {
+    "calls": 10,
+    "hipModuleLaunchKernel_calls": 20,
+    "hipModuleLaunchKernel_ns": 278490,
+    "host_ns": 1168745,
+    "indexed_peak_vgpr": 40,
+    "kernel_ns": 116863,
+    "kernels": 20
+  },
+  "linear_attn": {
+    "calls": 30,
+    "hipExtModuleLaunchKernel_calls": 60,
+    "hipExtModuleLaunchKernel_ns": 1053540,
+    "hipLaunchKernel_calls": 600,
+    "hipLaunchKernel_ns": 4840866,
+    "hipModuleLaunchKernel_calls": 180,
+    "hipModuleLaunchKernel_ns": 1740528,
+    "host_ns": 30841187,
+    "kernel_ns": 17734661,
+    "kernels": 840
+  },
+  "lm_head": {
+    "calls": 1,
+    "hipModuleLaunchKernel_calls": 2,
+    "hipModuleLaunchKernel_ns": 22010,
+    "host_ns": 87928,
+    "kernel_ns": 2945818,
+    "kernels": 2
+  },
+  "mlp_hyper_connection": {
+    "calls": 40,
+    "hipModuleLaunchKernel_calls": 200,
+    "hipModuleLaunchKernel_ns": 2081874,
+    "host_ns": 7516920,
+    "kernel_ns": 3779548,
+    "kernels": 200
+  },
+  "norm": {
+    "calls": 30,
+    "hipLaunchKernel_calls": 360,
+    "hipLaunchKernel_ns": 2905484,
+    "host_ns": 8699409,
+    "kernel_ns": 3919027,
+    "kernels": 360
+  },
+  "o_proj": {
+    "calls": 10,
+    "hipModuleLaunchKernel_calls": 20,
+    "hipModuleLaunchKernel_ns": 170485,
+    "host_ns": 890963,
+    "kernel_ns": 814341,
+    "kernels": 20
+  },
+  "ple": {
+    "calls": 1,
+    "hipExtModuleLaunchKernel_calls": 2,
+    "hipExtModuleLaunchKernel_ns": 29012,
+    "hipLaunchKernel_calls": 55,
+    "hipLaunchKernel_ns": 1214061,
+    "hipMemcpyWithStream_calls": 1,
+    "hipMemcpyWithStream_ns": 58194,
+    "host_ns": 5898182,
+    "kernel_ns": 1698180,
+    "kernels": 60
+  },
+  "q_proj": {
+    "calls": 10,
+    "hipModuleLaunchKernel_calls": 20,
+    "hipModuleLaunchKernel_ns": 242766,
+    "host_ns": 716948,
+    "kernel_ns": 1128937,
+    "kernels": 20
+  },
+  "self_attn": {
+    "calls": 10,
+    "hipExtModuleLaunchKernel_calls": 10,
+    "hipExtModuleLaunchKernel_ns": 147966,
+    "hipLaunchKernel_calls": 380,
+    "hipLaunchKernel_ns": 3654202,
+    "hipModuleLaunchKernel_calls": 100,
+    "hipModuleLaunchKernel_ns": 1092732,
+    "host_ns": 15707711,
+    "indexed_peak_vgpr": 40,
+    "kernel_ns": 5683258,
+    "kernels": 500
+  },
+  "shared_expert": {
+    "calls": 40,
+    "hipLaunchKernel_calls": 80,
+    "hipLaunchKernel_ns": 918669,
+    "hipModuleLaunchKernel_calls": 160,
+    "hipModuleLaunchKernel_ns": 1681750,
+    "host_ns": 9802068,
+    "kernel_ns": 3096374,
+    "kernels": 240
+  },
+  "v_proj": {
+    "calls": 10,
+    "hipModuleLaunchKernel_calls": 20,
+    "hipModuleLaunchKernel_ns": 212402,
+    "host_ns": 735002,
+    "kernel_ns": 254082,
+    "kernels": 20
+  }
+}

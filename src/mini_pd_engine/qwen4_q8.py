@@ -37,6 +37,7 @@ class Q8Projection(nn.Module):
     def __init__(self, codes: torch.Tensor, scales: torch.Tensor, *, prefill_rows: int = 2048) -> None:
         super().__init__()
         self.prefill_rows = prefill_rows
+        self.integer_activations = False
         self.register_buffer("codes", codes, persistent=False)
         self.register_buffer("scales", scales, persistent=False)
 
@@ -46,6 +47,11 @@ class Q8Projection(nn.Module):
             raise ValueError("Q8 projection input width does not match the weight")
         if hidden.numel() == width and hidden.is_cuda and hidden.dtype == torch.bfloat16:
             result = hidden.new_empty((*hidden.shape[:-1], rows))
+            if self.integer_activations:
+                from .qwen4_int8 import integer_q8_projection
+
+                integer_q8_projection(hidden.contiguous(), self.codes, self.scales, result)
+                return result
             tile_rows, tile_cols = 4, min(256, width)
             _gemv[(triton.cdiv(rows, tile_rows),)](
                 self.codes, self.scales, hidden.contiguous(), result, rows, width, tile_rows, tile_cols, num_warps=4,
@@ -85,6 +91,16 @@ def load_q8_projection(
     return Q8Projection(codes.contiguous(), scales.contiguous(), prefill_rows=prefill_rows)
 
 
+def join_projections(first: Q8Projection, second: Q8Projection) -> Q8Projection:
+    """Combine rows for a joint GEMV while preserving the original projection views."""
+    joined = Q8Projection(torch.cat((first.codes, second.codes)), torch.cat((first.scales, second.scales)))
+    sizes = (first.codes.shape[0], second.codes.shape[0])
+    first.codes, second.codes = joined.codes.split(sizes)
+    first.scales, second.scales = joined.scales.split(sizes)
+    joined.integer_activations = first.integer_activations
+    return joined
+
+
 class JoinedSharedExpert(nn.Module):
     """Reuse one Q8_0 projection for gate/up during batch-one Decode."""
 
@@ -93,10 +109,7 @@ class JoinedSharedExpert(nn.Module):
         self.reference = reference
         gate = reference.gate_proj
         up = reference.up_proj
-        self.joined = Q8Projection(torch.cat((gate.codes, up.codes)), torch.cat((gate.scales, up.scales)))
-        split = gate.codes.shape[0]
-        gate.codes, up.codes = self.joined.codes.split((split, up.codes.shape[0]))
-        gate.scales, up.scales = self.joined.scales.split((split, up.scales.shape[0]))
+        self.joined = join_projections(gate, up)
 
     def forward(self, x: torch.Tensor) -> torch.Tensor:
         layer = self.reference
