@@ -291,3 +291,30 @@ The device peaks come from AMD PCI sysfs samples at 50 ms intervals and include 
 Two of the three prompts had exact greedy token parity in both trials at each cache size. The 6-token fixture agreed at T1 and diverged at T2, with token ID 13 from the reference and 48 from llama.cpp. FP32 compute did not restore agreement. With the same forced T1 input, the reference selected 13 both with its Decode cache and with a recomputed prefix. llama.cpp selected 48 in both forms. The recorded diagnostic therefore leaves the underlying numerical difference unresolved. The comparison has not established general output equivalence. The locked default test suite passed 171 tests.
 
 [Summary and hashes](../benchmarks/results/2026-12-11/qwen4-q4km/summary.json) · [1 GiB raw comparison](../benchmarks/results/2026-12-11/qwen4-q4km/comparison-1g.json) · [4 GiB raw comparison](../benchmarks/results/2026-12-11/qwen4-q4km/comparison-4g.json) · [llama-bench raw samples](../benchmarks/results/2026-12-11/qwen4-q4km/llama-bench.json)
+
+### Qwen4 packed expert Decode
+
+The opt-in Q4_K Decode path keeps routed experts packed in a bounded device slab. Each miss stages one expert from the GGUF memory mapping. The two Triton projections process all eight selected experts and decode Q4_K blocks inside the dot product. The packed path uses a host LRU lookup for each layer and single-stream execution. Multi-token Prefill uses the Torch reference with a zero-byte cache for dequantized experts in packed mode. PLE continues to read requested rows from the mapped GGUF.
+
+The same Radeon 8060S ran a fixed 32-token prompt and generated 24 tokens twice per configuration in the same process. Decode excludes the first token, leaving 23 intervals per trial. Round two used fresh KV with the expert cache carried over from round one. The peak is whole-device VRAM across both rounds, including the host's existing allocations. Packed GGUF bytes count staging by the runner and include PLE reads.
+
+| Expert budget | Torch Decode R1 / R2 | Packed Decode R1 / R2 | Torch / packed device VRAM peak | Torch / packed R2 expert hit rate |
+|---|---:|---:|---:|---:|
+| 4 GiB | 2.25 / 2.16 tok/s | 4.53 / 5.02 tok/s | 12.70 / 12.70 GiB | 64.1% / 100% |
+| 8 GiB | 3.45 / 3.60 tok/s | 4.77 / 5.10 tok/s | 16.70 / 16.70 GiB | 89.9% / 100% |
+| 16 GiB | 3.30 / 3.55 tok/s | 4.86 / 5.10 tok/s | 20.55 / 24.70 GiB | 100% / 100% |
+
+At 4 GiB, second-round P95 Decode interval fell from 503.6 to 206.8 ms. At 16 GiB, both second rounds hit on all expert requests and the packed path was 1.44× faster. All six configurations generated the same 24 tokens in both trials for this prompt. The earlier six-token fixture still has an unresolved difference against llama.cpp. The 24-token results measure the two native expert paths under the same workload.
+
+With real GGUF weights from layer 0, a seeded input and fixed routing, the median of 50 warmed expert forwards including device completion fell from 2.10 to 0.411 ms. Maximum BF16 output absolute error was 0.00390625 and RMSE was 0.000269. The locked suite passed 174 tests, including small and checkpoint-sized Q4_K projection cases against Torch.
+
+In a separate 4 GiB packed trace, `rocprofv3` measured one warmed Decode step after a 32-token prompt. GPU kernel time summed by its corresponding HIP launch inside the ROCTx module ranges was 69.7 ms in Gated DeltaNet, 25.8 ms in sparse attention and 19.9 ms in routed experts, of which 18.8 ms was Q4_K matvec. The expert scopes called `hipMemcpyWithStream` 80 times. The profiled step took 269.1 ms with tracing enabled. The module GPU times are sums of dispatch durations and host scopes can overlap asynchronous device execution. The low-register projection variants reported 48 and 64 allocated VGPRs in the driver trace.
+
+[Raw Decode trials](../benchmarks/results/2026-12-11/qwen4-decode/) · [Fixed-route layer samples](../benchmarks/results/2026-12-11/qwen4-decode/fixed-route-layer0.json) · [ROCm trace summary](../benchmarks/results/2026-12-11/qwen4-decode/rocprof-packed-4096.json)
+
+Reproduce the fixed-route comparison with the local checkpoint.
+
+```bash
+uv run --locked --offline python benchmarks/run_qwen4_expert.py \
+  --model "$QWEN4_GGUF_FIRST_SHARD" --output /tmp/qwen4-expert.json
+```

@@ -270,6 +270,17 @@ PYTHONPATH="$QWEN4_OVERLAY" uv run --locked --offline python benchmarks/run_qwen
 
 The comparison uses llama.cpp with Qwen4 support, a 4,096-token context, and MTP disabled. See the model and configuration revisions and the raw observations in the verification report. [Qwen4 reference verification](docs/verification.md#qwen4-q4_k_m-reference-comparison)
 
+Pass `--packed-expert-decode` to the Qwen4 runner for batch-one single-token inference on GPU BF16. The Triton path uses a budgeted Q4_K device cache and stages missing experts from GGUF when routed. Multi-token Prefill uses the Torch reference without retaining dequantized experts. The default runner keeps the Torch expert path.
+
+```bash
+PYTHONPATH="$QWEN4_OVERLAY" uv run --locked --offline python benchmarks/run_qwen4_decode.py \
+  --model "$QWEN4_GGUF_FIRST_SHARD" --config "$QWEN4_CONFIG" \
+  --vram-file "$VRAM_FILE" --expert-cache-mib 4096 --packed-expert-decode \
+  --output /tmp/qwen4-decode.json
+```
+
+Run the same command with the Torch BF16 control by omitting `--packed-expert-decode`. Add `--trace-decode /tmp/qwen4-trace.json` to collect a separate CPU/GPU trace after the throughput trials. [Qwen4 Decode verification](docs/verification.md#qwen4-packed-expert-decode)
+
 ## Verify
 
 ```bash

@@ -17,7 +17,7 @@ from torch.nn import functional as F
 
 from .gguf import Qwen4GGUF, open_qwen4_gguf
 from .gguf_quant import BLOCK_LAYOUTS, decode_blocks
-from .qwen4_weights import WeightSpec, materialize_weight, qwen4_weight_plan
+from .qwen4_weights import TensorRows, WeightSpec, materialize_weight, qwen4_weight_plan
 
 _CONTEXT_LIMIT = 4096
 _READ_LIMIT = 8 << 20
@@ -108,9 +108,72 @@ class ExpertCache:
         self.bytes += size
 
 
+class PackedExpertCache:
+    """Fixed-size Q4_K slots for one caller using a single device stream."""
+
+    def __init__(
+        self, weights: GGUFWeights, capacity: int, slot_bytes: int, routes: int,
+    ) -> None:
+        if capacity < routes:
+            raise ValueError("packed expert cache must fit one complete route set")
+        self.weights = weights
+        self.slab = torch.empty((capacity, slot_bytes), dtype=torch.uint8, device=weights.device)
+        self.entries: OrderedDict[tuple[int, int], int] = OrderedDict()
+        self._unused_slot = 0
+        self._free_slots: list[int] = []
+        self.hits = 0
+        self.misses = 0
+
+    @property
+    def bytes(self) -> int:
+        return self.slab.numel()
+
+    def select(
+        self, layer: int, experts: list[int], parts: tuple[TensorRows, ...],
+    ) -> torch.Tensor:
+        ordered = sorted(enumerate(experts), key=lambda entry: entry[1])
+        keys = [(layer, expert) for _, expert in ordered]
+        # Pin this token's hits at the end of the LRU before filling any misses.
+        for key in keys:
+            if key in self.entries:
+                self.entries.move_to_end(key)
+                self.hits += 1
+        for key in keys:
+            if key in self.entries:
+                continue
+            self.misses += 1
+            data = bytearray()
+            for part in parts:
+                count = prod(part.shape[1:-1])
+                start = part.start + key[1] * count
+                with self.weights.checkpoint.tensor_rows(part.tensor, start, count) as rows:
+                    data.extend(rows)
+            if len(data) != self.slab.shape[1]:
+                raise ValueError("packed expert does not match slot size")
+            if self._free_slots:
+                slot = self._free_slots.pop()
+            elif self._unused_slot < self.slab.shape[0]:
+                slot = self._unused_slot
+                self._unused_slot += 1
+            else:
+                _, slot = self.entries.popitem(last=False)
+            try:
+                self.slab[slot].copy_(torch.frombuffer(data, dtype=torch.uint8))
+            except RuntimeError:
+                self._free_slots.append(slot)
+                raise
+            self.weights.packed_bytes_read += len(data)
+            self.entries[key] = slot
+        return torch.tensor(
+            [[self.entries[key] for key in keys], [position for position, _ in ordered]],
+            dtype=torch.int32, device=self.weights.device,
+        )
+
+
 class DiskExperts(nn.Module):
     def __init__(
         self, layer: int, weights: GGUFWeights, cache: ExpertCache, gate_up: WeightSpec, down: WeightSpec,
+        packed: PackedExpertCache | None = None,
     ) -> None:
         super().__init__()
         self.layer = layer
@@ -118,10 +181,20 @@ class DiskExperts(nn.Module):
         self.cache = cache
         self.gate_up = gate_up
         self.down = down
+        self.packed = packed
 
     def forward(
         self, hidden_states: torch.Tensor, top_k_index: torch.Tensor, top_k_weights: torch.Tensor,
     ) -> torch.Tensor:
+        if self.packed is not None and hidden_states.shape[0] == 1:
+            from .qwen4_q4k import packed_expert_forward
+
+            routing = self.packed.select(
+                self.layer, top_k_index[0].tolist(), self.gate_up.parts + self.down.parts,
+            )
+            return packed_expert_forward(
+                hidden_states, self.packed.slab, routing, top_k_weights, self.down.shape[-1],
+            )
         output = torch.zeros_like(hidden_states)
         for expert in top_k_index.unique().tolist():
             tokens, selected = torch.where(top_k_index == expert)
@@ -143,13 +216,22 @@ class DiskExperts(nn.Module):
 class ReferenceModel:
     model: nn.Module
     weights: GGUFWeights
-    experts: ExpertCache
+    experts: ExpertCache | PackedExpertCache
     eos: frozenset[int]
+    prefill_experts: ExpertCache | None = None
+
+    def counters(self) -> dict[str, int]:
+        prefill = self.prefill_experts
+        return {
+            "packed_weight_bytes_read": self.weights.packed_bytes_read,
+            "expert_cache_hits": self.experts.hits + (prefill.hits if prefill else 0),
+            "expert_cache_misses": self.experts.misses + (prefill.misses if prefill else 0),
+        }
 
 
 def load_reference(
     checkpoint: Qwen4GGUF, config_file: Path, device: torch.device, expert_mib: int,
-    *, compute_dtype: torch.dtype | None = None,
+    *, compute_dtype: torch.dtype | None = None, packed_decode: bool = False,
 ) -> ReferenceModel:
     try:
         from transformers import Qwen4MoeForCausalLM, Qwen4MoeTextConfig
@@ -172,12 +254,30 @@ def load_reference(
         raise ValueError("Qwen4 config and GGUF parameter layouts disagree")
     dtype = compute_dtype or (torch.bfloat16 if device.type == "cuda" else torch.float32)
     weights = GGUFWeights(checkpoint, device, dtype)
-    experts = ExpertCache(expert_mib * 1024**2)
+    budget = expert_mib * 1024**2
+    experts = ExpertCache(0 if packed_decode else budget)
+    packed = None
+    if packed_decode:
+        if device.type != "cuda" or dtype != torch.bfloat16:
+            raise ValueError("packed expert decode requires GPU BF16 compute")
+        gate = plan.parameters["model.layers.0.mlp.experts.gate_up_proj"]
+        down = plan.parameters["model.layers.0.mlp.experts.down_proj"]
+        if any(width < 256 or width & (width - 1) for width in (gate.shape[-1], down.shape[-1])):
+            raise ValueError("packed expert decode requires power-of-two widths of at least 256")
+        routed_parts = tuple(part for name, spec in plan.parameters.items() if ".mlp.experts." in name
+                             for part in spec.parts)
+        if any(checkpoint.tensors[part.tensor].type_id != 12 for part in routed_parts):
+            raise ValueError("packed expert decode requires Q4_K expert tensors")
+        slot_bytes = sum(prod(part.shape[1:-1]) * checkpoint.tensors[part.tensor].row_bytes
+                       for part in gate.parts + down.parts)
+        capacity = min(budget // slot_bytes, cfg.num_experts * len(model.model.layers))
+        packed = PackedExpertCache(weights, capacity, slot_bytes, cfg.num_experts_per_tok)
 
     for layer, module in enumerate(model.model.layers):
         prefix = f"model.layers.{layer}.mlp.experts."
         module.mlp.experts = DiskExperts(
             layer, weights, experts, plan.parameters[prefix + "gate_up_proj"], plan.parameters[prefix + "down_proj"],
+            packed,
         )
     name, _, _ = ple_weight.rpartition(".")
     parent, _, attr = name.rpartition(".")
@@ -201,12 +301,13 @@ def load_reference(
     eos = checkpoint.metadata.get("tokenizer.ggml.eos_token_id")
     if type(eos) is not int or not 0 <= eos < cfg.vocab_size:
         raise ValueError("Qwen4 GGUF has an invalid end-of-generation token")
-    return ReferenceModel(model.eval(), weights, experts, frozenset({eos}))
+    return ReferenceModel(model.eval(), weights, packed or experts, frozenset({eos}), experts if packed else None)
 
 
 @torch.inference_mode()
 def generate(
-    model: ReferenceModel, tokens: list[int], limit: int, *, ignore_eos: bool = False,
+    model: ReferenceModel, tokens: list[int], limit: int, *,
+    ignore_eos: bool = False, phase_stats: bool = False,
 ) -> dict[str, object]:
     vocab = model.model.config.vocab_size
     if not tokens or not 1 <= limit or len(tokens) + limit > _CONTEXT_LIMIT or any(
@@ -217,10 +318,12 @@ def generate(
     ids = torch.tensor([tokens], dtype=torch.long, device=device)
     cache = None
     output: list[int] = []
+    before = model.counters() if phase_stats else {}
+    after_first = {}
     start = perf_counter_ns()
     timestamps: list[int] = []
     finish = "length"
-    for _ in range(limit):
+    for step in range(limit):
         result = model.model(input_ids=ids, cache=cache, use_cache=True, logits_to_keep=1)
         cache = getattr(result, "cache", None)
         if cache is None:
@@ -228,11 +331,20 @@ def generate(
         ids = result.logits[:, -1].argmax(dim=-1, keepdim=True)
         token = int(ids.item())
         timestamps.append(perf_counter_ns() - start)
+        if phase_stats and step == 0:
+            after_first = model.counters()
         output.append(token)
         if not ignore_eos and token in model.eos:
             finish = "stop"
             break
-    return {"input_ids": tokens, "output_ids": output, "finish_reason": finish, "token_ns": timestamps}
+    result = {"input_ids": tokens, "output_ids": output, "finish_reason": finish, "token_ns": timestamps}
+    if phase_stats:
+        after = model.counters()
+        result["phases"] = {
+            "prefill": {key: after_first[key] - before[key] for key in before},
+            "decode": {key: after[key] - after_first[key] for key in before},
+        }
+    return result
 
 
 def main() -> int:
@@ -246,6 +358,7 @@ def main() -> int:
     parser.add_argument("--compute-dtype", choices=("bfloat16", "float32"))
     parser.add_argument("--ignore-eos", action="store_true")
     parser.add_argument("--rounds", type=int, default=1)
+    parser.add_argument("--packed-expert-decode", action="store_true")
     args = parser.parse_args()
     try:
         if args.rounds < 1:
@@ -257,16 +370,19 @@ def main() -> int:
         start = perf_counter_ns()
         with open_qwen4_gguf(args.model) as gguf:
             compute_dtype = {"bfloat16": torch.bfloat16, "float32": torch.float32}.get(args.compute_dtype)
-            model = load_reference(gguf, args.config, device, args.expert_cache_mib, compute_dtype=compute_dtype)
+            model = load_reference(
+                gguf, args.config, device, args.expert_cache_mib, compute_dtype=compute_dtype,
+                packed_decode=args.packed_expert_decode,
+            )
             if device.type == "cuda":
                 torch.cuda.synchronize(device)
             load_ns = perf_counter_ns() - start
-            results = [generate(model, tokens, args.max_new_tokens, ignore_eos=args.ignore_eos)
+            results = [generate(model, tokens, args.max_new_tokens, ignore_eos=args.ignore_eos, phase_stats=True)
                        for _ in range(args.rounds)]
             print(json.dumps({
                 "device": str(device), "load_ns": load_ns, "trials": results,
-                "packed_weight_bytes_read": model.weights.packed_bytes_read,
-                "expert_cache_hits": model.experts.hits, "expert_cache_misses": model.experts.misses,
+                "packed_expert_decode": args.packed_expert_decode,
+                **model.counters(),
                 "expert_cache_bytes": model.experts.bytes,
             }, indent=2))
     except (KeyError, OSError, ValueError, RuntimeError) as error:

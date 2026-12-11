@@ -1,0 +1,95 @@
+{
+  "profiler": "rocprofv3 1.1.0 / ROCm 7.2.0 runtime trace",
+  "profiled_decode_elapsed_ns": 269053851,
+  "expert_cache_mib": 4096,
+  "packed_expert_decode": true,
+  "prompt_ids": [
+    100,
+    1200,
+    456,
+    25,
+    100,
+    1200,
+    456,
+    25,
+    100,
+    1200,
+    456,
+    25,
+    100,
+    1200,
+    456,
+    25,
+    100,
+    1200,
+    456,
+    25,
+    100,
+    1200,
+    456,
+    25,
+    100,
+    1200,
+    456,
+    25,
+    100,
+    1200,
+    456,
+    25
+  ],
+  "warmup_output_tokens": 4,
+  "profiled_output_token_position": 2,
+  "kernel_vgpr_reported_by_grid_size_x": {
+    "65536": 48,
+    "131072": 64
+  },
+  "groups": {
+    "linear_attn": {
+      "module_calls": 30,
+      "host_range_ns": 80028263,
+      "hipMemcpyAsync_calls": 60,
+      "hipMemcpyAsync_ns": 499740,
+      "kernel_count": 1830,
+      "kernel_ns": 69715713
+    },
+    "experts": {
+      "module_calls": 40,
+      "host_range_ns": 15369308,
+      "hipMemcpyWithStream_calls": 80,
+      "hipMemcpyWithStream_ns": 3295204,
+      "kernel_count": 280,
+      "kernel_ns": 19891352,
+      "q4k_matvec_ns": 18802699
+    },
+    "ngram_embedding": {
+      "module_calls": 1,
+      "host_range_ns": 811600,
+      "hipMemcpyWithStream_calls": 4,
+      "hipMemcpyWithStream_ns": 125640,
+      "kernel_count": 24,
+      "kernel_ns": 118932
+    },
+    "self_attn": {
+      "module_calls": 10,
+      "host_range_ns": 74017622,
+      "hipMemcpyAsync_calls": 80,
+      "hipMemcpyAsync_ns": 857633,
+      "kernel_count": 1730,
+      "kernel_ns": 25823462
+    },
+    "lm_head": {
+      "module_calls": 1,
+      "host_range_ns": 73295,
+      "kernel_count": 1,
+      "kernel_ns": 11988979
+    },
+    "other": {
+      "hipMemcpyAsync_calls": 2,
+      "hipMemcpyAsync_ns": 12483,
+      "hipDeviceSynchronize_calls": 1,
+      "hipDeviceSynchronize_ns": 11998960,
+      "kernel_count": 2818,
+      "kernel_ns": 35397972
+    }
+  }
+}
