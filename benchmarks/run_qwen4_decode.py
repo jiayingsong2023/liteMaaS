@@ -10,20 +10,19 @@ from time import perf_counter_ns
 import torch
 
 from mini_pd_engine.gguf import open_qwen4_gguf
-from mini_pd_engine.qwen4 import ReferenceModel, generate, load_reference
+from mini_pd_engine.qwen4 import ReferenceModel, generate, load_reference, prefill_prompt
 from run_qwen4_comparison import PROMPTS, get_llama, sample_memory
 
 
 @torch.inference_mode()
-def trace_decode(model: ReferenceModel, prompt: list[int], path: Path, output_tokens: int) -> None:
+def trace_decode(
+    model: ReferenceModel, prompt: list[int], path: Path, output_tokens: int, prefill_chunk_tokens: int | None,
+) -> None:
     """Capture one warmed Decode step after the uninstrumented trials."""
     ids = torch.tensor([prompt], device=model.weights.device)
-    first = model.model(input_ids=ids, use_cache=True, logits_to_keep=1)
-    cache = getattr(first, "cache", None)
-    if cache is None:
-        cache = first.past_key_values
+    logits, cache = prefill_prompt(model, ids, prefill_chunk_tokens)
     qsa_args = {"qsa_unpadded": True} if model.qsa_decode else {}
-    next_id = first.logits[:, -1].argmax(dim=-1, keepdim=True)
+    next_id = logits[:, -1].argmax(dim=-1, keepdim=True)
     segments = model.segments
     if model.short_segments is not None and len(prompt) + output_tokens <= model.short_segments.short.capacity:
         segments = model.short_segments
@@ -95,6 +94,8 @@ def main() -> None:
     parser.add_argument("--host-ple", action="store_true")
     parser.add_argument("--bf16-hyper-gemv", action="store_true")
     parser.add_argument("--prompt-tokens", type=int, default=32)
+    parser.add_argument("--context-tokens", type=int, default=4096)
+    parser.add_argument("--prefill-chunk-tokens", type=int)
     parser.add_argument("--output-tokens", type=int, default=24)
     parser.add_argument("--rounds", type=int, default=2)
     parser.add_argument("--warmup-rounds", type=int, default=0)
@@ -103,14 +104,18 @@ def main() -> None:
     args = parser.parse_args()
     if args.output_tokens < 2 or args.rounds < 1 or args.warmup_rounds < 0:
         parser.error("use at least two output tokens, one measured round and nonnegative warmup rounds")
-    if not 1 <= args.prompt_tokens <= 4096 - args.output_tokens:
-        parser.error("prompt and output must fit the 4096-token context")
+    if not 1 <= args.prompt_tokens <= args.context_tokens - args.output_tokens:
+        parser.error("prompt and output must fit the requested context")
+    if args.prefill_chunk_tokens is not None and args.prefill_chunk_tokens < 1:
+        parser.error("Prefill chunk must be positive")
     original = PROMPTS[-1]
     repeats = (args.prompt_tokens + len(original) - 1) // len(original)
     prompt = list((original * repeats)[:args.prompt_tokens])
     replay = [int(token) for token in args.replay_ids.split(",")] if args.replay_ids is not None else None
     args.output.parent.mkdir(parents=True, exist_ok=True)
     if args.llama_server:
+        if args.prefill_chunk_tokens is not None:
+            parser.error("Prefill chunk size applies to the native runner")
         if replay is not None:
             parser.error("llama.cpp completion timing uses greedy generation")
         report = get_llama(args, prompts=(tuple(prompt),), output_tokens=args.output_tokens,
@@ -141,10 +146,12 @@ def main() -> None:
             torch.cuda.synchronize()
             load_ns = perf_counter_ns() - start
             for _ in range(args.warmup_rounds):
-                generate(model, prompt, args.output_tokens, ignore_eos=True, replay_ids=replay)
+                generate(model, prompt, args.output_tokens, ignore_eos=True, replay_ids=replay,
+                         context_tokens=args.context_tokens, prefill_chunk_tokens=args.prefill_chunk_tokens)
             for _ in range(args.rounds):
                 trial = generate(
                     model, prompt, args.output_tokens, ignore_eos=True, phase_stats=True, replay_ids=replay,
+                    context_tokens=args.context_tokens, prefill_chunk_tokens=args.prefill_chunk_tokens,
                 )
                 timestamps = trial["token_ns"]
                 intervals = [last - first for first, last in zip(timestamps, timestamps[1:])]
@@ -153,7 +160,7 @@ def main() -> None:
                 trial["decode_p95_ms"] = sorted(intervals)[(95 * len(intervals) - 1) // 100] / 1e6
                 trials.append(trial)
         if args.trace_decode:
-            trace_decode(model, prompt, args.trace_decode, args.output_tokens)
+            trace_decode(model, prompt, args.trace_decode, args.output_tokens, args.prefill_chunk_tokens)
     report = {
         "device": torch.cuda.get_device_name(device),
         "torch": str(torch.__version__),
@@ -164,6 +171,8 @@ def main() -> None:
         "fused_gdn_decode": args.fused_gdn_decode,
         "qsa_decode": args.qsa_decode,
         "warmup_rounds": args.warmup_rounds,
+        "context_tokens": args.context_tokens,
+        "prefill_chunk_tokens": args.prefill_chunk_tokens,
         "resident_expert_routing": args.resident_expert_routing,
         "q8_shared_experts": args.q8_shared_experts,
         "graph_decode_blocks": args.graph_decode_blocks,

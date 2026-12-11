@@ -334,6 +334,8 @@ The experimental gfx1151 integer Decode path uses a signed Q8 activation group f
 
 The short QSA graph applies to batch-one requests with an input plus output budget of at most 128 tokens. Longer requests use the recurrent segment graphs and dynamic QSA. See numerical and performance limits in the [integer Decode report](docs/verification.md#qwen4-integer-decode-and-static-qsa).
 
+For a 32K run, add `--context-tokens 32768 --prompt-tokens 32744 --output-tokens 24 --prefill-chunk-tokens 2048` to the native benchmark. Pass the same context, prompt and output lengths to the `--llama-server` invocation and omit the native Prefill chunk option.
+
 ## Verify
 
 ```bash

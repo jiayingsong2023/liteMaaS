@@ -98,6 +98,31 @@ def test_qwen4_generation_rejects_invalid_context_and_tracks_cache() -> None:
     assert not pending_decode_inputs
 
 
+def test_qwen4_chunked_prefill_reuses_cache_and_emits_after_the_last_chunk() -> None:
+    calls: list[list[int]] = []
+
+    class FakeModel(nn.Module):
+        config = SimpleNamespace(vocab_size=8, max_position_embeddings=32_768)
+
+        def forward(self, *, input_ids: torch.Tensor, cache: list[int] | None, use_cache: bool,
+                    logits_to_keep: int) -> SimpleNamespace:
+            assert use_cache and logits_to_keep == 1
+            chunk = input_ids[0].tolist()
+            calls.append(chunk)
+            history = [*(cache or []), *chunk]
+            logits = torch.nn.functional.one_hot(torch.tensor([[(sum(history) % 8)]]), 8)
+            return SimpleNamespace(logits=logits, cache=history)
+
+    weights = SimpleNamespace(device=torch.device("cpu"))
+    model = ReferenceModel(FakeModel(), weights, ExpertCache(0), frozenset())
+    prompt = [1, 2, 3, 4, 5]
+    actual = generate(model, prompt, 2, context_tokens=32_768, prefill_chunk_tokens=2)
+    assert calls == [[1, 2], [3, 4], [5], [7]]
+    assert actual["output_ids"] == generate(model, prompt, 2)["output_ids"] == [7, 6]
+    with pytest.raises(ValueError, match="context"):
+        generate(model, prompt, 2, context_tokens=32_769, prefill_chunk_tokens=2)
+
+
 def test_packed_cache_preserves_current_routes_when_reusing_slots() -> None:
     @contextmanager
     def tensor_rows(name: str, start: int, count: int) -> Iterator[memoryview]:

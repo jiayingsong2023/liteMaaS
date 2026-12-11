@@ -599,17 +599,35 @@ def load_reference(
     )
 
 
+def prefill_prompt(
+    model: ReferenceModel, ids: torch.Tensor, chunk_tokens: int | None,
+) -> tuple[torch.Tensor, Any]:
+    """Append prompt chunks to one request cache and return the last-token logits."""
+    cache = None
+    qsa_args = {"qsa_unpadded": True} if model.qsa_decode else {}
+    for chunk in ids.split(chunk_tokens or ids.shape[-1], dim=-1):
+        result = model.model(input_ids=chunk, cache=cache, use_cache=True, logits_to_keep=1, **qsa_args)
+        cache = getattr(result, "cache", None)
+        if cache is None:
+            cache = result.past_key_values
+    return result.logits, cache
+
+
 @torch.inference_mode()
 def generate(
     model: ReferenceModel, tokens: list[int], limit: int, *,
     ignore_eos: bool = False, phase_stats: bool = False,
-    replay_ids: list[int] | None = None,
+    replay_ids: list[int] | None = None, context_tokens: int = _CONTEXT_LIMIT,
+    prefill_chunk_tokens: int | None = None,
 ) -> dict[str, object]:
     vocab = model.model.config.vocab_size
-    if not tokens or not 1 <= limit or len(tokens) + limit > _CONTEXT_LIMIT or any(
+    max_context = getattr(model.model.config, "max_position_embeddings", _CONTEXT_LIMIT)
+    if not 1 <= context_tokens <= max_context or not tokens or not 1 <= limit or len(tokens) + limit > context_tokens or any(
         not 0 <= token < vocab for token in tokens
     ):
         raise ValueError("invalid prompt IDs or context/output budget")
+    if prefill_chunk_tokens is not None and prefill_chunk_tokens < 1:
+        raise ValueError("Prefill chunk must be positive")
     if replay_ids is not None and (not ignore_eos or len(replay_ids) != limit - 1
                                    or any(not 0 <= token < vocab for token in replay_ids)):
         raise ValueError("replay requires one valid input ID per Decode step and ignores EOS")
@@ -632,7 +650,9 @@ def generate(
     for step in range(limit):
         if replay is not None and step:
             ids = replay[step - 1]
-        if step and segments is not None:
+        if step == 0:
+            logits, cache = prefill_prompt(model, ids, prefill_chunk_tokens)
+        elif segments is not None:
             if step == 1:
                 segments.begin_request(cache)
             if history is not None:

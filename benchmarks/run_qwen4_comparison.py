@@ -57,9 +57,10 @@ def get_llama(
     output_tokens: int = OUTPUT, warmup_rounds: int = 0,
 ) -> dict[str, object]:
     address = f"http://127.0.0.1:{args.port}"
+    context_tokens = getattr(args, "context_tokens", 4096)
     command = [
         str(args.llama_server.resolve()), "-m", str(args.model.resolve()), "-ngl", "999",
-        "-c", "4096", "--parallel", "1", "--host", "127.0.0.1", "--port", str(args.port),
+        "-c", str(context_tokens), "--parallel", "1", "--host", "127.0.0.1", "--port", str(args.port),
         "--spec-type", "none",
     ]
     log = args.output.with_suffix(".llama.log")
@@ -85,7 +86,7 @@ def get_llama(
                     }).encode()
                     request = Request(address + "/completion", body, {"Content-Type": "application/json"})
                     start = perf_counter_ns()
-                    with urlopen(request, timeout=120) as response:
+                    with urlopen(request, timeout=max(120, context_tokens // 128)) as response:
                         result = json.load(response)
                     timings = result["timings"]
                     if (timings["cache_n"] or timings["prompt_n"] != len(ids)

@@ -484,3 +484,18 @@ With fused Top-k, the eager HIP trace recorded 2,500 dispatches totaling 44.77 m
 The fused Top-k configuration reached 49% and 51% of llama.cpp throughput with 24.81 and 28.86 GiB of peak device memory. It matched the greedy token IDs on both fixed prompts and all timed Decode trials had zero routed-expert cache misses. On eight additional mixed-length requests, fixed-token replay reproduced the same-weight, same-precision eager predictions and phase counters. The locked suite passed 208 tests and skipped two overlay-dependent cases, which passed separately with the overlay loaded.
 
 [Raw native trials and traces](../benchmarks/results/2026-12-11/qwen4-int8-decode/) · [Cross-request replay](../benchmarks/results/2026-12-11/qwen4-int8-decode/mixed-request-parity-topk.json) · [Same-model Vulkan profile](../benchmarks/results/2026-12-11/qwen4-int8-decode/profile-llama-vulkan-32.json)
+
+### Qwen4 32K context comparison
+
+The Radeon 8060S ran the same Q4_K_M shards with the optimized native Decode path and llama.cpp b12973 on Vulkan. Each engine ran batch-one greedy generation with 24 output tokens and one full-length warmup per context. The timed sample counts were one for native and two for llama.cpp. The prompt used the benchmark's fixed token pattern, with 4,072 input tokens at 4K and 32,744 at 32K. llama.cpp used no prompt caching or MTP. Native Prefill used 2,048-token chunks and carried the cache across chunks. At both lengths the native timed Decode had zero routed-expert cache misses.
+
+| Context | Native Decode | llama.cpp Decode | Native time to first token | llama.cpp prompt eval | Native peak device memory | llama.cpp peak device memory |
+|---|---:|---:|---:|---:|---:|---:|
+| 4,096 | 21.43 tok/s | 33.59–33.76 tok/s | 18.91 s | 6.27–6.53 s | 27.36 GiB | 22.26 GiB |
+| 32,768 | 14.68 tok/s | 34.10–37.14 tok/s | 393.90 s | 43.59–44.58 s | 93.58 GiB | 23.20 GiB |
+
+Decode throughput uses the 23 token intervals after the first token. Native time to first token includes the generation path's first-token selection and host transfer. llama.cpp prompt eval comes from the server timing. Peak memory samples cover the whole device across model load, warmup, Prefill and Decode. The native 32K token interval P95 was 71.17 ms. All 24 greedy output IDs matched within each context length.
+
+Native Decode throughput fell by 31.5% from 4K to 32K, reaching 41.2% of the median 32K llama.cpp rate. Native time to first token grew by about 21×. The multi-token native Prefill path still materializes individual experts for Torch and builds a dense attention mask from the selected indices. The 32K Prefill counted 49,066 expert cache misses and about 80.86 GiB of logical packed weight reads. The memory sample includes temporary and reserved allocations throughout the run.
+
+[Raw 4K and 32K comparison](../benchmarks/results/2026-12-12/qwen4-context-32k/)
