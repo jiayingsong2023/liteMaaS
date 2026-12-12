@@ -338,7 +338,7 @@ For a 32K run, add `--context-tokens 32768 --prompt-tokens 32744 --output-tokens
 
 On gfx1151, add `--packed-expert-prefill --indexed-qsa-prefill` to the native runner to reuse the GPU-resident experts and attend directly to QSA's selected KV rows during Prefill. Both switches also work with the native `mini_pd_engine.qwen4` runner. [Prefill measurements](docs/verification.md#optimized-qwen4-prefill)
 
-The experimental `--fused-gdn-prefill` option fuses Q/K/V head expansion, FP32 layout conversion and padding into one data-movement kernel. It keeps the reference GDN normalization, matrix operations, triangular solves and recurrent scan. The reference path remains the default pending broader prompt parity and repeatable end-to-end speedups. [GDN Prefill measurements](docs/verification.md#qwen4-gated-deltanet-prefill)
+The experimental `--fused-gdn-prefill` option fuses Q/K/V head expansion, FP32 layout conversion and padding into one data-movement kernel. Add `--gdn-prefill-scan paired-updates` to combine the local output and recurrent state update matmuls; this mode matched all output IDs on the tested 4K and 32K prompts. Both options remain opt-in pending repeated end-to-end benchmarks. [GDN Prefill measurements](docs/verification.md#qwen4-gated-deltanet-prefill)
 
 Use `--fused-q8-prefill-dequant` with Q8 projections to materialize the same BF16 weights in one kernel per row tile. It preserves the projection's existing GEMM sizes and works with the reference GDN and QSA Prefill paths. [Q8 Prefill parity measurements](docs/verification.md#qwen4-bitwise-q8-prefill-materialization)
 

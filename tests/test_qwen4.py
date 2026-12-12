@@ -338,6 +338,19 @@ def test_fused_gdn_recurrence_tracks_float32_reference_state() -> None:
 
 
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="Triton requires a GPU")
+def test_gdn_pairwise_decay_fusion_is_bitwise_equal() -> None:
+    from mini_pd_engine.qwen4_gdn_prefill import pairwise_decay_masked
+
+    for seed, chunks, size in ((19, 1, 64), (23, 3, 64)):
+        torch.manual_seed(seed)
+        decay = -torch.rand((1, 4, chunks, size), device="cuda", dtype=torch.float32)
+        cumulative = decay.cumsum(dim=-1).contiguous()
+        upper = torch.ones((size, size), dtype=torch.bool, device="cuda").triu(1)
+        expected = (cumulative.unsqueeze(-1) - cumulative.unsqueeze(-2)).masked_fill(upper, float("-inf"))
+        assert torch.equal(pairwise_decay_masked(cumulative), expected)
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="Triton requires a GPU")
 def test_gdn_packed_reference_inputs_are_bitwise_equal() -> None:
     from mini_pd_engine.qwen4_gdn_prefill import pack_reference_inputs
 
@@ -379,7 +392,7 @@ def test_gdn_prefill_retains_state_across_chunks_and_decode() -> None:
     torch.manual_seed(271)
     layer = hf.Qwen4MoeTextGatedDeltaNet(config, 0).to(device="cuda", dtype=torch.bfloat16).eval()
     reference = SingleTokenGatedDeltaNet(layer).eval()
-    optimized = SingleTokenGatedDeltaNet(layer, fused_prefill=True).eval()
+    optimized = SingleTokenGatedDeltaNet(layer, fused_prefill=True, prefill_scan_mode="paired-updates").eval()
     control_cache, actual_cache = (DynamicCache(config=config) for _ in range(2))
     for length in (129, 65, 64, 1):
         hidden = torch.randn((1, length, 128), device="cuda", dtype=torch.bfloat16)

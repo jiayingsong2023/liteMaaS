@@ -103,12 +103,13 @@ class SingleTokenGatedDeltaNet(nn.Module):
 
     def __init__(
         self, reference: nn.Module, *, fused_convolution: bool = False, join_projections: bool = False,
-        fused_prefill: bool = False,
+        fused_prefill: bool = False, prefill_scan_mode: str = "reference",
     ) -> None:
         super().__init__()
         self.reference = reference
         self.fused_convolution = fused_convolution
         self.fused_prefill = fused_prefill
+        self.prefill_scan_mode = prefill_scan_mode
         self.joined = None
         if join_projections:
             from .qwen4_q8 import Q8Projection, join_projections as join_q8
@@ -185,7 +186,9 @@ class SingleTokenGatedDeltaNet(nn.Module):
         q, k, v = (t.unflatten(-1, (-1, 128)) for t in mixed.split(
             (layer.key_dim, layer.key_dim, layer.value_dim), dim=-1,
         ))
-        attended, fresh = packed_reference_prefill(q, k, v, g, beta, state)
+        attended, fresh = packed_reference_prefill(
+            q, k, v, g, beta, state, scan_mode=self.prefill_scan_mode,
+        )
         cache.update_recurrent_state(fresh, layer.layer_idx)
         normalized = layer.norm(attended.reshape(-1, 128), z.reshape(-1, 128))
         return layer.out_proj(normalized.reshape(1, length, -1))

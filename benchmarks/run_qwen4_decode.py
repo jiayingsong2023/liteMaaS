@@ -82,6 +82,10 @@ def main() -> None:
     parser.add_argument("--q8-projections", choices=("gdn", "head", "all"))
     parser.add_argument("--fused-gdn-decode", action="store_true")
     parser.add_argument("--fused-gdn-prefill", action="store_true")
+    parser.add_argument(
+        "--gdn-prefill-scan", choices=("reference", "paired-updates"),
+        default="reference",
+    )
     parser.add_argument("--fused-q8-prefill-dequant", action="store_true")
     parser.add_argument("--qsa-decode", choices=("indexed", "indexed-q8"))
     parser.add_argument("--resident-expert-routing", choices=("cpu", "gpu"))
@@ -150,6 +154,7 @@ def main() -> None:
                 indexed_qsa_prefill=args.indexed_qsa_prefill,
                 fused_gdn_prefill=args.fused_gdn_prefill,
                 fused_q8_prefill_dequant=args.fused_q8_prefill_dequant,
+                gdn_prefill_scan=args.gdn_prefill_scan,
             )
             torch.cuda.synchronize()
             load_ns = perf_counter_ns() - start
@@ -180,6 +185,7 @@ def main() -> None:
         "q8_projections": args.q8_projections,
         "fused_gdn_decode": args.fused_gdn_decode,
         "fused_gdn_prefill": args.fused_gdn_prefill,
+        "gdn_prefill_scan": args.gdn_prefill_scan,
         "fused_q8_prefill_dequant": args.fused_q8_prefill_dequant,
         "qsa_decode": args.qsa_decode,
         "warmup_rounds": args.warmup_rounds,

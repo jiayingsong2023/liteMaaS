@@ -548,14 +548,16 @@ A same-process 4K replay supplied the control's 23 Decode input IDs to both mode
 
 The earlier `fused_gdn_prefill` measurements above used a kernel that changed GDN arithmetic and failed the 4K token-parity check. The current experimental implementation replaces that arithmetic fusion with data movement only: one Triton kernel expands grouped Q/K heads, casts Q/K/V/beta/decay to contiguous FP32, and pads the sequence. The reference normalization, scaling, beta products, chunk matmuls, triangular solves and recurrent scan then run in the same operation order. The four-tap convolution also stays on the Transformers reference path.
 
-The packed inputs were bitwise equal to the reference tensors at a non-aligned 65/128 boundary. Layer-level output and both cache states were bitwise equal across 129, 65, 64 and one-token continuation calls. On the fixed real-model 4K and 32K requests below, every one of the 24 generated token IDs matched the reference.
+The packed inputs were bitwise equal to the reference tensors at a non-aligned 65/128 boundary. Layer-level output and both cache states were bitwise equal across 129, 65, 64 and one-token continuation calls.
 
-| Context | Reference TTFT | Packed TTFT | 24 token IDs |
-|---|---:|---:|---|
-| 4,096 | 11.285 s | 11.216 s | identical |
-| 32,768 | 83.258 s | 81.458 s | identical |
+The `paired-updates` scan mode combines the local output matrix and transposed key matrix into one batched row set, runs one matrix multiplication, then splits the result for output and state correction. It retains the reference read matmuls and triangular solves. The paired read-matmul variant changed the 4K generated sequence, so that variant was rejected and removed. With `paired-updates`, every one of the 24 generated IDs matched the reference on the fixed real-model 4K and 32K prompts.
 
-These are one warmed timed request per configuration. The single 4K and 32K samples were 0.6% and 2.2% faster, respectively, and need repeated runs before treating the gain as stable. An isolated 2,048-token packing microbenchmark measured 7.16 ms for the reference layout conversions and padding versus 2.89 ms for the fused kernel (median of 20 runs after warmup). The microbenchmark gain is not yet established as a repeatable end-to-end result, so the option stays opt-in and the reference path remains default.
+| Context | Reference | Exact input pack | Paired updates | Paired-update token IDs |
+|---|---:|---:|---:|---|
+| 4,096 | 11.285 s | 11.216 s | 10.467 s | identical |
+| 32,768 | 83.258 s | 81.458 s | 79.782 s | identical |
+
+Each figure is one timed request after a full warmup. Paired updates measured 7.2% and 4.2% lower TTFT than the reference at 4K and 32K, but these are single samples and need repeated A/B runs before treating the gain as stable. The exact input-pack microbenchmark measured 7.16 ms for the reference layout conversions and padding versus 2.89 ms for the fused kernel (median of 20 runs after warmup). Both options stay opt-in and the reference path remains default until repeatable end-to-end gains are established.
 
 [Raw reference and packed trials](../benchmarks/results/2026-12-12/qwen4-gdn-pack-prefill/)
 

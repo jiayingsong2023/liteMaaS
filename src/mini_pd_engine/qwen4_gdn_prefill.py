@@ -6,6 +6,35 @@ from triton import language as tl
 
 
 @triton.jit
+def _pairwise_decay_masked(
+    CumDecay, Pairwise, CHUNKS: tl.constexpr, SIZE: tl.constexpr, BLOCK: tl.constexpr,
+):
+    # Input [head][chunk][row]; output [head][chunk][row_i][row_j].
+    # pid(1) selects head/chunk; pid(0) tiles the flattened row-pair matrix.
+    pair = tl.program_id(0) * BLOCK + tl.arange(0, BLOCK)
+    head_chunk = tl.program_id(1)
+    row_i, row_j = pair // SIZE, pair % SIZE
+    base = head_chunk * SIZE
+    value_i = tl.load(CumDecay + base + row_i, pair < SIZE * SIZE, 0)
+    value_j = tl.load(CumDecay + base + row_j, pair < SIZE * SIZE, 0)
+    difference = value_i - value_j
+    result = tl.where(row_j > row_i, -float("inf"), difference)
+    tl.store(Pairwise + head_chunk * SIZE * SIZE + pair, result, pair < SIZE * SIZE)
+
+
+def pairwise_decay_masked(cum_decay: torch.Tensor) -> torch.Tensor:
+    """Match the reference subtraction/mask exactly, writing the result in one kernel."""
+    batch, heads, chunks, size = cum_decay.shape
+    if batch != 1 or cum_decay.dtype != torch.float32 or not cum_decay.is_contiguous():
+        raise ValueError("GDN pairwise decay expects contiguous batch-one FP32 inputs")
+    output = torch.empty((batch, heads, chunks, size, size), device=cum_decay.device, dtype=cum_decay.dtype)
+    _pairwise_decay_masked[(triton.cdiv(size * size, 256), heads * chunks)](
+        cum_decay, output, chunks, size, 256, num_warps=4,
+    )
+    return output
+
+
+@triton.jit
 def _pack_reference_inputs(
     Query, Key, Value, Beta, Decay, Q, K, V, B, G,
     LENGTH: tl.constexpr, PADDED: tl.constexpr, GROUP: tl.constexpr,
@@ -64,9 +93,11 @@ def pack_reference_inputs(
 def packed_reference_prefill(
     query: torch.Tensor, key: torch.Tensor, value: torch.Tensor,
     decay: torch.Tensor, beta: torch.Tensor, initial_state: torch.Tensor | None,
-    *, chunk_size: int = 64,
+    *, chunk_size: int = 64, scan_mode: str = "reference",
 ) -> tuple[torch.Tensor, torch.Tensor]:
     """Use fused input packing with the reference chunk-rule arithmetic and operation order."""
+    if scan_mode not in {"reference", "paired-updates"}:
+        raise ValueError("unknown GDN Prefill scan mode")
     initial_dtype = query.dtype
     batch, length, heads, value_width = value.shape
     key_width = key.shape[-1]
@@ -85,9 +116,7 @@ def packed_reference_prefill(
     query, key, k_beta, v_beta = (x.reshape(shape) for x in (query, key, k_beta, v_beta))
     decay = decay.reshape(batch, heads, -1, chunk_size)
     cum_decay = decay.cumsum(dim=3)
-    upper = torch.ones((chunk_size, chunk_size), dtype=torch.bool, device=query.device).triu(1)
-    pairwise_decay = cum_decay.unsqueeze(4) - cum_decay.unsqueeze(3)
-    pairwise_decay = pairwise_decay.masked_fill(upper, float("-inf")).exp()
+    pairwise_decay = pairwise_decay_masked(cum_decay).exp()
 
     ut_system = (k_beta @ key.transpose(-1, -2)) * pairwise_decay
     intra_chunk_attn = (query @ key.transpose(-1, -2)) * pairwise_decay
@@ -102,12 +131,20 @@ def packed_reference_prefill(
     core = torch.zeros_like(new_values)
     query = query * cum_decay.exp().unsqueeze(-1)
     key = key * (cum_decay[..., -1:] - cum_decay).exp().unsqueeze(-1)
+    if scan_mode == "paired-updates":
+        apply_update = torch.cat((intra_chunk_attn, key.transpose(-1, -2)), dim=-2)
     chunk_decay = cum_decay[..., -1].exp()[..., None, None]
     for index in range(new_values.shape[2]):
-        delta = new_values[:, :, index] - k_cumdecay[:, :, index] @ state
+        predicted = k_cumdecay[:, :, index] @ state
         inter = query[:, :, index] @ state
-        core[:, :, index] = inter + intra_chunk_attn[:, :, index] @ delta
-        state = state * chunk_decay[:, :, index] + key[:, :, index].transpose(-1, -2) @ delta
+        delta = new_values[:, :, index] - predicted
+        if scan_mode == "paired-updates":
+            local, correction = (apply_update[:, :, index] @ delta).split((chunk_size, key_width), dim=-2)
+            core[:, :, index] = inter + local
+            state = state * chunk_decay[:, :, index] + correction
+        else:
+            core[:, :, index] = inter + intra_chunk_attn[:, :, index] @ delta
+            state = state * chunk_decay[:, :, index] + key[:, :, index].transpose(-1, -2) @ delta
 
     output = core.reshape(batch, heads, padded, value_width)[:, :, :length]
     output = output.transpose(1, 2).to(initial_dtype, memory_format=torch.contiguous_format)
