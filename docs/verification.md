@@ -669,6 +669,34 @@ The same 512-token free-running prompts were used for the model comparison, with
 
 The two 4K pairs both improved Decode throughput. The 32K result is a single pair. Run the long Decode benchmark with `--compare-qsa-shared-q8` to reproduce this comparison. [Raw shared Q8 trials](../benchmarks/results/2026-12-12/qwen4-long-decode/)
 
+### Qwen4 4K first-token divergence
+
+The same 3,584-token prompt produced different first logits in independent processes with identical Prefill settings. The divergence appeared on each process's first request, before Decode or its warmup history. One recorded process split was:
+
+| Process result | Logit for token 100 | Logit for token 17317 |
+|---|---:|---:|
+| Token 100 | 17.875 | 17.750 |
+| Token 17317 | 17.750 | 18.250 |
+
+Embedding and rotary outputs matched bitwise. The first decoder-layer mismatch appeared in layer 0 on the first 2,048-token chunk. Layer 0's input projections, causal convolution, GDN packing and decay mask did match. The earliest differing operation was GDN's FP32 `k_beta @ key.transpose(-1, -2)`, which produces the Gram matrix used in the triangular system. The triangular solve's matrix already differed at its input while its value RHS matched.
+
+The Gram multiply lowers to 1,024 batched products of (64 × 128) by (128 × 64). Saved operands had identical bits, layouts and strides. Across two resulting matrices, 1,798,840 of 4,194,304 values differed numerically and the maximum absolute difference was (4.77 × 10^{-7}). Both matched an FP64 computation of 64 sampled products within (4.93 × 10^{-7}). On the same saved operands, separate hipBLASLt replays dispatched `MT8x8x8` and `MT16x16x8` GEMM kernels and reproduced the two model output hashes. A layer-0 trace also reproduced the second hash with the `MT16x16x16` kernel. These results locate the divergence at GEMM kernel selection and its associated FP32 rounding. They do not identify which input to the library's heuristic changes across processes.
+
+The probe pinned PyTorch's `cublas` preference, which uses rocBLAS on this ROCm build, with `ROCBLAS_USE_HIPBLASLT=0 ROCBLAS_USE_HIPBLASLT_BATCHED=0`. Four fresh processes then matched the full first-logit tensor bitwise and all selected token 17317, with logits 17.375 and 17.750 for tokens 100 and 17317 respectively. This uses a different numeric path from either default result. It is a diagnostic control for this prompt.
+
+For a focused reproduction, use the native flags from the 4K long Decode benchmark with `--prompt-tokens 3584 --context-tokens 4096 --prefill-chunk-tokens 2048` and invoke:
+
+```bash
+uv run --locked --offline python benchmarks/diagnose_qwen4_first_token.py \
+  --logits-output /tmp/qwen4-logits.json --scope model.layers.0 --operator-limit 1 \
+  --operator-inputs --operators torch:Tensor.__matmul__ -- "${native_flags[@]}" \
+  --output-tokens 2 --rounds 1 --output /tmp/qwen4-run.json
+```
+
+Repeat in separate processes. For the rocBLAS control, set the two environment variables above and add `--blas cublas` before `--`. Use `--dump-first torch:Tensor.__matmul__ /tmp/qwen4-gram.pt` to save the operator tensors. With rocprofv3, use `--mark-first torch:Tensor.__matmul__` to exit after that operator, before GPU graph replay.
+
+[Process logits, layer fingerprints and GEMM kernel traces](../benchmarks/results/2026-12-12/qwen4-first-token/)
+
 ### Qwen4 bitwise Q8 Prefill materialization
 
 The fused kernel reads the existing Q8_0 codes and FP16 scales, multiplies in FP32, and stores each result in BF16. The Prefill path keeps the existing output-row partitions and runs the same `F.linear` calls. The single-token Q8 path keeps its existing dispatch. The new option also works with the reference GDN and attention implementations.

@@ -1,0 +1,910 @@
+{
+  "kernel_traces": {
+    "hipblaslt_a": {
+      "kernels": [
+        {
+          "Kernel_Name": "Cijk_Alik_Bljk_S_B_Bias_HA_S_SAV_UserArgs_MT8x8x8_SN_LDSB0_AFC1_AFEM1_AFEM1_ASEM1_CLR0_CADS0_DTLA0_DTLB0_DTVA0_DTVB0_EPS1_FDSI0_GRPM1_GRVWA1_GRVWB1_GSUAMB_GLS0_ISA1151_IU1_K1_LDSTI0_LBSPPA0_LBSPPB0_LBSPPM0_LPA0_LPB0_LPM0_LRVW1_LWPMn1_MIAV0_MO40_NTn1_NTA0_NTB0_NTC0_NTD0_NTM0_NEPBS0_NLCA1_NLCB1_ONLL1_PGR1_PLR0_PKA0_SIA1_SS0_SPO0_SRVW0_SSO0_SVW1_SK0_SKFTR0_SKXCCM0_TT1_1_TLDS0_ULSGRO0_USL1_UIOFGRO0_USFGROn1_VSn1_VWA1_VWB1_WSGRA0_WSGRB0_WS64_WG8_8_1",
+          "Workgroup_Size_X": "64",
+          "Grid_Size_X": "4194304",
+          "Grid_Size_Y": "1",
+          "Grid_Size_Z": "1"
+        }
+      ],
+      "replay": {
+        "mode": "default",
+        "torch_backend": "_BlasBackend.Cublaslt",
+        "digests": [
+          "2c53b25e8c1c60c7be59cf73b278189f914f766b0bf5c55c61b3b842475b6328",
+          "2c53b25e8c1c60c7be59cf73b278189f914f766b0bf5c55c61b3b842475b6328",
+          "2c53b25e8c1c60c7be59cf73b278189f914f766b0bf5c55c61b3b842475b6328"
+        ],
+        "matches_model": [
+          [
+            1
+          ],
+          [
+            1
+          ],
+          [
+            1
+          ]
+        ]
+      }
+    },
+    "hipblaslt_b": {
+      "kernels": [
+        {
+          "Kernel_Name": "Cijk_Alik_Bljk_S_B_Bias_HA_S_SAV_UserArgs_MT16x16x8_SN_LDSB0_AFC1_AFEM1_AFEM1_ASEM1_CLR0_CADS0_DTLA0_DTLB0_DTVA0_DTVB0_EPS1_FDSI0_GRPM1_GRVWA1_GRVWB1_GSUAMB_GLS0_ISA1151_IU1_K1_LDSTI0_LBSPPA0_LBSPPB0_LBSPPM0_LPA0_LPB0_LPM0_LRVW1_LWPMn1_MIAV0_MO40_NTn1_NTA0_NTB0_NTC0_NTD0_NTM0_NEPBS0_NLCA1_NLCB1_ONLL1_PGR1_PLR0_PKA0_SIA1_SS0_SPO0_SRVW0_SSO0_SVW1_SK0_SKFTR0_SKXCCM0_TT2_2_TLDS0_ULSGRO0_USL1_UIOFGRO0_USFGROn1_VSn1_VWA1_VWB1_WSGRA0_WSGRB0_WS64_WG8_8_1",
+          "Workgroup_Size_X": "64",
+          "Grid_Size_X": "1048576",
+          "Grid_Size_Y": "1",
+          "Grid_Size_Z": "1"
+        }
+      ],
+      "replay": {
+        "mode": "default",
+        "torch_backend": "_BlasBackend.Cublaslt",
+        "digests": [
+          "caf7c2a61396f848a7987b8d7d46ea03225eb0ab1984b4fe87bda7f46e37b318",
+          "caf7c2a61396f848a7987b8d7d46ea03225eb0ab1984b4fe87bda7f46e37b318",
+          "caf7c2a61396f848a7987b8d7d46ea03225eb0ab1984b4fe87bda7f46e37b318"
+        ],
+        "matches_model": [
+          [
+            2
+          ],
+          [
+            2
+          ],
+          [
+            2
+          ]
+        ]
+      }
+    },
+    "rocblas": {
+      "kernels": [
+        {
+          "Kernel_Name": "Cijk_Alik_Bljk_SB_MT32x32x8_SN_1LDSB0_APM1_ABV0_ACED0_AF0EM1_AF1EM1_AMAS0_ASE_ASGT_ASLT_ASM_ASAE01_ASCE01_ASEM1_AAC0_BL1_BS1_CLR0_DTLA0_DTLB0_DTVA0_DTVB0_DVO0_ETSP_EPS0_ELFLR0_EMLL0_FSSC10_FL0_GLVWA1_GLVWB1_GRCGA1_GRCGB1_GRPM1_GRVW1_GSU1_GSUASB_GLS0_ISA1151_IU1_K1_KLA_LBSPPA0_LBSPPB0_LPA0_LPB0_LDL1_LRVW1_LWPMn1_LDW0_FMA_MIAV0_MDA2_MO40_MMFGLC_MKFGSU256_NTA0_NTB0_NTC0_NTD0_NEPBS0_NLCA1_NLCB1_ONLL1_OPLV0_PK0_PAP0_PGR0_PLR1_PKA0_SIA1_SLW1_SS0_SU32_SUM0_SUS256_SCIUI1_SPO0_SRVW0_SSO0_SVW4_SNLL0_TSGRA0_TSGRB0_TT2_2_TLDS0_UMLDSA0_UMLDSB0_U64SL1_USFGROn1_VAW1_VSn1_VW1_VWB1_VFLRP0_WSGRA0_WSGRB0_WS64_WG16_16_1_WGM8",
+          "Workgroup_Size_X": "256",
+          "Grid_Size_X": "512",
+          "Grid_Size_Y": "2",
+          "Grid_Size_Z": "1024"
+        }
+      ]
+    },
+    "in_model": {
+      "kernels": [
+        {
+          "Kernel_Name": "Cijk_Alik_Bljk_S_B_Bias_HA_S_SAV_UserArgs_MT16x16x16_SN_LDSB0_AFC1_AFEM1_AFEM1_ASEM1_CLR0_CADS0_DTLA0_DTLB0_DTVA0_DTVB0_EPS1_FDSI0_GRPM1_GRVWA1_GRVWB1_GSUAMB_GLS0_ISA1151_IU1_K1_LDSTI0_LBSPPA0_LBSPPB0_LBSPPM0_LPA0_LPB0_LPM0_LRVW1_LWPMn1_MIAV0_MO40_NTn1_NTA0_NTB0_NTC0_NTD0_NTM0_NEPBS0_NLCA1_NLCB1_ONLL1_PGR1_PLR0_PKA0_SIA1_SS0_SPO0_SRVW0_SSO0_SVW1_SK0_SKFTR0_SKXCCM0_TT2_2_TLDS0_ULSGRO0_USL1_UIOFGRO0_USFGROn1_VSn1_VWA1_VWB1_WSGRA0_WSGRB0_WS64_WG8_8_1",
+          "Workgroup_Size_X": "64",
+          "Grid_Size_X": "1048576",
+          "Grid_Size_Y": "1",
+          "Grid_Size_Z": "1"
+        }
+      ],
+      "marked_operator": {
+        "operator": "torch:Tensor.__matmul__",
+        "blas_preference": "_BlasBackend.Cublaslt",
+        "layers": [
+          {
+            "module": "torch:Tensor.__matmul__.input0",
+            "shape": [
+              1,
+              32,
+              32,
+              64,
+              128
+            ],
+            "strides": [
+              8388608,
+              262144,
+              8192,
+              128,
+              1
+            ],
+            "alignment": 2097152,
+            "sha256": "2a610315433313259f08a4d94d46d0d978ac8e8eb62a82f587857d4d35b5c08f"
+          },
+          {
+            "module": "torch:Tensor.__matmul__.input1",
+            "shape": [
+              1,
+              32,
+              32,
+              128,
+              64
+            ],
+            "strides": [
+              8388608,
+              262144,
+              8192,
+              1,
+              128
+            ],
+            "alignment": 4194304,
+            "sha256": "55a8649e7b2bf176f89c0424d3099b433ef9a2fc7150d2869aaf096b9c6bccdd"
+          },
+          {
+            "module": "torch:Tensor.__matmul__",
+            "shape": [
+              1,
+              32,
+              32,
+              64,
+              64
+            ],
+            "strides": [
+              4194304,
+              131072,
+              4096,
+              64,
+              1
+            ],
+            "alignment": 524288,
+            "sha256": "caf7c2a61396f848a7987b8d7d46ea03225eb0ab1984b4fe87bda7f46e37b318"
+          }
+        ]
+      }
+    }
+  },
+  "fixed_operand_check": {
+    "identical_operands": true,
+    "numerically_different_values": 1798840,
+    "output_values": 4194304,
+    "max_abs_difference": 4.76837158203125e-07,
+    "fp64_check_batch_count": 64,
+    "max_abs_error_against_fp64": [
+      4.92672717511411e-07,
+      4.92672717511411e-07
+    ]
+  },
+  "pinned_rocblas": {
+    "1": {
+      "request": 1,
+      "prompt_tokens": 3584,
+      "ttft_probe_ns": 8217245649,
+      "argmax": 17317,
+      "dtype": "torch.bfloat16",
+      "blas_preference": "_BlasBackend.Cublas",
+      "sha256": "1267ffd0c48232a349950404268b0b6a7751c6726d77de7ca988004cfc76a80d",
+      "top": [
+        [
+          17317,
+          17.75
+        ],
+        [
+          100,
+          17.375
+        ],
+        [
+          198,
+          13.625
+        ],
+        [
+          840,
+          11.625
+        ],
+        [
+          271,
+          11.5625
+        ],
+        [
+          21033,
+          11.5
+        ],
+        [
+          695,
+          10.5
+        ],
+        [
+          4558,
+          10.375
+        ]
+      ],
+      "candidate_logits": {
+        "100": 17.375,
+        "17317": 17.75
+      },
+      "layers": [
+        {
+          "module": "torch:Tensor.__matmul__.input0",
+          "shape": [
+            1,
+            32,
+            32,
+            64,
+            128
+          ],
+          "strides": [
+            8388608,
+            262144,
+            8192,
+            128,
+            1
+          ],
+          "alignment": 8388608,
+          "sha256": "26eec24ca8fb7aaee13292e1646dd63a77422c34bb5102a955ca81191556b2f6"
+        },
+        {
+          "module": "torch:Tensor.__matmul__.input1",
+          "shape": [
+            1,
+            32,
+            32,
+            128,
+            64
+          ],
+          "strides": [
+            8388608,
+            262144,
+            8192,
+            1,
+            128
+          ],
+          "alignment": 16777216,
+          "sha256": "0f649d5f705df152f307dc7264584352483d98e05214b1b274c432ed1533867f"
+        },
+        {
+          "module": "torch:Tensor.__matmul__",
+          "shape": [
+            1,
+            32,
+            32,
+            64,
+            64
+          ],
+          "strides": [
+            4194304,
+            131072,
+            4096,
+            64,
+            1
+          ],
+          "alignment": 524288,
+          "sha256": "a896ed534007cc81cc57c6eb02d058ae9b8048ae09c1ae3e79ddfcf9f41b21fd"
+        }
+      ]
+    },
+    "2": {
+      "request": 1,
+      "prompt_tokens": 3584,
+      "ttft_probe_ns": 8149025523,
+      "argmax": 17317,
+      "dtype": "torch.bfloat16",
+      "blas_preference": "_BlasBackend.Cublas",
+      "sha256": "1267ffd0c48232a349950404268b0b6a7751c6726d77de7ca988004cfc76a80d",
+      "top": [
+        [
+          17317,
+          17.75
+        ],
+        [
+          100,
+          17.375
+        ],
+        [
+          198,
+          13.625
+        ],
+        [
+          840,
+          11.625
+        ],
+        [
+          271,
+          11.5625
+        ],
+        [
+          21033,
+          11.5
+        ],
+        [
+          695,
+          10.5
+        ],
+        [
+          4558,
+          10.375
+        ]
+      ],
+      "candidate_logits": {
+        "100": 17.375,
+        "17317": 17.75
+      },
+      "layers": [
+        {
+          "module": "torch:Tensor.__matmul__.input0",
+          "shape": [
+            1,
+            32,
+            32,
+            64,
+            128
+          ],
+          "strides": [
+            8388608,
+            262144,
+            8192,
+            128,
+            1
+          ],
+          "alignment": 16777216,
+          "sha256": "26eec24ca8fb7aaee13292e1646dd63a77422c34bb5102a955ca81191556b2f6"
+        },
+        {
+          "module": "torch:Tensor.__matmul__.input1",
+          "shape": [
+            1,
+            32,
+            32,
+            128,
+            64
+          ],
+          "strides": [
+            8388608,
+            262144,
+            8192,
+            1,
+            128
+          ],
+          "alignment": 8388608,
+          "sha256": "0f649d5f705df152f307dc7264584352483d98e05214b1b274c432ed1533867f"
+        },
+        {
+          "module": "torch:Tensor.__matmul__",
+          "shape": [
+            1,
+            32,
+            32,
+            64,
+            64
+          ],
+          "strides": [
+            4194304,
+            131072,
+            4096,
+            64,
+            1
+          ],
+          "alignment": 524288,
+          "sha256": "a896ed534007cc81cc57c6eb02d058ae9b8048ae09c1ae3e79ddfcf9f41b21fd"
+        }
+      ]
+    },
+    "3": {
+      "request": 1,
+      "prompt_tokens": 3584,
+      "ttft_probe_ns": 8169333927,
+      "argmax": 17317,
+      "dtype": "torch.bfloat16",
+      "blas_preference": "_BlasBackend.Cublas",
+      "sha256": "1267ffd0c48232a349950404268b0b6a7751c6726d77de7ca988004cfc76a80d",
+      "top": [
+        [
+          17317,
+          17.75
+        ],
+        [
+          100,
+          17.375
+        ],
+        [
+          198,
+          13.625
+        ],
+        [
+          840,
+          11.625
+        ],
+        [
+          271,
+          11.5625
+        ],
+        [
+          21033,
+          11.5
+        ],
+        [
+          695,
+          10.5
+        ],
+        [
+          4558,
+          10.375
+        ]
+      ],
+      "candidate_logits": {
+        "100": 17.375,
+        "17317": 17.75
+      },
+      "layers": [
+        {
+          "module": "torch:Tensor.__matmul__.input0",
+          "shape": [
+            1,
+            32,
+            32,
+            64,
+            128
+          ],
+          "strides": [
+            8388608,
+            262144,
+            8192,
+            128,
+            1
+          ],
+          "alignment": 2097152,
+          "sha256": "26eec24ca8fb7aaee13292e1646dd63a77422c34bb5102a955ca81191556b2f6"
+        },
+        {
+          "module": "torch:Tensor.__matmul__.input1",
+          "shape": [
+            1,
+            32,
+            32,
+            128,
+            64
+          ],
+          "strides": [
+            8388608,
+            262144,
+            8192,
+            1,
+            128
+          ],
+          "alignment": 4194304,
+          "sha256": "0f649d5f705df152f307dc7264584352483d98e05214b1b274c432ed1533867f"
+        },
+        {
+          "module": "torch:Tensor.__matmul__",
+          "shape": [
+            1,
+            32,
+            32,
+            64,
+            64
+          ],
+          "strides": [
+            4194304,
+            131072,
+            4096,
+            64,
+            1
+          ],
+          "alignment": 524288,
+          "sha256": "a896ed534007cc81cc57c6eb02d058ae9b8048ae09c1ae3e79ddfcf9f41b21fd"
+        }
+      ]
+    },
+    "4": {
+      "request": 1,
+      "prompt_tokens": 3584,
+      "ttft_probe_ns": 8150896821,
+      "argmax": 17317,
+      "dtype": "torch.bfloat16",
+      "blas_preference": "_BlasBackend.Cublas",
+      "sha256": "1267ffd0c48232a349950404268b0b6a7751c6726d77de7ca988004cfc76a80d",
+      "top": [
+        [
+          17317,
+          17.75
+        ],
+        [
+          100,
+          17.375
+        ],
+        [
+          198,
+          13.625
+        ],
+        [
+          840,
+          11.625
+        ],
+        [
+          271,
+          11.5625
+        ],
+        [
+          21033,
+          11.5
+        ],
+        [
+          695,
+          10.5
+        ],
+        [
+          4558,
+          10.375
+        ]
+      ],
+      "candidate_logits": {
+        "100": 17.375,
+        "17317": 17.75
+      },
+      "layers": [
+        {
+          "module": "torch:Tensor.__matmul__.input0",
+          "shape": [
+            1,
+            32,
+            32,
+            64,
+            128
+          ],
+          "strides": [
+            8388608,
+            262144,
+            8192,
+            128,
+            1
+          ],
+          "alignment": 2097152,
+          "sha256": "26eec24ca8fb7aaee13292e1646dd63a77422c34bb5102a955ca81191556b2f6"
+        },
+        {
+          "module": "torch:Tensor.__matmul__.input1",
+          "shape": [
+            1,
+            32,
+            32,
+            128,
+            64
+          ],
+          "strides": [
+            8388608,
+            262144,
+            8192,
+            1,
+            128
+          ],
+          "alignment": 2097152,
+          "sha256": "0f649d5f705df152f307dc7264584352483d98e05214b1b274c432ed1533867f"
+        },
+        {
+          "module": "torch:Tensor.__matmul__",
+          "shape": [
+            1,
+            32,
+            32,
+            64,
+            64
+          ],
+          "strides": [
+            4194304,
+            131072,
+            4096,
+            64,
+            1
+          ],
+          "alignment": 524288,
+          "sha256": "a896ed534007cc81cc57c6eb02d058ae9b8048ae09c1ae3e79ddfcf9f41b21fd"
+        }
+      ]
+    }
+  },
+  "isolated_replays": [
+    {
+      "mode": "default",
+      "torch_backend": "_BlasBackend.Cublaslt",
+      "digests": [
+        "2c53b25e8c1c60c7be59cf73b278189f914f766b0bf5c55c61b3b842475b6328",
+        "2c53b25e8c1c60c7be59cf73b278189f914f766b0bf5c55c61b3b842475b6328",
+        "2c53b25e8c1c60c7be59cf73b278189f914f766b0bf5c55c61b3b842475b6328"
+      ],
+      "matches_model": [
+        [
+          1
+        ],
+        [
+          1
+        ],
+        [
+          1
+        ]
+      ]
+    },
+    {
+      "mode": "rocblas_tensile",
+      "torch_backend": "_BlasBackend.Cublaslt",
+      "digests": [
+        "2c53b25e8c1c60c7be59cf73b278189f914f766b0bf5c55c61b3b842475b6328",
+        "2c53b25e8c1c60c7be59cf73b278189f914f766b0bf5c55c61b3b842475b6328",
+        "2c53b25e8c1c60c7be59cf73b278189f914f766b0bf5c55c61b3b842475b6328"
+      ],
+      "matches_model": [
+        [
+          1
+        ],
+        [
+          1
+        ],
+        [
+          1
+        ]
+      ]
+    },
+    {
+      "mode": "default",
+      "torch_backend": "_BlasBackend.Cublaslt",
+      "digests": [
+        "2c53b25e8c1c60c7be59cf73b278189f914f766b0bf5c55c61b3b842475b6328",
+        "2c53b25e8c1c60c7be59cf73b278189f914f766b0bf5c55c61b3b842475b6328",
+        "2c53b25e8c1c60c7be59cf73b278189f914f766b0bf5c55c61b3b842475b6328"
+      ],
+      "matches_model": [
+        [
+          1
+        ],
+        [
+          1
+        ],
+        [
+          1
+        ]
+      ]
+    },
+    {
+      "mode": "rocblas_tensile",
+      "torch_backend": "_BlasBackend.Cublaslt",
+      "digests": [
+        "2c53b25e8c1c60c7be59cf73b278189f914f766b0bf5c55c61b3b842475b6328",
+        "2c53b25e8c1c60c7be59cf73b278189f914f766b0bf5c55c61b3b842475b6328",
+        "2c53b25e8c1c60c7be59cf73b278189f914f766b0bf5c55c61b3b842475b6328"
+      ],
+      "matches_model": [
+        [
+          1
+        ],
+        [
+          1
+        ],
+        [
+          1
+        ]
+      ]
+    },
+    {
+      "mode": "default",
+      "torch_backend": "_BlasBackend.Cublaslt",
+      "digests": [
+        "2c53b25e8c1c60c7be59cf73b278189f914f766b0bf5c55c61b3b842475b6328",
+        "2c53b25e8c1c60c7be59cf73b278189f914f766b0bf5c55c61b3b842475b6328",
+        "2c53b25e8c1c60c7be59cf73b278189f914f766b0bf5c55c61b3b842475b6328"
+      ],
+      "matches_model": [
+        [
+          1
+        ],
+        [
+          1
+        ],
+        [
+          1
+        ]
+      ]
+    },
+    {
+      "mode": "rocblas_tensile",
+      "torch_backend": "_BlasBackend.Cublaslt",
+      "digests": [
+        "2c53b25e8c1c60c7be59cf73b278189f914f766b0bf5c55c61b3b842475b6328",
+        "2c53b25e8c1c60c7be59cf73b278189f914f766b0bf5c55c61b3b842475b6328",
+        "2c53b25e8c1c60c7be59cf73b278189f914f766b0bf5c55c61b3b842475b6328"
+      ],
+      "matches_model": [
+        [
+          1
+        ],
+        [
+          1
+        ],
+        [
+          1
+        ]
+      ]
+    },
+    {
+      "mode": "default",
+      "torch_backend": "_BlasBackend.Cublaslt",
+      "digests": [
+        "2c53b25e8c1c60c7be59cf73b278189f914f766b0bf5c55c61b3b842475b6328",
+        "2c53b25e8c1c60c7be59cf73b278189f914f766b0bf5c55c61b3b842475b6328",
+        "2c53b25e8c1c60c7be59cf73b278189f914f766b0bf5c55c61b3b842475b6328"
+      ],
+      "matches_model": [
+        [
+          1
+        ],
+        [
+          1
+        ],
+        [
+          1
+        ]
+      ]
+    },
+    {
+      "mode": "rocblas_tensile",
+      "torch_backend": "_BlasBackend.Cublaslt",
+      "digests": [
+        "2c53b25e8c1c60c7be59cf73b278189f914f766b0bf5c55c61b3b842475b6328",
+        "2c53b25e8c1c60c7be59cf73b278189f914f766b0bf5c55c61b3b842475b6328",
+        "2c53b25e8c1c60c7be59cf73b278189f914f766b0bf5c55c61b3b842475b6328"
+      ],
+      "matches_model": [
+        [
+          1
+        ],
+        [
+          1
+        ],
+        [
+          1
+        ]
+      ]
+    },
+    {
+      "mode": "default",
+      "torch_backend": "_BlasBackend.Cublaslt",
+      "digests": [
+        "2c53b25e8c1c60c7be59cf73b278189f914f766b0bf5c55c61b3b842475b6328",
+        "2c53b25e8c1c60c7be59cf73b278189f914f766b0bf5c55c61b3b842475b6328",
+        "2c53b25e8c1c60c7be59cf73b278189f914f766b0bf5c55c61b3b842475b6328"
+      ],
+      "matches_model": [
+        [
+          1
+        ],
+        [
+          1
+        ],
+        [
+          1
+        ]
+      ]
+    },
+    {
+      "mode": "rocblas_tensile",
+      "torch_backend": "_BlasBackend.Cublaslt",
+      "digests": [
+        "2c53b25e8c1c60c7be59cf73b278189f914f766b0bf5c55c61b3b842475b6328",
+        "2c53b25e8c1c60c7be59cf73b278189f914f766b0bf5c55c61b3b842475b6328",
+        "2c53b25e8c1c60c7be59cf73b278189f914f766b0bf5c55c61b3b842475b6328"
+      ],
+      "matches_model": [
+        [
+          1
+        ],
+        [
+          1
+        ],
+        [
+          1
+        ]
+      ]
+    },
+    {
+      "mode": "rocblas_lt",
+      "torch_backend": "_BlasBackend.Cublaslt",
+      "digests": [
+        "2c53b25e8c1c60c7be59cf73b278189f914f766b0bf5c55c61b3b842475b6328",
+        "2c53b25e8c1c60c7be59cf73b278189f914f766b0bf5c55c61b3b842475b6328",
+        "2c53b25e8c1c60c7be59cf73b278189f914f766b0bf5c55c61b3b842475b6328"
+      ],
+      "matches_model": [
+        [
+          1
+        ],
+        [
+          1
+        ],
+        [
+          1
+        ]
+      ]
+    },
+    {
+      "mode": "no_atomics",
+      "torch_backend": "_BlasBackend.Cublaslt",
+      "digests": [
+        "2c53b25e8c1c60c7be59cf73b278189f914f766b0bf5c55c61b3b842475b6328",
+        "2c53b25e8c1c60c7be59cf73b278189f914f766b0bf5c55c61b3b842475b6328",
+        "2c53b25e8c1c60c7be59cf73b278189f914f766b0bf5c55c61b3b842475b6328"
+      ],
+      "matches_model": [
+        [
+          1
+        ],
+        [
+          1
+        ],
+        [
+          1
+        ]
+      ]
+    },
+    {
+      "mode": "rocblas_lt",
+      "torch_backend": "_BlasBackend.Cublaslt",
+      "digests": [
+        "2c53b25e8c1c60c7be59cf73b278189f914f766b0bf5c55c61b3b842475b6328",
+        "2c53b25e8c1c60c7be59cf73b278189f914f766b0bf5c55c61b3b842475b6328",
+        "2c53b25e8c1c60c7be59cf73b278189f914f766b0bf5c55c61b3b842475b6328"
+      ],
+      "matches_model": [
+        [
+          1
+        ],
+        [
+          1
+        ],
+        [
+          1
+        ]
+      ]
+    },
+    {
+      "mode": "no_atomics",
+      "torch_backend": "_BlasBackend.Cublaslt",
+      "digests": [
+        "2c53b25e8c1c60c7be59cf73b278189f914f766b0bf5c55c61b3b842475b6328",
+        "2c53b25e8c1c60c7be59cf73b278189f914f766b0bf5c55c61b3b842475b6328",
+        "2c53b25e8c1c60c7be59cf73b278189f914f766b0bf5c55c61b3b842475b6328"
+      ],
+      "matches_model": [
+        [
+          1
+        ],
+        [
+          1
+        ],
+        [
+          1
+        ]
+      ]
+    },
+    {
+      "mode": "rocblas_lt",
+      "torch_backend": "_BlasBackend.Cublaslt",
+      "digests": [
+        "2c53b25e8c1c60c7be59cf73b278189f914f766b0bf5c55c61b3b842475b6328",
+        "2c53b25e8c1c60c7be59cf73b278189f914f766b0bf5c55c61b3b842475b6328",
+        "2c53b25e8c1c60c7be59cf73b278189f914f766b0bf5c55c61b3b842475b6328"
+      ],
+      "matches_model": [
+        [
+          1
+        ],
+        [
+          1
+        ],
+        [
+          1
+        ]
+      ]
+    },
+    {
+      "mode": "no_atomics",
+      "torch_backend": "_BlasBackend.Cublaslt",
+      "digests": [
+        "2c53b25e8c1c60c7be59cf73b278189f914f766b0bf5c55c61b3b842475b6328",
+        "2c53b25e8c1c60c7be59cf73b278189f914f766b0bf5c55c61b3b842475b6328",
+        "2c53b25e8c1c60c7be59cf73b278189f914f766b0bf5c55c61b3b842475b6328"
+      ],
+      "matches_model": [
+        [
+          1
+        ],
+        [
+          1
+        ],
+        [
+          1
+        ]
+      ]
+    }
+  ]
+}
