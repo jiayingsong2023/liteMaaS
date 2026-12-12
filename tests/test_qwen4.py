@@ -384,6 +384,56 @@ def test_fused_gdn_recurrence_tracks_float32_reference_state() -> None:
         torch.testing.assert_close(actual, expected, atol=0.00025, rtol=0.009)
 
 
+@pytest.mark.skipif(not torch.cuda.is_available() or not torch.version.hip, reason="requires ROCm")
+@pytest.mark.parametrize("sigmoid", (False, True))
+def test_fused_gdn_output_norm_preserves_bf16_bits(sigmoid: bool) -> None:
+    from mini_pd_engine.qwen4_gdn import decode_output_norm
+
+    if torch.cuda.get_device_properties(0).gcnArchName.split(":")[0] != "gfx1151":
+        pytest.skip("requires gfx1151")
+    generator = torch.Generator(device="cuda").manual_seed(823)
+    for hidden_scale, gate_scale in ((0.007, 0.5), (0.02, 1), (0.2, 1), (1, 1), (1, 3), (3, 8), (30, 1), (100, 10)):
+        for _ in range(8):
+            hidden = (torch.randn((32, 128), device="cuda", generator=generator) * hidden_scale).bfloat16()
+            gate = (torch.randn((32, 128), device="cuda", generator=generator) * gate_scale).bfloat16()
+            weight = (1 + torch.randn(128, device="cuda", generator=generator) * 0.2).bfloat16()
+            fp32 = hidden.float()
+            normalized = fp32 * torch.rsqrt(fp32.pow(2).mean(-1, keepdim=True) + 1e-6)
+            activated = gate.float().sigmoid() if sigmoid else torch.nn.functional.silu(gate.float())
+            expected = (weight * normalized.bfloat16() * activated).bfloat16()
+            actual = decode_output_norm(hidden, gate, weight, 1e-6, sigmoid=sigmoid)
+            assert torch.equal(actual.view(torch.int16), expected.view(torch.int16))
+
+
+@pytest.mark.skipif(not torch.cuda.is_available() or not torch.version.hip, reason="requires ROCm")
+def test_integer_expert_row_tuning_preserves_fp32_and_bf16_bits() -> None:
+    from mini_pd_engine.qwen4_int8 import integer_projection
+
+    if torch.cuda.get_device_properties(0).gcnArchName.split(":")[0] != "gfx1151":
+        pytest.skip("requires gfx1151")
+    generator = torch.Generator(device="cuda").manual_seed(32768)
+    gate_blocks = 1024 * 8
+    packed = torch.randint(0, 256, (8, gate_blocks + 2048 * 2, 144), device="cuda", dtype=torch.uint8,
+                           generator=generator)
+    factors = packed[..., :4].view(torch.float16)
+    factors.copy_((torch.rand(factors.shape, device="cuda", generator=generator) / 8192).half())
+    slab = packed.flatten(1)
+    routing = torch.arange(8, device="cuda", dtype=torch.int32)
+    for shape, rows, offset, shared in (((1, 2048), 1024, 0, True), ((8, 1024), 2048, gate_blocks * 144, False)):
+        for dtype, bits in ((torch.float32, torch.int32), (torch.bfloat16, torch.int16)):
+            expected = torch.empty((8, rows), device="cuda", dtype=dtype)
+            actual = torch.empty_like(expected)
+            for sample in range(4):
+                activations = torch.randn(shape, device="cuda", dtype=torch.bfloat16, generator=generator)
+                if sample == 0:
+                    activations.zero_()
+                integer_projection(activations, slab, routing, expected, offset=offset, shared=shared, fused_swiglu=not shared)
+                integer_projection(
+                    activations, slab, routing, actual, offset=offset, shared=shared, fused_swiglu=not shared, tune_rows=True,
+                )
+                assert torch.equal(actual.view(bits), expected.view(bits))
+
+
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="Triton requires a GPU")
 def test_gdn_pairwise_decay_fusion_is_bitwise_equal() -> None:
     from mini_pd_engine.qwen4_gdn_prefill import pairwise_decay_masked

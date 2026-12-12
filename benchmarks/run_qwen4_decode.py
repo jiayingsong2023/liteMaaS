@@ -13,8 +13,9 @@ import torch
 
 from mini_pd_engine.gguf import open_qwen4_gguf
 from mini_pd_engine.qwen4 import (
-    ReferenceModel, configure_qwen4_blas, gdn_q8_cache_projections, generate, load_reference, prefill_prompt,
+    DiskExperts, ReferenceModel, configure_qwen4_blas, gdn_q8_cache_projections, generate, load_reference, prefill_prompt,
 )
+from mini_pd_engine.qwen4_gdn import SingleTokenGatedDeltaNet
 from run_qwen4_comparison import PROMPTS, get_llama, sample_memory
 
 
@@ -112,12 +113,15 @@ def main() -> None:
     parser.add_argument("--compare-qsa-shared-q8", action="store_true", help="Compare shared and separate QSA quantization")
     parser.add_argument("--profile-qsa-steps", type=int, default=0, help="Profile the final Decode steps in separate requests")
     parser.add_argument("--profile-qsa-index-details", action="store_true", help="Time the direct QSA index stages")
-    parser.add_argument("--profile-eager-gdn-steps", type=int, default=0, help="Run the last profiled steps eagerly for GDN attribution")
+    parser.add_argument("--profile-eager-gdn-steps", type=int, default=0, help="Time GDN and routed experts in the final eager steps")
     parser.add_argument("--resident-expert-routing", choices=("cpu", "gpu"))
     parser.add_argument("--q8-shared-experts", action="store_true")
     parser.add_argument("--graph-decode-blocks", action="store_true")
     parser.add_argument("--decode-segments", choices=("eager", "graph"))
     parser.add_argument("--expert-activation", choices=("bf16", "gate-up", "all"), default="bf16")
+    parser.add_argument("--tune-expert-rows", action="store_true")
+    parser.add_argument("--fuse-gdn-output-norm", action="store_true")
+    parser.add_argument("--compare-projection-kernels", choices=("expert-rows", "gdn-output-norm", "both"))
     parser.add_argument("--fused-hyper-connection", action="store_true")
     parser.add_argument("--integer-q8-projections", action="store_true")
     parser.add_argument("--gdn-q8-global-cache", action="store_true", help="Use the .cg hint for grouped GDN weights")
@@ -149,22 +153,26 @@ def main() -> None:
     if (args.reserve_qsa_kv or args.compare_reserved_qsa_kv) and not (args.qsa_decode and args.decode_segments):
         parser.error("QSA KV reservation requires indexed and segmented Decode")
     optimize_index = args.optimize_qsa_index or args.compare_qsa_index
+    compare_rows = args.compare_projection_kernels in ("expert-rows", "both")
+    compare_norm = args.compare_projection_kernels in ("gdn-output-norm", "both")
     if optimize_index and not (args.qsa_decode and args.direct_qsa_index and args.decode_segments):
         parser.error("QSA index optimization requires direct indexing and segmented Decode")
     if args.llama_server and (args.reserve_qsa_kv or args.compare_reserved_qsa_kv or args.profile_qsa_steps
                               or args.qsa_shared_q8 or args.compare_qsa_shared_q8
-                              or args.gdn_q8_global_cache or args.compare_gdn_q8_cache or optimize_index):
+                              or args.gdn_q8_global_cache or args.compare_gdn_q8_cache or optimize_index
+                              or args.tune_expert_rows or args.fuse_gdn_output_norm or args.compare_projection_kernels):
         parser.error("Decode experiments and profiling apply to the native runner")
     comparisons = (
         args.compare_reserved_qsa_kv, args.compare_qsa_shared_q8, args.compare_gdn_q8_cache, args.compare_qsa_index,
+        bool(args.compare_projection_kernels),
     )
     comparison = any(comparisons)
     if sum(comparisons) > 1:
         parser.error("compare one optimization at a time")
     if comparison and (args.replay_ids is not None or args.warmup_rounds < 1):
         parser.error("the Decode comparison requires free-running generation and at least one warmup")
-    if args.compare_gdn_q8_cache and args.trace_decode is not None:
-        parser.error("capture a single GDN cache mode when tracing Decode")
+    if (args.compare_gdn_q8_cache or args.compare_projection_kernels) and args.trace_decode is not None:
+        parser.error("capture a single kernel configuration when tracing Decode")
     if comparison and args.short_qsa_graph and args.prompt_tokens + args.output_tokens <= 128:
         parser.error("the Decode comparison requires the dynamic path")
     if not 0 <= args.profile_qsa_steps < args.output_tokens or (args.profile_qsa_steps and not args.decode_segments):
@@ -221,17 +229,22 @@ def main() -> None:
                 qsa_shared_q8=args.qsa_shared_q8 or args.compare_qsa_shared_q8,
                 gdn_q8_global_cache=args.gdn_q8_global_cache or args.compare_gdn_q8_cache,
                 optimize_qsa_index=optimize_index,
+                tune_expert_rows=args.tune_expert_rows or compare_rows,
+                fuse_gdn_output_norm=args.fuse_gdn_output_norm or compare_norm,
             )
             torch.cuda.synchronize()
             load_ns = perf_counter_ns() - start
             modes = (False, True) if comparison else (False,)
             gdn_projections = gdn_q8_cache_projections(model.model) if args.compare_gdn_q8_cache else []
-            cache_segments = None
-            if args.compare_gdn_q8_cache and model.segments is not None and model.segments.replay:
-                # Each arm must replay kernels with its own compile-time cache hint.
-                cache_segments = copy(model.segments)
-                cache_segments.graphs = {}
-                cache_segments.replays = 0
+            tuned_experts = [m for m in model.model.modules() if isinstance(m, DiskExperts)] if compare_rows else []
+            tuned_gdn = [m for m in model.model.modules() if isinstance(m, SingleTokenGatedDeltaNet)] if compare_norm else []
+            candidate_segments = None
+            if ((args.compare_gdn_q8_cache or args.compare_projection_kernels)
+                    and model.segments is not None and model.segments.replay):
+                # Each arm captures and replays its own kernel configuration.
+                candidate_segments = copy(model.segments)
+                candidate_segments.graphs = {}
+                candidate_segments.replays = 0
             layers = []
             if args.compare_qsa_shared_q8:
                 from mini_pd_engine.qwen4_qsa import SingleTokenQSA
@@ -246,7 +259,11 @@ def main() -> None:
                 reserved = enabled if args.compare_reserved_qsa_kv else args.reserve_qsa_kv
                 for projection in gdn_projections:
                     projection.group_weight_cache = ".cg" if enabled else ""
-                segments = cache_segments if enabled and cache_segments is not None else model.segments
+                for expert in tuned_experts:
+                    expert.tune_rows = enabled
+                for gdn in tuned_gdn:
+                    gdn.fused_output_norm = enabled
+                segments = candidate_segments if enabled and candidate_segments is not None else model.segments
                 optimized = enabled if args.compare_qsa_index else args.optimize_qsa_index
                 return generate(
                     replace(model, reserve_qsa_kv=reserved, segments=segments, optimize_qsa_index=optimized),
@@ -270,6 +287,8 @@ def main() -> None:
                     trial["qsa_shared_q8"] = enabled if args.compare_qsa_shared_q8 else args.qsa_shared_q8
                     trial["gdn_q8_global_cache"] = enabled if args.compare_gdn_q8_cache else args.gdn_q8_global_cache
                     trial["optimize_qsa_index"] = enabled if args.compare_qsa_index else args.optimize_qsa_index
+                    trial["tune_expert_rows"] = enabled if compare_rows else args.tune_expert_rows
+                    trial["fuse_gdn_output_norm"] = enabled if compare_norm else args.fuse_gdn_output_norm
                     trial["block"] = block + 1
                     trials.append(trial)
                     if comparison:
@@ -291,6 +310,8 @@ def main() -> None:
                     "qsa_shared_q8": enabled if args.compare_qsa_shared_q8 else args.qsa_shared_q8,
                     "gdn_q8_global_cache": enabled if args.compare_gdn_q8_cache else args.gdn_q8_global_cache,
                     "optimize_qsa_index": enabled if args.compare_qsa_index else args.optimize_qsa_index,
+                    "tune_expert_rows": enabled if compare_rows else args.tune_expert_rows,
+                    "fuse_gdn_output_norm": enabled if compare_norm else args.fuse_gdn_output_norm,
                     "qsa_selection": selections,
                     "timings": timings, "output_ids": trial["output_ids"],
                 })
@@ -317,7 +338,11 @@ def main() -> None:
         "compare_qsa_shared_q8": args.compare_qsa_shared_q8,
         "gdn_q8_global_cache": args.gdn_q8_global_cache,
         "compare_gdn_q8_cache": args.compare_gdn_q8_cache,
-        "gdn_q8_cache_graph_replays": cache_segments.replays if cache_segments is not None else 0,
+        "gdn_q8_cache_graph_replays": candidate_segments.replays if args.compare_gdn_q8_cache and candidate_segments else 0,
+        "tune_expert_rows": args.tune_expert_rows,
+        "fuse_gdn_output_norm": args.fuse_gdn_output_norm,
+        "compare_projection_kernels": args.compare_projection_kernels,
+        "projection_candidate_graph_replays": candidate_segments.replays if args.compare_projection_kernels and candidate_segments else 0,
         "profile_qsa_steps": args.profile_qsa_steps,
         "profile_qsa_index_details": args.profile_qsa_index_details,
         "profile_eager_gdn_steps": args.profile_eager_gdn_steps,
@@ -359,6 +384,16 @@ def main() -> None:
         baseline, candidate = (profile["qsa_selection"] for profile in profiles)
         if not baseline["calls"] or baseline != candidate:
             raise SystemExit("QSA index comparison requires identical nonempty ordered KV selections")
+    if args.profile_eager_gdn_steps and args.compare_projection_kernels:
+        stages = profiles[1]["timings"]
+        if compare_rows:
+            expected = ["moe_gate_up_matvec_full_rows"]
+            if args.expert_activation == "all":
+                expected.append("moe_down_matvec_full_rows")
+            if any(stage not in stages for stage in expected):
+                raise SystemExit("Decode profiling did not exercise the tuned expert row tiles")
+        if compare_norm and "gdn_output_norm_fused" not in stages:
+            raise SystemExit("Decode profiling did not exercise the fused output normalization")
 
 
 if __name__ == "__main__":

@@ -9,6 +9,7 @@ from torch import nn
 from torch.nn import functional as F
 import triton
 from triton import language as tl
+from triton.language.extra import libdevice
 
 if TYPE_CHECKING:
     from .qwen4_gdn_prefill import PairedPrefillScanGraph
@@ -103,6 +104,31 @@ def recurrent_step(
     return output, fresh
 
 
+@triton.jit
+def _gated_output_norm(Hidden, Gate, Weight, Output, EPS: tl.constexpr, SIGMOID: tl.constexpr):
+    # Hidden/Gate [value head][128 channels]. One CTA normalizes one head.
+    row = tl.program_id(0) * 128 + tl.arange(0, 128)
+    x = tl.load(Hidden + row).to(tl.float32)
+    z = tl.load(Gate + row).to(tl.float32)
+    w = tl.load(Weight + tl.arange(0, 128)).to(tl.float32)
+    variance = tl.sum(x * x, axis=0) * (1.0 / 128.0)
+    # The reference rounds after RMS scaling and again after the BF16 weight multiply.
+    normalized = (x * tl.rsqrt(variance + EPS)).to(tl.bfloat16).to(tl.float32)
+    weighted = (normalized * w).to(tl.bfloat16).to(tl.float32)
+    activated = tl.div_rn(1.0 if SIGMOID else z, 1.0 + libdevice.exp(-z))
+    tl.store(Output + row, weighted * activated)
+
+
+def decode_output_norm(
+    hidden: torch.Tensor, gate: torch.Tensor, weight: torch.Tensor, eps: float, *, sigmoid: bool,
+) -> torch.Tensor:
+    output = torch.empty_like(hidden)
+    _gated_output_norm[(hidden.shape[0],)](
+        hidden, gate, weight, output, eps, sigmoid, num_warps=1, enable_fp_fusion=False,
+    )
+    return output
+
+
 class SingleTokenGatedDeltaNet(nn.Module):
     """Dispatch fused Decode and optional multi-token Prefill."""
 
@@ -110,6 +136,7 @@ class SingleTokenGatedDeltaNet(nn.Module):
         self, reference: nn.Module, *, fused_convolution: bool = False, join_projections: bool = False,
         fused_prefill: bool = False, prefill_scan_mode: str = "reference",
         prefill_scan_graph: PairedPrefillScanGraph | None = None,
+        fused_output_norm: bool = False,
     ) -> None:
         super().__init__()
         self.reference = reference
@@ -117,6 +144,7 @@ class SingleTokenGatedDeltaNet(nn.Module):
         self.fused_prefill = fused_prefill
         self.prefill_scan_mode = prefill_scan_mode
         self.prefill_scan_graph = prefill_scan_graph
+        self.fused_output_norm = fused_output_norm
         self.joined = None
         if join_projections:
             from .qwen4_q8 import Q8Projection, join_projections as join_q8
@@ -172,7 +200,17 @@ class SingleTokenGatedDeltaNet(nn.Module):
             q.view(1, 1, -1, 128), k.view(1, 1, -1, 128), v.view(1, 1, -1, 128), g, beta, state,
         )
         cache.update_recurrent_state(fresh, layer.layer_idx)
-        return layer.out_proj(layer.norm(attended.reshape(-1, 128), z.reshape(-1, 128)).reshape(1, 1, -1))
+        attended, z = attended.reshape(-1, 128), z.reshape(-1, 128)
+        norm = layer.norm
+        if (self.fused_output_norm and norm.activation in ("sigmoid", "silu") and norm.weight.shape == (128,)
+                and norm.weight.dtype == z.dtype == torch.bfloat16 and norm.weight.is_contiguous()
+                and z.is_contiguous() and attended.is_contiguous()):
+            normalized = decode_output_norm(
+                attended, z, norm.weight, norm.variance_epsilon, sigmoid=norm.activation == "sigmoid",
+            )
+        else:
+            normalized = norm(attended, z)
+        return layer.out_proj(normalized.reshape(1, 1, -1))
 
     def _prefill(
         self, hidden: torch.Tensor, cache: Any, state: torch.Tensor | None, **kwargs: Any,

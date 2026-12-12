@@ -105,7 +105,7 @@ def single_token_topk(
 
 def packed_expert_forward(
     hidden: torch.Tensor, slab: torch.Tensor, routing: torch.Tensor, scores: torch.Tensor,
-    intermediate: int, *, activation_bits: str = "bf16",
+    intermediate: int, *, activation_bits: str = "bf16", tune_rows: bool = False,
 ) -> torch.Tensor:
     """Evaluate one token using packed slots and the score positions in routing[1]."""
     width = hidden.shape[-1]
@@ -122,10 +122,13 @@ def packed_expert_forward(
     else:
         from .qwen4_int8 import integer_projection
 
-        integer_projection(hidden, slab, routing, projections)
+        integer_projection(hidden, slab, routing, projections, tune_rows=tune_rows)
     down_offset = 2 * intermediate * (width // 256 * 144)
     if activation_bits == "all":
-        integer_projection(projections, slab, routing, values, offset=down_offset, shared=False, fused_swiglu=True)
+        integer_projection(
+            projections, slab, routing, values, offset=down_offset, shared=False, fused_swiglu=True,
+            tune_rows=tune_rows,
+        )
     else:
         gate, up = projections.chunk(2, dim=-1)
         activated = F.silu(gate) * up

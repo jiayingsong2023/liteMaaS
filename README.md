@@ -352,6 +352,8 @@ The Qwen4 ROCm CLI and long Decode benchmark select rocBLAS at startup for repea
 
 On gfx1151, use `--gdn-q8-global-cache` to experiment with the `.cg` weight-read hint for grouped GDN Q8 Decode. Run the native benchmark with `--compare-gdn-q8-cache` to compare the two modes after warming their HIP graphs. [GDN Q8 Decode measurements](docs/verification.md#qwen4-gdn-q8-decode-profiling-and-weight-reads)
 
+On gfx1151, `--tune-expert-rows` specializes the integer MoE projections for the full gate/up and down row tiles. `--fuse-gdn-output-norm` fuses the gated BF16 normalization before the GDN output projection. Use `--compare-projection-kernels both` to test the two options together with independent warmed graph captures. [MoE and GDN Decode measurements](docs/verification.md#qwen4-moe-projections-and-gdn-output-normalization)
+
 Use `--fused-q8-prefill-dequant` with Q8 projections to materialize the same BF16 weights in one kernel per row tile. It preserves the projection's existing GEMM sizes and works with the reference GDN and QSA Prefill paths. [Q8 Prefill parity measurements](docs/verification.md#qwen4-bitwise-q8-prefill-materialization)
 
 ## Verify

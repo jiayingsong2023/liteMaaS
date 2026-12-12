@@ -801,6 +801,49 @@ For the shared Q8 experiment, replace the comparison and profiling flags with `-
 
 [32K index A/B and shared Q8 rerun](../benchmarks/results/2026-12-12/qwen4-qsa-index-decode/)
 
+### Qwen4 MoE projections and GDN output normalization
+
+The Radeon 8060S ran the pinned rocBLAS workload with 512 output tokens at 4K and 32K. One uninstrumented request followed each warmup. A separate profile request replayed recurrent graphs for 24 steps and executed the last eight steps eagerly to expose their internal operations. Both profile requests produced the same 512 IDs as their uninstrumented controls. The table gives aggregate stream intervals per token. Eager event intervals can include host dispatch gaps.
+
+| Operation | 4K mean | 32K median |
+|---|---:|---:|
+| Recurrent spans with graph replay | 32.18 ms | 27.77 ms |
+| GDN Q8 input projection | 5.00 ms | 5.22 ms |
+| GDN gate projections | 0.40 ms | 0.34 ms |
+| GDN convolution | 0.51 ms | 0.32 ms |
+| GDN recurrence | 1.80 ms | 1.66 ms |
+| GDN state copy | 0.56 ms | 0.51 ms |
+| GDN gated output normalization | 5.56 ms | 3.89 ms |
+| GDN Q8 output projection | 2.66 ms | 2.60 ms |
+| MoE router | 2.27 ms | 1.57 ms |
+| Resident expert slot mapping | 1.13 ms | 0.78 ms |
+| Routed experts gate/up quantization | 1.16 ms | 0.59 ms |
+| Routed experts gate/up matvec | 3.53 ms | 3.08 ms |
+| Routed experts down SwiGLU and quantization | 0.75 ms | 0.43 ms |
+| Routed experts down matvec | 2.73 ms | 2.40 ms |
+| Routed expert output combine | 0.60 ms | 0.42 ms |
+
+The tuned Q4_K projections use four rows per gate/up block and eight rows per down block for the Qwen4-35B integer shapes. The GPU grid covers whole output row blocks, allowing those loads and stores to omit a row mask. Activation quantization and FP32 accumulation keep their existing order. In the 16-bank probe, the gate/up matvec went from 52.87 to 49.21 µs and the down matvec from 45.02 to 34.71 µs. Both passed FP32 and BF16 bit comparisons. Several alternate tile shapes changed the FP32 results. The selected blocks used 55 and 37 VGPRs per thread.
+
+The fused GDN output normalization performs the 128-channel RMS reduction, BF16 scale and weight roundings, FP32 gate activation, and final BF16 store in one kernel. The Qwen4-35B checkpoint uses a Sigmoid output gate. The OCML exponential and rounded division form matched all 262,144 sampled BF16 outputs for each of Sigmoid and SiLU. The production Sigmoid kernel used 38 VGPRs per thread and measured 57.17 → 3.30 µs in a 16-bank graph probe. The initial SiLU graph probe measured 84.83 → 5.15 µs in a separate run.
+
+The initial 4K A/B exercised the tuned MoE projections and the reference Sigmoid norm. Its two 512-token pairs matched every control ID, with median throughput of 16.52 → 17.06 tok/s and median P95 of 64.34 → 61.28 ms. The paired median gain was 3.26%. This run caught the checkpoint's gate type before the fused Sigmoid integration was measured.
+
+The combined 4K profile recorded the fused normalization on all 240 sampled GDN calls and full row tiles on all 320 sampled calls of each expert matvec. The median eager stream interval for gated normalization fell from 4.91 to 0.81 ms per token. The median recurrent graph span interval went from 33.63 to 28.88 ms per token in the preceding 24 graph steps.
+
+The combined A/B used two alternating pairs at each length and produced the archived rocBLAS sequence at all 512 positions in every timed and profiled request. The 4K pairs ran on battery. The 32K system switched to AC during warmup and both measured pairs ran on AC. Each context uses its own same-session control.
+
+| Context | Median Decode throughput | Paired throughput change | Median P95 Decode interval |
+|---|---:|---:|---:|
+| 4K | 16.72 → 17.76 tok/s | +6.22% (+6.14% to +6.30%) | 63.84 → 59.38 ms |
+| 32K | 18.08 → 19.02 tok/s | +5.22% (+4.59% to +5.84%) | 57.30 → 54.46 ms |
+
+The native CLI reproduced the archived first eight 4K IDs with both optimizations enabled. The locked suite passed 230 tests with three overlay-dependent skips. All 66 Qwen4 and QSA tests passed with the overlay.
+
+Use `--profile-qsa-steps 32 --profile-eager-gdn-steps 8` with `native_flags` above for the standalone profile. To measure the two optimizations on the same loaded model, add `--compare-projection-kernels both --rounds 2`. Use `expert-rows` or `gdn-output-norm` for a single experiment. Each arm warms and replays its own recurrent graph captures.
+
+[Profiles, projection probes and paired requests](../benchmarks/results/2026-12-12/qwen4-moe-gdn-decode/)
+
 ### Qwen4 bitwise Q8 Prefill materialization
 
 The fused kernel reads the existing Q8_0 codes and FP16 scales, multiplies in FP32, and stores each result in BF16. The Prefill path keeps the existing output-row partitions and runs the same `F.linear` calls. The single-token Q8 path keeps its existing dispatch. The new option also works with the reference GDN and attention implementations.

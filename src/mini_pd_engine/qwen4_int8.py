@@ -41,7 +41,7 @@ def _quantize32(
 def _integer_matvec(
     Factors, Words, Metadata, Routing, Codes, Scales, Sums, Output,
     SLOT_BYTES: tl.constexpr, OFFSET: tl.constexpr, K: tl.constexpr, N: tl.constexpr,
-    ROWS: tl.constexpr, PAIRS: tl.constexpr, SHARED: tl.constexpr,
+    ROWS: tl.constexpr, PAIRS: tl.constexpr, SHARED: tl.constexpr, FULL_ROWS: tl.constexpr = False,
 ):
     # Expert slot [N][Q4_K block]. A block contains four low/high nibble pairs.
     # CTA [row tile][paired groups][8 words]; each weight word serves both dots.
@@ -52,6 +52,8 @@ def _integer_matvec(
     word = tl.arange(0, 8)
     base = slot * SLOT_BYTES + OFFSET + row[:, None] * (K // 256 * 144)
     valid = row[:, None] < N
+    row_mask = None if FULL_ROWS else valid
+    fill = None if FULL_ROWS else 0
     x_base = 0 if SHARED else expert * (K // 32)
     acc = tl.full((ROWS, PAIRS), 0.0, tl.float32)
     for start in range(0, K // 64, PAIRS):
@@ -61,15 +63,15 @@ def _integer_matvec(
         full = p % 4 < 2
         # The first four groups use the low six metadata bits. The last four
         # combine the first metadata words' high bits with extra nibbles.
-        s = tl.load(Metadata + block // 2 + 2 + bytepair, valid, 0).to(tl.int32)
-        m = tl.load(Metadata + block // 2 + 4 + bytepair, valid, 0).to(tl.int32)
-        e = tl.load(Metadata + block // 2 + 6 + bytepair, valid, 0).to(tl.int32)
+        s = tl.load(Metadata + block // 2 + 2 + bytepair, row_mask, fill).to(tl.int32)
+        m = tl.load(Metadata + block // 2 + 4 + bytepair, row_mask, fill).to(tl.int32)
+        e = tl.load(Metadata + block // 2 + 6 + bytepair, row_mask, fill).to(tl.int32)
         scale_lo = tl.where(full, s & 63, ((s & 0x00c0) >> 2) | (e & 15))
         scale_hi = tl.where(full, (s >> 8) & 63, ((s & 0xc000) >> 10) | ((e >> 8) & 15))
         min_lo = tl.where(full, m & 63, ((m & 0x00c0) >> 2) | ((e >> 4) & 15))
         min_hi = tl.where(full, (m >> 8) & 63, ((m & 0xc000) >> 10) | ((e >> 12) & 15))
         offset = (block // 4 + 4 + (p % 4) * 8)[:, :, None] + word[None, None, :]
-        packed = tl.load(Words + offset, valid[:, :, None], 0)
+        packed = tl.load(Words + offset, None if FULL_ROWS else valid[:, :, None], fill)
         xl = tl.load(Codes + (x_base + 2 * p[:, None]) * 8 + word[None, :])
         xh = tl.load(Codes + (x_base + 2 * p[:, None] + 1) * 8 + word[None, :])
         dl = tl.inline_asm_elementwise(
@@ -80,19 +82,19 @@ def _integer_matvec(
             "v_dot4_i32_iu8 $0, $1, $2, 0 neg_lo:[0,1,0]", "=v,v,v",
             [(packed >> 4) & 0x0f0f0f0f, xh[None, :, :]], dtype=tl.int32, is_pure=True, pack=1,
         )
-        d = tl.load(Factors + block // 2, valid, 0).to(tl.float32)
-        dmin = tl.load(Factors + block // 2 + 1, valid, 0).to(tl.float32)
+        d = tl.load(Factors + block // 2, row_mask, fill).to(tl.float32)
+        dmin = tl.load(Factors + block // 2 + 1, row_mask, fill).to(tl.float32)
         scale_term_lo = tl.sum(dl, axis=2) * scale_lo * tl.load(Scales + x_base + 2 * p)[None, :]
         scale_term_hi = tl.sum(dh, axis=2) * scale_hi * tl.load(Scales + x_base + 2 * p + 1)[None, :]
         minimum_term_lo = min_lo * tl.load(Sums + x_base + 2 * p)[None, :]
         minimum_term_hi = min_hi * tl.load(Sums + x_base + 2 * p + 1)[None, :]
         acc += d * (scale_term_lo + scale_term_hi) - dmin * (minimum_term_lo + minimum_term_hi)
-    tl.store(Output + expert * N + row, tl.sum(acc, 1), row < N)
+    tl.store(Output + expert * N + row, tl.sum(acc, 1), None if FULL_ROWS else row < N)
 
 
 def integer_projection(
     hidden: torch.Tensor, slab: torch.Tensor, routing: torch.Tensor, output: torch.Tensor,
-    *, offset: int = 0, shared: bool = True, fused_swiglu: bool = False,
+    *, offset: int = 0, shared: bool = True, fused_swiglu: bool = False, tune_rows: bool = False,
 ) -> None:
     experts = hidden.numel() // hidden.shape[-1]
     width = hidden.shape[-1] // 2 if fused_swiglu else hidden.shape[-1]
@@ -102,9 +104,14 @@ def integer_projection(
     sums = torch.empty_like(scales)
     _quantize32[(experts, width // 32)](hidden, codes, scales, sums, width, SWIGLU=fused_swiglu, num_warps=1)
     pairs = 16 if width == 2048 else 8 if width % 512 == 0 else 4
-    _integer_matvec[(triton.cdiv(rows, 4), routes)](
+    gate_up = shared and width == 2048 and rows == 1024
+    down = fused_swiglu and width == 512 and rows == 2048
+    tile_rows = 8 if tune_rows and down else 4
+    full_rows = tune_rows and (gate_up or down) and rows % tile_rows == 0
+    _integer_matvec[(triton.cdiv(rows, tile_rows), routes)](
         slab.view(torch.float16), slab.view(torch.uint32), slab.view(torch.uint16),
-        routing, codes, scales, sums, output, slab.shape[1], offset, width, rows, 4, pairs, shared, num_warps=4,
+        routing, codes, scales, sums, output, slab.shape[1], offset, width, rows, tile_rows, pairs, shared,
+        FULL_ROWS=full_rows, num_warps=4,
     )
 
 

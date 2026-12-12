@@ -321,7 +321,7 @@ class DiskExperts(nn.Module):
     def __init__(
         self, layer: int, weights: GGUFWeights, cache: ExpertCache, gate_up: WeightSpec, down: WeightSpec,
         packed: PackedExpertCache | None = None, *, device_routing: bool = False,
-        activation_bits: ExpertActivation = "bf16", packed_prefill: bool = False,
+        activation_bits: ExpertActivation = "bf16", packed_prefill: bool = False, tune_rows: bool = False,
     ) -> None:
         super().__init__()
         self.layer = layer
@@ -333,6 +333,7 @@ class DiskExperts(nn.Module):
         self.device_routing = device_routing
         self.activation_bits = activation_bits
         self.packed_prefill = packed_prefill
+        self.tune_rows = tune_rows
 
     def forward(
         self, hidden_states: torch.Tensor, top_k_index: torch.Tensor, top_k_weights: torch.Tensor,
@@ -349,7 +350,7 @@ class DiskExperts(nn.Module):
                 )
             return packed_expert_forward(
                 hidden_states, self.packed.slab, routing, top_k_weights, self.down.shape[-1],
-                activation_bits=self.activation_bits,
+                activation_bits=self.activation_bits, tune_rows=self.tune_rows,
             )
         if (self.packed_prefill and self.packed is not None and hidden_states.shape[0] > 1
                 and self.packed.resident_experts > 0 and hidden_states.dtype == torch.bfloat16):
@@ -432,6 +433,8 @@ def load_reference(
     qsa_shared_q8: bool = False,
     gdn_q8_global_cache: bool = False,
     optimize_qsa_index: bool = False,
+    tune_expert_rows: bool = False,
+    fuse_gdn_output_norm: bool = False,
 ) -> ReferenceModel:
     try:
         from transformers import Qwen4MoeForCausalLM, Qwen4MoeTextConfig
@@ -477,6 +480,11 @@ def load_reference(
         raise ValueError("shared QSA input quantization requires indexed Q8 Decode and integer Q8 projections")
     if gdn_q8_global_cache and (not fused_gdn or not integer_q8_projections or q8_projections not in ("gdn", "all")):
         raise ValueError("GDN Q8 global cache requires fused GDN and integer Q8 GDN projections")
+    if tune_expert_rows and expert_activation == "bf16":
+        raise ValueError("expert row tuning requires integer activation projections")
+    if fuse_gdn_output_norm and (not fused_gdn or not torch.version.hip or device.type != "cuda"
+                                or torch.cuda.get_device_properties(device).gcnArchName.split(":")[0] != "gfx1151"):
+        raise ValueError("fused GDN output norm requires fused GDN on gfx1151")
     if indexed_qsa_prefill and (qsa_decode is None or not torch.version.hip or device.type != "cuda"
                                 or torch.cuda.get_device_properties(device).gcnArchName.split(":")[0] != "gfx1151"):
         raise ValueError("indexed QSA Prefill requires indexed QSA Decode on gfx1151")
@@ -526,7 +534,7 @@ def load_reference(
             packed.stage_layer(layer, gate.parts + down.parts)
         module.mlp.experts = DiskExperts(
             layer, weights, experts, gate, down, packed, device_routing=resident_routing == "gpu", activation_bits=expert_activation,
-            packed_prefill=packed_expert_prefill,
+            packed_prefill=packed_expert_prefill, tune_rows=tune_expert_rows,
         )
     name, _, _ = ple_weight.rpartition(".")
     parent, _, attr = name.rpartition(".")
@@ -578,7 +586,7 @@ def load_reference(
                 layer.linear_attn = SingleTokenGatedDeltaNet(
                     layer.linear_attn, fused_convolution=fused_gdn_conv, join_projections=joined_quantized_projections,
                     fused_prefill=fused_gdn_prefill, prefill_scan_mode=gdn_prefill_scan,
-                    prefill_scan_graph=prefill_scan_graph,
+                    prefill_scan_graph=prefill_scan_graph, fused_output_norm=fuse_gdn_output_norm,
                 )
     if qsa_decode:
         from .qwen4_qsa import SingleTokenQSA
@@ -816,6 +824,8 @@ def main() -> int:
     parser.add_argument("--graph-decode-blocks", action="store_true")
     parser.add_argument("--decode-segments", choices=("eager", "graph"))
     parser.add_argument("--expert-activation", choices=("bf16", "gate-up", "all"), default="bf16")
+    parser.add_argument("--tune-expert-rows", action="store_true")
+    parser.add_argument("--fuse-gdn-output-norm", action="store_true")
     parser.add_argument("--fused-hyper-connection", action="store_true")
     parser.add_argument("--integer-q8-projections", action="store_true")
     parser.add_argument("--gdn-q8-global-cache", action="store_true", help="Use the .cg hint for grouped GDN weights")
@@ -856,6 +866,8 @@ def main() -> int:
                 qsa_shared_q8=args.qsa_shared_q8,
                 gdn_q8_global_cache=args.gdn_q8_global_cache,
                 optimize_qsa_index=args.optimize_qsa_index,
+                tune_expert_rows=args.tune_expert_rows,
+                fuse_gdn_output_norm=args.fuse_gdn_output_norm,
             )
             if device.type == "cuda":
                 torch.cuda.synchronize(device)
@@ -875,6 +887,8 @@ def main() -> int:
                 "qsa_shared_q8": args.qsa_shared_q8,
                 "gdn_q8_global_cache": args.gdn_q8_global_cache,
                 "optimize_qsa_index": args.optimize_qsa_index,
+                "tune_expert_rows": args.tune_expert_rows,
+                "fuse_gdn_output_norm": args.fuse_gdn_output_norm,
                 "fused_q8_prefill_dequant": args.fused_q8_prefill_dequant,
                 "resident_expert_routing": args.resident_expert_routing,
                 "q8_shared_experts": args.q8_shared_experts, "graph_decode_blocks": args.graph_decode_blocks,
