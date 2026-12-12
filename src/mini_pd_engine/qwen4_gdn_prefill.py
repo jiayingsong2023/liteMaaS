@@ -1,129 +1,114 @@
 """FP32 chunked Gated DeltaNet with paired recurrent matrix products."""
 
 import torch
-from torch.nn import functional as F
 import triton
 from triton import language as tl
 
 
 @triton.jit
-def _prefill_conv(
-    X, Weight, Y, CHANNELS: tl.constexpr, LENGTH: tl.constexpr, PREFIX: tl.constexpr,
-    CS: tl.constexpr, TS: tl.constexpr, CHANNEL_MAJOR: tl.constexpr, BLOCK: tl.constexpr,
-):
-    # [channel][token] or [token][channel]. One lane owns one output position.
-    index = tl.program_id(0) * BLOCK + tl.arange(0, BLOCK)
-    if CHANNEL_MAJOR:
-        channel, token = index // LENGTH, index % LENGTH
-    else:
-        channel, token = index % CHANNELS, index // CHANNELS
-    live = index < CHANNELS * LENGTH
-    acc = tl.full((BLOCK,), 0.0, tl.float32)
-    for tap in tl.static_range(4):
-        source = token + PREFIX - (3 - tap)
-        x = tl.load(X + channel * CS + source * TS, live & (source >= 0), 0).to(tl.float32)
-        w = tl.load(Weight + channel * 4 + tap, live, 0).to(tl.float32)
-        acc = tl.fma(x, w, acc)
-    rounded = acc.to(Y.dtype.element_ty).to(tl.float32)
-    tl.store(Y + index, rounded * tl.sigmoid(rounded), live)
-
-
-def prefill_convolution(source: torch.Tensor, weight: torch.Tensor, length: int) -> torch.Tensor:
-    """Apply causal four-tap convolution to the requested suffix in token-major order."""
-    _, channels, total = source.shape
-    channel_major = source.stride(2) == 1
-    result = source.new_empty((1, channels, length) if channel_major else (1, length, channels))
-    _prefill_conv[(triton.cdiv(length * channels, 256),)](
-        source, weight, result, channels, length, total - length,
-        source.stride(1), source.stride(2), channel_major, 256, num_warps=4,
-    )
-    return result.transpose(1, 2) if channel_major else result
-
-
-@triton.jit
-def _prepare_qkv(
-    Query, Key, Value, Beta, Q, K, KB, VB,
-    LENGTH: tl.constexpr, PADDED: tl.constexpr, GROUP: tl.constexpr, HEADS: tl.constexpr,
+def _pack_reference_inputs(
+    Query, Key, Value, Beta, Decay, Q, K, V, B, G,
+    LENGTH: tl.constexpr, PADDED: tl.constexpr, GROUP: tl.constexpr,
     QTS: tl.constexpr, QHS: tl.constexpr, QDS: tl.constexpr,
     KTS: tl.constexpr, KHS: tl.constexpr, KDS: tl.constexpr,
-    VTS: tl.constexpr, VHS: tl.constexpr, VDS: tl.constexpr, WIDTH: tl.constexpr, TOKENS: tl.constexpr,
+    VTS: tl.constexpr, VHS: tl.constexpr, VDS: tl.constexpr,
+    BTS: tl.constexpr, BHS: tl.constexpr, GTS: tl.constexpr, GHS: tl.constexpr,
+    WIDTH: tl.constexpr, BLOCK: tl.constexpr,
 ):
-    # Input [token][key/value head][channel]. Output [value head][padded token][channel].
-    token = tl.program_id(0) * TOKENS + tl.arange(0, TOKENS)
+    # Input: [token][head][channel]; output: [head][padded token][channel].
+    # pid(1) selects a head; pid(0) tiles flattened [token][channel] rows.
+    index = tl.program_id(0) * BLOCK + tl.arange(0, BLOCK)
     head = tl.program_id(1)
+    token = index // WIDTH
+    channel = index % WIDTH
+    live = token < LENGTH
     key_head = head // GROUP
-    col = tl.arange(0, WIDTH)
-    valid = token[:, None] < LENGTH
-    q = tl.load(Query + token[:, None] * QTS + key_head * QHS + col[None, :] * QDS, valid, 0).to(tl.float32)
-    k = tl.load(Key + token[:, None] * KTS + key_head * KHS + col[None, :] * KDS, valid, 0).to(tl.float32)
-    v = tl.load(Value + token[:, None] * VTS + head * VHS + col[None, :] * VDS, valid, 0).to(tl.float32)
-    beta = tl.load(Beta + token * HEADS + head, token < LENGTH, 0).to(tl.float32)
-    q = q * tl.rsqrt(tl.sum(q * q, 1) + 1e-6)[:, None] * (WIDTH ** -0.5)
-    k = k * tl.rsqrt(tl.sum(k * k, 1) + 1e-6)[:, None]
-    address = (head * PADDED + token[:, None]) * WIDTH + col[None, :]
-    live = token[:, None] < PADDED
-    tl.store(Q + address, q, live)
-    tl.store(K + address, k, live)
-    tl.store(KB + address, k * beta[:, None], live)
-    tl.store(VB + address, v * beta[:, None], live)
+    q = tl.load(Query + token * QTS + key_head * QHS + channel * QDS, live, 0).to(tl.float32)
+    k = tl.load(Key + token * KTS + key_head * KHS + channel * KDS, live, 0).to(tl.float32)
+    v = tl.load(Value + token * VTS + head * VHS + channel * VDS, live, 0).to(tl.float32)
+    address = (head * PADDED + token) * WIDTH + channel
+    tl.store(Q + address, q, token < PADDED)
+    tl.store(K + address, k, token < PADDED)
+    tl.store(V + address, v, token < PADDED)
+    scalar_live = (index % WIDTH == 0) & (token < PADDED)
+    beta = tl.load(Beta + token * BTS + head * BHS, live, 0).to(tl.float32)
+    decay = tl.load(Decay + token * GTS + head * GHS, live, 0).to(tl.float32)
+    tl.store(B + head * PADDED + token, beta, scalar_live)
+    tl.store(G + head * PADDED + token, decay, scalar_live)
 
 
-def chunked_prefill(
-    query: torch.Tensor,
-    key: torch.Tensor,
-    value: torch.Tensor,
-    decay: torch.Tensor,
-    beta: torch.Tensor,
-    initial_state: torch.Tensor | None,
-    *,
-    chunk_size: int = 64,
+def pack_reference_inputs(
+    query: torch.Tensor, key: torch.Tensor, value: torch.Tensor,
+    beta: torch.Tensor, decay: torch.Tensor, padded: int,
+) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
+    """Fuse only head expansion, FP32 materialization, and right padding."""
+    batch, length, key_heads, key_width = key.shape
+    heads, value_width = value.shape[-2:]
+    if batch != 1 or heads % key_heads or value_width != key_width or padded < length:
+        raise ValueError("incompatible GDN input shapes for packed reference path")
+    group = heads // key_heads
+    q = torch.empty((batch, heads, padded, key_width), device=query.device, dtype=torch.float32)
+    k = torch.empty_like(q)
+    v = torch.empty((batch, heads, padded, value_width), device=value.device, dtype=torch.float32)
+    b = torch.empty((batch, heads, padded), device=beta.device, dtype=torch.float32)
+    g = torch.empty_like(b)
+    _pack_reference_inputs[(triton.cdiv(padded * key_width, 256), heads)](
+        query, key, value, beta, decay, q, k, v, b, g, length, padded, group,
+        *query.stride()[1:], *key.stride()[1:], *value.stride()[1:],
+        beta.stride(1), beta.stride(2), decay.stride(1), decay.stride(2),
+        key_width, 256, num_warps=4,
+    )
+    return q, k, v, b, g
+
+
+def packed_reference_prefill(
+    query: torch.Tensor, key: torch.Tensor, value: torch.Tensor,
+    decay: torch.Tensor, beta: torch.Tensor, initial_state: torch.Tensor | None,
+    *, chunk_size: int = 64,
 ) -> tuple[torch.Tensor, torch.Tensor]:
-    """Return BF16 outputs and the FP32 state after processing this prompt chunk."""
+    """Use fused input packing with the reference chunk-rule arithmetic and operation order."""
+    initial_dtype = query.dtype
     batch, length, heads, value_width = value.shape
     key_width = key.shape[-1]
-    if batch != 1 or length < 2 or key_width != value_width:
-        raise ValueError("GDN Prefill expects one multi-token sequence with matching key and value widths")
-    group = heads // key.shape[2]
     padding = (-length) % chunk_size
-
     padded = length + padding
-    shape = (batch, heads, padded // chunk_size, chunk_size, key_width)
-    q, k, k_beta, v_beta = (torch.empty(shape, device=query.device, dtype=torch.float32) for _ in range(4))
-    _prepare_qkv[(triton.cdiv(padded, 4), heads)](
-        query, key, value, beta.contiguous(), q, k, k_beta, v_beta, length, padded, group, heads,
-        *query.stride()[1:], *key.stride()[1:], *value.stride()[1:], key_width, 4,
-        num_warps=4, enable_fp_fusion=False,
-    )
-    log_decay = decay.transpose(1, 2).contiguous()
-    if padding:
-        log_decay = F.pad(log_decay, (0, padding))
-    log_decay = log_decay.unflatten(2, (-1, chunk_size))
-    prefix = log_decay.cumsum(3)
-    exp_prefix = prefix.exp()
-    future = torch.ones((chunk_size, chunk_size), device=q.device, dtype=torch.bool).triu(1)
-    pair_decay = (prefix.unsqueeze(-1) - prefix.unsqueeze(-2)).masked_fill_(future, -torch.inf).exp_()
-    lower = (k_beta @ k.transpose(-1, -2)) * pair_decay
-    intra = (q @ k.transpose(-1, -2)) * pair_decay
-    u = torch.linalg.solve_triangular(lower, v_beta, upper=False, unitriangular=True)
-    w = torch.linalg.solve_triangular(lower, k_beta * exp_prefix.unsqueeze(-1), upper=False, unitriangular=True)
+    query, key, value, beta, decay = pack_reference_inputs(query, key, value, beta, decay, padded)
 
-    # [chunk rows for the state prediction | chunk rows for the output read].
-    read_state = torch.cat((w, q * exp_prefix.unsqueeze(-1)), dim=-2)
-    final_prefix = prefix[..., -1:]
-    k_to_end = k * (final_prefix - prefix).exp().unsqueeze(-1)
-    # [within-chunk output rows | key rows for the state update].
-    apply_update = torch.cat((intra, k_to_end.transpose(-1, -2)), dim=-2)
-    decay_to_end = final_prefix.exp()[..., None]
+    # Keep the reference l2 normalization, scaling and padding arithmetic order.
+    query = query * torch.rsqrt((query * query).sum(dim=-1, keepdim=True) + 1e-6)
+    key = key * torch.rsqrt((key * key).sum(dim=-1, keepdim=True) + 1e-6)
+    query = query * (key_width ** -0.5)
+    v_beta = value * beta.unsqueeze(-1)
+    k_beta = key * beta.unsqueeze(-1)
 
-    state = initial_state
-    if state is None:
-        state = q.new_zeros((batch, heads, key_width, value_width))
-    output = torch.empty_like(u)
-    for index in range(u.shape[2]):
-        predicted, inter = (read_state[:, :, index] @ state).split(chunk_size, dim=-2)
-        delta = u[:, :, index] - predicted
-        local, correction = (apply_update[:, :, index] @ delta).split((chunk_size, key_width), dim=-2)
-        output[:, :, index] = inter + local
-        state = state * decay_to_end[:, :, index] + correction
-    result = output.flatten(2, 3)[:, :, :length].transpose(1, 2)
-    return result.to(query.dtype, memory_format=torch.contiguous_format), state
+    shape = (batch, heads, -1, chunk_size, key_width)
+    query, key, k_beta, v_beta = (x.reshape(shape) for x in (query, key, k_beta, v_beta))
+    decay = decay.reshape(batch, heads, -1, chunk_size)
+    cum_decay = decay.cumsum(dim=3)
+    upper = torch.ones((chunk_size, chunk_size), dtype=torch.bool, device=query.device).triu(1)
+    pairwise_decay = cum_decay.unsqueeze(4) - cum_decay.unsqueeze(3)
+    pairwise_decay = pairwise_decay.masked_fill(upper, float("-inf")).exp()
+
+    ut_system = (k_beta @ key.transpose(-1, -2)) * pairwise_decay
+    intra_chunk_attn = (query @ key.transpose(-1, -2)) * pairwise_decay
+    decayed_k_beta = k_beta * cum_decay.exp().unsqueeze(-1)
+    new_values = torch.linalg.solve_triangular(ut_system, v_beta, upper=False, unitriangular=True)
+    k_cumdecay = torch.linalg.solve_triangular(ut_system, decayed_k_beta, upper=False, unitriangular=True)
+
+    if initial_state is None:
+        state = torch.zeros((batch, heads, key_width, value_width), dtype=new_values.dtype, device=new_values.device)
+    else:
+        state = initial_state.to(new_values)
+    core = torch.zeros_like(new_values)
+    query = query * cum_decay.exp().unsqueeze(-1)
+    key = key * (cum_decay[..., -1:] - cum_decay).exp().unsqueeze(-1)
+    chunk_decay = cum_decay[..., -1].exp()[..., None, None]
+    for index in range(new_values.shape[2]):
+        delta = new_values[:, :, index] - k_cumdecay[:, :, index] @ state
+        inter = query[:, :, index] @ state
+        core[:, :, index] = inter + intra_chunk_attn[:, :, index] @ delta
+        state = state * chunk_decay[:, :, index] + key[:, :, index].transpose(-1, -2) @ delta
+
+    output = core.reshape(batch, heads, padded, value_width)[:, :, :length]
+    output = output.transpose(1, 2).to(initial_dtype, memory_format=torch.contiguous_format)
+    return output, state

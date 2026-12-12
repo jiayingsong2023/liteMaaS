@@ -544,6 +544,21 @@ A same-process 4K replay supplied the control's 23 Decode input IDs to both mode
 
 [Raw GDN benchmarks and layer measurements](../benchmarks/results/2026-12-12/qwen4-gdn-prefill/) · [4K fixed replay](../benchmarks/results/2026-12-12/qwen4-gdn-prefill/fixed-replay-4096.json)
 
+### Qwen4 GDN exact input packing experiment
+
+The earlier `fused_gdn_prefill` measurements above used a kernel that changed GDN arithmetic and failed the 4K token-parity check. The current experimental implementation replaces that arithmetic fusion with data movement only: one Triton kernel expands grouped Q/K heads, casts Q/K/V/beta/decay to contiguous FP32, and pads the sequence. The reference normalization, scaling, beta products, chunk matmuls, triangular solves and recurrent scan then run in the same operation order. The four-tap convolution also stays on the Transformers reference path.
+
+The packed inputs were bitwise equal to the reference tensors at a non-aligned 65/128 boundary. Layer-level output and both cache states were bitwise equal across 129, 65, 64 and one-token continuation calls. On the fixed real-model 4K and 32K requests below, every one of the 24 generated token IDs matched the reference.
+
+| Context | Reference TTFT | Packed TTFT | 24 token IDs |
+|---|---:|---:|---|
+| 4,096 | 11.285 s | 11.216 s | identical |
+| 32,768 | 83.258 s | 81.458 s | identical |
+
+These are one warmed timed request per configuration. The single 4K and 32K samples were 0.6% and 2.2% faster, respectively, and need repeated runs before treating the gain as stable. An isolated 2,048-token packing microbenchmark measured 7.16 ms for the reference layout conversions and padding versus 2.89 ms for the fused kernel (median of 20 runs after warmup). The microbenchmark gain is not yet established as a repeatable end-to-end result, so the option stays opt-in and the reference path remains default.
+
+[Raw reference and packed trials](../benchmarks/results/2026-12-12/qwen4-gdn-pack-prefill/)
+
 ### Qwen4 bitwise Q8 Prefill materialization
 
 The fused kernel reads the existing Q8_0 codes and FP16 scales, multiplies in FP32, and stores each result in BF16. The Prefill path keeps the existing output-row partitions and runs the same `F.linear` calls. The single-token Q8 path keeps its existing dispatch. The new option also works with the reference GDN and attention implementations.

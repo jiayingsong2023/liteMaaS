@@ -338,20 +338,29 @@ def test_fused_gdn_recurrence_tracks_float32_reference_state() -> None:
 
 
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="Triton requires a GPU")
-@pytest.mark.parametrize("cached", [False, True])
-def test_gdn_prefill_convolution_matches_causal_reference(cached: bool) -> None:
-    from mini_pd_engine.qwen4_gdn_prefill import prefill_convolution
+def test_gdn_packed_reference_inputs_are_bitwise_equal() -> None:
+    from mini_pd_engine.qwen4_gdn_prefill import pack_reference_inputs
 
-    rng = torch.Generator().manual_seed(256)
-    length, channels = 65, 13
-    total = length + 4 if cached else length
-    source = torch.randn((1, total, channels), generator=rng).to(device="cuda", dtype=torch.bfloat16).transpose(1, 2)
-    if cached:
-        source = source.contiguous()
-    weight = torch.randn((channels, 1, 4), generator=rng).to(device="cuda", dtype=torch.bfloat16)
-    expected = torch.nn.functional.conv1d(source, weight, groups=channels, padding=3)[:, :, :total]
-    expected = torch.nn.functional.silu(expected[:, :, -length:]).transpose(1, 2)
-    torch.testing.assert_close(prefill_convolution(source, weight, length), expected, atol=0.004, rtol=0.009)
+    torch.manual_seed(731)
+    batch, length, key_heads, value_heads, width = 1, 65, 2, 4, 128
+    q = torch.randn((batch, length, key_heads, width), device="cuda", dtype=torch.bfloat16)
+    k = torch.randn_like(q)
+    v = torch.randn((batch, length, value_heads, width), device="cuda", dtype=torch.bfloat16)
+    beta = torch.rand((batch, length, value_heads), device="cuda", dtype=torch.bfloat16)
+    decay = -torch.rand_like(beta)
+    padded = 128
+
+    actual = pack_reference_inputs(q, k, v, beta, decay, padded)
+    expected = []
+    for tensor in (q.repeat_interleave(value_heads // key_heads, dim=2),
+                   k.repeat_interleave(value_heads // key_heads, dim=2), v):
+        packed = tensor.transpose(1, 2).to(torch.float32, memory_format=torch.contiguous_format)
+        expected.append(torch.nn.functional.pad(packed, (0, 0, 0, padded - length)))
+    for tensor in (beta, decay):
+        packed = tensor.transpose(1, 2).to(torch.float32, memory_format=torch.contiguous_format)
+        expected.append(torch.nn.functional.pad(packed, (0, padded - length)))
+    for got, want in zip(actual, expected):
+        assert torch.equal(got, want)
 
 
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="requires a GPU")
@@ -372,17 +381,13 @@ def test_gdn_prefill_retains_state_across_chunks_and_decode() -> None:
     reference = SingleTokenGatedDeltaNet(layer).eval()
     optimized = SingleTokenGatedDeltaNet(layer, fused_prefill=True).eval()
     control_cache, actual_cache = (DynamicCache(config=config) for _ in range(2))
-    for length in (129, 65, 1):
+    for length in (129, 65, 64, 1):
         hidden = torch.randn((1, length, 128), device="cuda", dtype=torch.bfloat16)
         expected = reference(hidden, cache=control_cache)
         result = optimized(hidden, cache=actual_cache)
-        torch.testing.assert_close(result, expected, atol=0.001, rtol=0.02)
-        torch.testing.assert_close(
-            actual_cache.get_conv_state(0), control_cache.get_conv_state(0), atol=0, rtol=0,
-        )
-        torch.testing.assert_close(
-            actual_cache.get_recurrent_state(0), control_cache.get_recurrent_state(0), atol=0.0002, rtol=0.005,
-        )
+        assert torch.equal(result, expected)
+        assert torch.equal(actual_cache.get_conv_state(0), control_cache.get_conv_state(0))
+        assert torch.equal(actual_cache.get_recurrent_state(0), control_cache.get_recurrent_state(0))
         assert actual_cache.get_seq_length(0) == control_cache.get_seq_length(0)
 
 

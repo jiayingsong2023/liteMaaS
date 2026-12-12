@@ -171,7 +171,7 @@ class SingleTokenGatedDeltaNet(nn.Module):
     ) -> torch.Tensor:
         from transformers.models.qwen4_moe.modeling_qwen4_moe import causal_conv1d_forward
 
-        from .qwen4_gdn_prefill import chunked_prefill, prefill_convolution
+        from .qwen4_gdn_prefill import packed_reference_prefill
 
         layer = self.reference
         length = hidden.shape[1]
@@ -180,17 +180,12 @@ class SingleTokenGatedDeltaNet(nn.Module):
         beta = layer.in_proj_b(hidden).sigmoid()
         g = -layer.A_log.float().exp() * F.softplus(layer.in_proj_a(hidden).float() + layer.dt_bias)
         conv = layer.conv1d
-        if (conv.kernel_size == (4,) and conv.dilation == (1,) and conv.bias is None
-                and conv.weight.dtype == mixed.dtype and conv.weight.is_contiguous() and layer.activation == "silu"):
-            history = cache.update_conv_state(mixed, layer.layer_idx, state_idx=0, conv_kernel_size=4)
-            mixed = prefill_convolution(history, conv.weight, length)
-        else:
-            mixed = causal_conv1d_forward(conv, mixed, cache, layer.layer_idx, activation=layer.activation, **kwargs)
-            mixed = mixed.transpose(1, 2)
+        mixed = causal_conv1d_forward(conv, mixed, cache, layer.layer_idx, activation=layer.activation, **kwargs)
+        mixed = mixed.transpose(1, 2)
         q, k, v = (t.unflatten(-1, (-1, 128)) for t in mixed.split(
             (layer.key_dim, layer.key_dim, layer.value_dim), dim=-1,
         ))
-        attended, fresh = chunked_prefill(q, k, v, g, beta, state)
+        attended, fresh = packed_reference_prefill(q, k, v, g, beta, state)
         cache.update_recurrent_state(fresh, layer.layer_idx)
         normalized = layer.norm(attended.reshape(-1, 128), z.reshape(-1, 128))
         return layer.out_proj(normalized.reshape(1, length, -1))
