@@ -1,4 +1,5 @@
 from contextlib import contextmanager
+import os
 from types import SimpleNamespace
 from typing import Iterator
 
@@ -6,8 +7,32 @@ import pytest
 import torch
 from torch import nn
 
-from mini_pd_engine.qwen4 import DiskExperts, ExpertCache, PackedExpertCache, ReferenceModel, generate
+from mini_pd_engine.qwen4 import (
+    BLASPolicy, DiskExperts, ExpertCache, PackedExpertCache, ReferenceModel, configure_qwen4_blas, generate,
+)
 from mini_pd_engine.qwen4_weights import TensorRows, WeightSpec, materialize_weight
+
+
+@pytest.mark.parametrize(("device", "hip", "policy", "pinned"), (
+    ("cuda", "rocm", "rocblas", True), ("cuda", "rocm", "inherit", False),
+    ("cuda", None, "rocblas", False), ("cpu", "rocm", "rocblas", False),
+))
+def test_qwen4_blas_policy_at_process_start(
+    monkeypatch: pytest.MonkeyPatch, device: str, hip: str | None, policy: BLASPolicy, pinned: bool,
+) -> None:
+    names = ("ROCBLAS_USE_HIPBLASLT", "ROCBLAS_USE_HIPBLASLT_BATCHED")
+    for name in names:
+        monkeypatch.setenv(name, "1")
+    monkeypatch.setattr(torch.version, "hip", hip)
+    calls: list[tuple[str, str, str]] = []
+
+    def choose(backend: str) -> None:
+        calls.append((backend, os.environ[names[0]], os.environ[names[1]]))
+
+    monkeypatch.setattr(torch.backends.cuda, "preferred_blas_library", choose)
+    assert configure_qwen4_blas(torch.device(device), policy) == ("rocblas" if pinned else "inherit")
+    assert calls == ([("cublas", "0", "0")] if pinned else [])
+    assert tuple(os.environ[name] for name in names) == (("0", "0") if pinned else ("1", "1"))
 
 
 def test_expert_pair_decodes_only_the_selected_expert() -> None:

@@ -690,12 +690,31 @@ For a focused reproduction, use the native flags from the 4K long Decode benchma
 uv run --locked --offline python benchmarks/diagnose_qwen4_first_token.py \
   --logits-output /tmp/qwen4-logits.json --scope model.layers.0 --operator-limit 1 \
   --operator-inputs --operators torch:Tensor.__matmul__ -- "${native_flags[@]}" \
-  --output-tokens 2 --rounds 1 --output /tmp/qwen4-run.json
+  --blas-policy inherit --output-tokens 2 --rounds 1 --output /tmp/qwen4-run.json
 ```
 
 Repeat in separate processes. For the rocBLAS control, set the two environment variables above and add `--blas cublas` before `--`. Use `--dump-first torch:Tensor.__matmul__ /tmp/qwen4-gram.pt` to save the operator tensors. With rocprofv3, use `--mark-first torch:Tensor.__matmul__` to exit after that operator, before GPU graph replay.
 
 [Process logits, layer fingerprints and GEMM kernel traces](../benchmarks/results/2026-12-12/qwen4-first-token/)
+
+### Qwen4 rocBLAS startup policy
+
+The Qwen4 CLI and long Decode benchmark now select rocBLAS by default on ROCm, before loading the model or creating a GPU BLAS handle. They disable rocBLAS forwarding to hipBLASLt for regular and batched GEMMs. The returned JSON includes the effective `blas_policy`. Use `--blas-policy inherit` for the previous PyTorch policy or when a launcher owns BLAS configuration. The setting applies to the dedicated process, including graph capture. Programmatic callers can call `configure_qwen4_blas(device)` at startup, before the first GPU BLAS operation. Other callers inherit their process settings.
+
+The narrower controls bracketed either the two GDN Gram/QK products or the entire packed GDN core. Both still produced multiple first-logit hashes across fresh processes. The latter still selected both token 100 and token 17317 on the fixed prompt. A startup policy applies a single backend preference to all stages that use PyTorch BLAS.
+
+The 4K regression used the original 3,584-token prompt and generated 512 tokens. Each process ran one full warmup and one measured request. All six Prefill results from three independent default-policy processes shared the full first-logit SHA-256 and chose token 17317. All three measured sequences matched at every output position. The native CLI also selected `rocblas` without an explicit policy flag and reproduced the first eight IDs.
+
+| 4K process policy | Independent runs | Median TTFT | Median Decode throughput | Median P95 token interval |
+|---|---:|---:|---:|---:|
+| Inherit | 2 | 8.816 s | 19.064 tok/s | 56.852 ms |
+| rocBLAS | 3 | 7.221 s | 21.968 tok/s | 47.194 ms |
+
+Both policies used the same first-logit probe and the same inference flags. The two inherited-policy runs in this comparison happened to agree with each other and used a different first-logit fingerprint from rocBLAS. The cases that split under the inherited policy are retained in the preceding diagnosis.
+
+At 32K, one rocBLAS process ran the 32,256-token prompt with the same graph paths and a 512-token output. The warmup and timed request had identical first-logit hashes. The full timed output also matched the historical 32K sequence. Its TTFT was 67.123 s and Decode throughput was 18.296 tok/s, compared with 65.585 s and 19.193 tok/s in the earlier inherited-policy run. This single historical comparison does not establish a repeatable 32K performance difference.
+
+[Independent process results and narrower controls](../benchmarks/results/2026-12-12/qwen4-rocblas-policy/)
 
 ### Qwen4 bitwise Q8 Prefill materialization
 

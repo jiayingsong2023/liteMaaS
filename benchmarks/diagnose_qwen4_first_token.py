@@ -50,6 +50,8 @@ def main() -> None:
     prefill = qwen4.prefill_prompt
     if args.blas:
         torch.backends.cuda.preferred_blas_library(args.blas)
+        # The diagnostic's explicit backend selection owns this invocation.
+        remaining.extend(("--blas-policy", "inherit"))
     args.logits_output.parent.mkdir(parents=True, exist_ok=True)
 
     def save(entry: dict[str, object]) -> None:

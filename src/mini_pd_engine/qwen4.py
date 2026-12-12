@@ -7,6 +7,7 @@ from collections import OrderedDict
 from dataclasses import dataclass
 import json
 from math import prod
+import os
 from pathlib import Path
 import sys
 from time import perf_counter_ns
@@ -32,6 +33,19 @@ ResidentRouting = Literal["cpu", "gpu"]
 SegmentMode = Literal["eager", "graph"]
 ExpertActivation = Literal["bf16", "gate-up", "all"]
 GDNScanMode = Literal["reference", "paired-updates", "paired-updates-graph"]
+BLASPolicy = Literal["rocblas", "inherit"]
+
+
+def configure_qwen4_blas(device: torch.device, policy: BLASPolicy = "rocblas") -> BLASPolicy:
+    """Set the BLAS policy at startup of a dedicated Qwen4 process."""
+    if policy == "inherit" or device.type != "cuda" or not torch.version.hip:
+        return "inherit"
+    # Set both rocBLAS switches before PyTorch creates a GPU BLAS handle.
+    os.environ["ROCBLAS_USE_HIPBLASLT"] = "0"
+    os.environ["ROCBLAS_USE_HIPBLASLT_BATCHED"] = "0"
+    # PyTorch's cublas enum selects hipBLAS/rocBLAS on a ROCm build.
+    torch.backends.cuda.preferred_blas_library("cublas")
+    return "rocblas"
 
 
 class GGUFWeights:
@@ -745,6 +759,10 @@ def main() -> int:
     parser.add_argument("--prefill-chunk-tokens", type=int)
     parser.add_argument("--expert-cache-mib", type=int, default=1024)
     parser.add_argument("--device", choices=("rocm", "cpu"), default="rocm")
+    parser.add_argument(
+        "--blas-policy", choices=("rocblas", "inherit"), default="rocblas",
+        help="Select rocBLAS at startup on ROCm or inherit PyTorch's policy",
+    )
     parser.add_argument("--compute-dtype", choices=("bfloat16", "float32"))
     parser.add_argument("--ignore-eos", action="store_true")
     parser.add_argument("--rounds", type=int, default=1)
@@ -781,6 +799,7 @@ def main() -> int:
         if args.device == "rocm" and (not torch.version.hip or not torch.cuda.is_available()):
             raise ValueError("ROCm requires a HIP-enabled Torch build and visible GPU")
         device = torch.device("cuda", 0) if args.device == "rocm" else torch.device("cpu")
+        blas_policy = configure_qwen4_blas(device, args.blas_policy)
         tokens = [int(item) for item in args.token_ids.split(",")]
         start = perf_counter_ns()
         with open_qwen4_gguf(args.model) as gguf:
@@ -809,7 +828,7 @@ def main() -> int:
                                 context_tokens=args.context_tokens, prefill_chunk_tokens=args.prefill_chunk_tokens)
                        for _ in range(args.rounds)]
             print(json.dumps({
-                "device": str(device), "load_ns": load_ns, "trials": results,
+                "device": str(device), "load_ns": load_ns, "trials": results, "blas_policy": blas_policy,
                 "context_tokens": args.context_tokens, "prefill_chunk_tokens": args.prefill_chunk_tokens,
                 "packed_expert_prefill": args.packed_expert_prefill, "indexed_qsa_prefill": args.indexed_qsa_prefill,
                 "packed_expert_decode": args.packed_expert_decode or args.resident_expert_routing is not None, "q8_projections": args.q8_projections,

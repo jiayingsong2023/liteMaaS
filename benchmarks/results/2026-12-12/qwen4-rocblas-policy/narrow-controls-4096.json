@@ -1,0 +1,294 @@
+{
+  "gram": [
+    {
+      "request": 1,
+      "prompt_tokens": 3584,
+      "ttft_probe_ns": 10607311350,
+      "argmax": 17317,
+      "dtype": "torch.bfloat16",
+      "blas_preference": "_BlasBackend.Cublaslt",
+      "sha256": "e9fc53e0573b5c80a760f5d976687d072b755d5b10cb8562a0efc38f49a1c45e",
+      "top": [
+        [
+          17317,
+          18.0
+        ],
+        [
+          100,
+          17.625
+        ],
+        [
+          198,
+          13.6875
+        ],
+        [
+          271,
+          12.0
+        ],
+        [
+          21033,
+          11.6875
+        ],
+        [
+          840,
+          11.5
+        ],
+        [
+          695,
+          10.8125
+        ],
+        [
+          4558,
+          10.625
+        ]
+      ],
+      "candidate_logits": {
+        "100": 17.625,
+        "17317": 18.0
+      },
+      "layers": []
+    },
+    {
+      "request": 1,
+      "prompt_tokens": 3584,
+      "ttft_probe_ns": 10027402252,
+      "argmax": 17317,
+      "dtype": "torch.bfloat16",
+      "blas_preference": "_BlasBackend.Cublaslt",
+      "sha256": "43726605ec81d119ff68d2dcf975ed2de8f2d24a0c41d0bc22422e56be0ff99a",
+      "top": [
+        [
+          17317,
+          18.125
+        ],
+        [
+          100,
+          17.5
+        ],
+        [
+          198,
+          13.625
+        ],
+        [
+          271,
+          11.875
+        ],
+        [
+          840,
+          11.6875
+        ],
+        [
+          21033,
+          11.5625
+        ],
+        [
+          695,
+          10.8125
+        ],
+        [
+          220,
+          10.75
+        ]
+      ],
+      "candidate_logits": {
+        "100": 17.5,
+        "17317": 18.125
+      },
+      "layers": []
+    },
+    {
+      "request": 1,
+      "prompt_tokens": 3584,
+      "ttft_probe_ns": 10457179839,
+      "argmax": 17317,
+      "dtype": "torch.bfloat16",
+      "blas_preference": "_BlasBackend.Cublaslt",
+      "sha256": "e9fc53e0573b5c80a760f5d976687d072b755d5b10cb8562a0efc38f49a1c45e",
+      "top": [
+        [
+          17317,
+          18.0
+        ],
+        [
+          100,
+          17.625
+        ],
+        [
+          198,
+          13.6875
+        ],
+        [
+          271,
+          12.0
+        ],
+        [
+          21033,
+          11.6875
+        ],
+        [
+          840,
+          11.5
+        ],
+        [
+          695,
+          10.8125
+        ],
+        [
+          4558,
+          10.625
+        ]
+      ],
+      "candidate_logits": {
+        "100": 17.625,
+        "17317": 18.0
+      },
+      "layers": []
+    }
+  ],
+  "core": [
+    {
+      "request": 1,
+      "prompt_tokens": 3584,
+      "ttft_probe_ns": 9197932302,
+      "argmax": 17317,
+      "dtype": "torch.bfloat16",
+      "blas_preference": "_BlasBackend.Cublaslt",
+      "sha256": "1f109b224f702848db95cfd12f57107692cf83e05aa95c81efab242012b07f0e",
+      "top": [
+        [
+          17317,
+          17.625
+        ],
+        [
+          100,
+          17.125
+        ],
+        [
+          198,
+          13.5
+        ],
+        [
+          271,
+          11.5625
+        ],
+        [
+          840,
+          11.5
+        ],
+        [
+          21033,
+          11.0625
+        ],
+        [
+          220,
+          10.375
+        ],
+        [
+          4558,
+          10.3125
+        ]
+      ],
+      "candidate_logits": {
+        "100": 17.125,
+        "17317": 17.625
+      },
+      "layers": []
+    },
+    {
+      "request": 1,
+      "prompt_tokens": 3584,
+      "ttft_probe_ns": 8762153932,
+      "argmax": 100,
+      "dtype": "torch.bfloat16",
+      "blas_preference": "_BlasBackend.Cublaslt",
+      "sha256": "691293c906f5fe3aa9e5af50289b0cfe356d6c36d6f2c6bfd1630f21c015bf6d",
+      "top": [
+        [
+          100,
+          17.875
+        ],
+        [
+          17317,
+          17.75
+        ],
+        [
+          198,
+          13.6875
+        ],
+        [
+          271,
+          11.75
+        ],
+        [
+          840,
+          11.25
+        ],
+        [
+          21033,
+          11.0625
+        ],
+        [
+          695,
+          10.625
+        ],
+        [
+          4558,
+          10.5
+        ]
+      ],
+      "candidate_logits": {
+        "100": 17.875,
+        "17317": 17.75
+      },
+      "layers": []
+    },
+    {
+      "request": 1,
+      "prompt_tokens": 3584,
+      "ttft_probe_ns": 9095849925,
+      "argmax": 17317,
+      "dtype": "torch.bfloat16",
+      "blas_preference": "_BlasBackend.Cublaslt",
+      "sha256": "1f109b224f702848db95cfd12f57107692cf83e05aa95c81efab242012b07f0e",
+      "top": [
+        [
+          17317,
+          17.625
+        ],
+        [
+          100,
+          17.125
+        ],
+        [
+          198,
+          13.5
+        ],
+        [
+          271,
+          11.5625
+        ],
+        [
+          840,
+          11.5
+        ],
+        [
+          21033,
+          11.0625
+        ],
+        [
+          220,
+          10.375
+        ],
+        [
+          4558,
+          10.3125
+        ]
+      ],
+      "candidate_logits": {
+        "100": 17.125,
+        "17317": 17.625
+      },
+      "layers": []
+    }
+  ]
+}

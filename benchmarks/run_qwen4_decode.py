@@ -11,7 +11,7 @@ from time import perf_counter_ns
 import torch
 
 from mini_pd_engine.gguf import open_qwen4_gguf
-from mini_pd_engine.qwen4 import ReferenceModel, generate, load_reference, prefill_prompt
+from mini_pd_engine.qwen4 import ReferenceModel, configure_qwen4_blas, generate, load_reference, prefill_prompt
 from run_qwen4_comparison import PROMPTS, get_llama, sample_memory
 
 
@@ -78,6 +78,10 @@ def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--model", required=True, type=Path)
     parser.add_argument("--config", type=Path)
+    parser.add_argument(
+        "--blas-policy", choices=("rocblas", "inherit"), default="rocblas",
+        help="Select rocBLAS at startup on ROCm or inherit PyTorch's policy",
+    )
     parser.add_argument("--output", required=True, type=Path)
     parser.add_argument("--vram-file", required=True, type=Path)
     parser.add_argument("--llama-server", type=Path, help="Benchmark the pinned llama.cpp server")
@@ -166,6 +170,7 @@ def main() -> None:
     if not torch.version.hip or not torch.cuda.is_available():
         parser.error("the benchmark requires HIP Torch and a visible GPU")
     device = torch.device("cuda", 0)
+    blas_policy = configure_qwen4_blas(device, args.blas_policy)
     trials = []
     profiles = []
     with open_qwen4_gguf(args.model) as checkpoint:
@@ -244,6 +249,7 @@ def main() -> None:
         "device": torch.cuda.get_device_name(device),
         "torch": str(torch.__version__),
         "hip": torch.version.hip,
+        "blas_policy": blas_policy,
         "expert_cache_mib": args.expert_cache_mib,
         "packed_expert_decode": args.packed_expert_decode or args.resident_expert_routing is not None,
         "packed_expert_prefill": args.packed_expert_prefill,

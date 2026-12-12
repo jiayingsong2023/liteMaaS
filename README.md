@@ -346,6 +346,8 @@ With indexed QSA and segmented Decode, `--reserve-qsa-kv` reserves request-local
 
 With `--qsa-decode indexed-q8 --integer-q8-projections`, use `--qsa-shared-q8` to share input quantization across Q, K and V and project K/V together on the supported Qwen4-35B shapes. [Shared Q8 Decode measurements](docs/verification.md#qwen4-qsa-shared-q8-input)
 
+The Qwen4 ROCm CLI and long Decode benchmark select rocBLAS at startup for repeatability. Use `--blas-policy inherit` to use the process's existing PyTorch policy. For a dedicated process using the Python API, call `configure_qwen4_blas(device)` before the first GPU BLAS operation. [First-token reproducibility](docs/verification.md#qwen4-rocblas-startup-policy)
+
 Use `--fused-q8-prefill-dequant` with Q8 projections to materialize the same BF16 weights in one kernel per row tile. It preserves the projection's existing GEMM sizes and works with the reference GDN and QSA Prefill paths. [Q8 Prefill parity measurements](docs/verification.md#qwen4-bitwise-q8-prefill-materialization)
 
 ## Verify
