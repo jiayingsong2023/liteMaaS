@@ -394,7 +394,7 @@ def load_reference(
     fused_gdn_conv: bool = False, direct_qsa_index: bool = False,
     joined_quantized_projections: bool = False, host_ple: bool = False, bf16_hyper_gemv: bool = False,
     packed_expert_prefill: bool = False, indexed_qsa_prefill: bool = False,
-    fused_gdn_prefill: bool = False,
+    fused_gdn_prefill: bool = False, fused_q8_prefill_dequant: bool = False,
 ) -> ReferenceModel:
     try:
         from transformers import Qwen4MoeForCausalLM, Qwen4MoeTextConfig
@@ -557,12 +557,13 @@ def load_reference(
 
         for layer in model.model.layers:
             layer.mlp.shared_expert = JoinedSharedExpert(layer.mlp.shared_expert).eval()
-    if integer_q8_projections:
+    if integer_q8_projections or fused_q8_prefill_dequant:
         from .qwen4_q8 import Q8Projection
 
         for module in model.modules():
             if isinstance(module, Q8Projection):
-                module.integer_activations = True
+                module.integer_activations = integer_q8_projections
+                module.fused_prefill_dequant = fused_q8_prefill_dequant
     if fused_hyper_connection:
         from .qwen4_hyper import FusedHyperConnection
 
@@ -729,6 +730,7 @@ def main() -> int:
     parser.add_argument("--q8-projections", choices=("gdn", "head", "all"))
     parser.add_argument("--fused-gdn-decode", action="store_true")
     parser.add_argument("--fused-gdn-prefill", action="store_true")
+    parser.add_argument("--fused-q8-prefill-dequant", action="store_true")
     parser.add_argument("--qsa-decode", choices=("indexed", "indexed-q8"))
     parser.add_argument("--resident-expert-routing", choices=("cpu", "gpu"))
     parser.add_argument("--q8-shared-experts", action="store_true")
@@ -766,6 +768,7 @@ def main() -> int:
                 host_ple=args.host_ple, bf16_hyper_gemv=args.bf16_hyper_gemv,
                 packed_expert_prefill=args.packed_expert_prefill, indexed_qsa_prefill=args.indexed_qsa_prefill,
                 fused_gdn_prefill=args.fused_gdn_prefill,
+                fused_q8_prefill_dequant=args.fused_q8_prefill_dequant,
             )
             if device.type == "cuda":
                 torch.cuda.synchronize(device)
@@ -780,6 +783,7 @@ def main() -> int:
                 "packed_expert_decode": args.packed_expert_decode or args.resident_expert_routing is not None, "q8_projections": args.q8_projections,
                 "fused_gdn_decode": args.fused_gdn_decode, "qsa_decode": args.qsa_decode,
                 "fused_gdn_prefill": args.fused_gdn_prefill,
+                "fused_q8_prefill_dequant": args.fused_q8_prefill_dequant,
                 "resident_expert_routing": args.resident_expert_routing,
                 "q8_shared_experts": args.q8_shared_experts, "graph_decode_blocks": args.graph_decode_blocks,
                 "decode_segments": args.decode_segments, "expert_activation": args.expert_activation,

@@ -543,3 +543,22 @@ The 32K run matched all 24 output IDs from the preceding native and llama.cpp ru
 A same-process 4K replay supplied the control's 23 Decode input IDs to both modes. The control reproduced all 24 predictions. In two trials the optimized mode chose token 100 instead of 17317 at the Prefill-to-Decode boundary, then matched all 23 subsequent predictions on the supplied trajectory. The free-running tests diverged at positions 1, 5, 9, 13, 17 and 21. These fixed-prompt results establish a greedy-output discrepancy and localize it on the tested replay. The GDN state tests validate numerical tolerance for their tested inputs. Exact greedy compatibility for this prompt requires retaining the reference GDN Prefill path.
 
 [Raw GDN benchmarks and layer measurements](../benchmarks/results/2026-12-12/qwen4-gdn-prefill/) · [4K fixed replay](../benchmarks/results/2026-12-12/qwen4-gdn-prefill/fixed-replay-4096.json)
+
+### Qwen4 bitwise Q8 Prefill materialization
+
+The fused kernel reads the existing Q8_0 codes and FP16 scales, multiplies in FP32, and stores each result in BF16. The Prefill path keeps the existing output-row partitions and runs the same `F.linear` calls. The single-token Q8 path keeps its existing dispatch. The new option also works with the reference GDN and attention implementations.
+
+The GPU test enumerates all 63,488 finite FP16 bit patterns and all 256 signed int8 values, including both zeros and FP16 subnormals. Each of the 16,252,928 BF16 results matched the reference Torch multiply and cast at the bit level. A second test checks the BF16 matrix and projection output with an incomplete final row tile.
+
+The real-weight projection probe used one GDN layer and 2,048 input rows. Fusing dequantization and the BF16 cast reduced QKV time from 4.69 to 3.74 ms, Z from 2.31 to 1.76 ms, and the output projection from 2.38 to 1.64 ms. All projection outputs matched exactly. The persistent BF16 copy was slower than the fused version in this probe and would require retaining another set of weights.
+
+| Context | Reference first token | Fused dequant first token | Peak memory, both paths | Greedy outputs |
+|---|---:|---:|---:|---:|
+| 4,096 | 11.37 s | 10.96 s | 27.32 GiB | 24 / 24 |
+| 32,768 | 83.96 s | 81.51 s | 27.91 GiB | 24 / 24 |
+
+Each configuration performed one full warmup and one timed request. Both sides used reference GDN Prefill. The 4K comparison used reference QSA Prefill, and the 32K comparison used the same indexed QSA Prefill on both sides. The A/B isolates the Q8 materialization option within each configuration.
+
+The locked suite passed 216 tests and skipped three overlay-dependent cases, which passed separately with the Qwen4 overlay. The real-model parity checker found bitwise-identical last logits and 132 bitwise-identical cache tensors at every checkpoint. This covered a varied 259-token prompt with a five-token tail and the 4,072- and 32,744-token benchmark prompts. It held the GDN and QSA implementations fixed for each comparison.
+
+[Raw Q8 Prefill A/B measurements](../benchmarks/results/2026-12-12/qwen4-q8-prefill-parity/)

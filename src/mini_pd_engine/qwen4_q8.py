@@ -31,6 +31,25 @@ def _gemv(
     tl.store(Y + rows, tl.sum(acc, axis=1), rows < N)
 
 
+@triton.jit
+def _prefill_dequantize(Codes, Scales, Weight, COUNT: tl.constexpr, TILE: tl.constexpr):
+    # [row][32 signed quantized values per scale]. Each lane writes one BF16 value.
+    col = tl.program_id(0) * TILE + tl.arange(0, TILE)
+    live = col < COUNT
+    code = tl.load(Codes + col, live, 0).to(tl.float32)
+    scale = tl.load(Scales + col // 32, live, 0).to(tl.float32)
+    tl.store(Weight + col, code * scale, live)
+
+
+def dequantize_prefill_weight(codes: torch.Tensor, scales: torch.Tensor) -> torch.Tensor:
+    """Materialize the same BF16 weights as the FP32 Torch multiply and cast."""
+    weight = torch.empty_like(codes, dtype=torch.bfloat16)
+    _prefill_dequantize[(triton.cdiv(codes.numel(), 512),)](
+        codes, scales, weight, codes.numel(), 512, num_warps=4,
+    )
+    return weight
+
+
 class Q8Projection(nn.Module):
     """Q8_0 with scales and codes stored separately for coalesced reads."""
 
@@ -38,6 +57,7 @@ class Q8Projection(nn.Module):
         super().__init__()
         self.prefill_rows = prefill_rows
         self.integer_activations = False
+        self.fused_prefill_dequant = False
         self.register_buffer("codes", codes, persistent=False)
         self.register_buffer("scales", scales, persistent=False)
 
@@ -61,9 +81,13 @@ class Q8Projection(nn.Module):
         outputs = []
         for start in range(0, rows, self.prefill_rows):
             end = start + self.prefill_rows
-            codes = self.codes[start:end].unflatten(1, (-1, 32))
-            scales = self.scales[start:end, :, None]
-            matrix = (codes.float() * scales.float()).flatten(1).to(hidden.dtype)
+            codes = self.codes[start:end]
+            scales = self.scales[start:end]
+            if (self.fused_prefill_dequant and hidden.is_cuda and hidden.dtype == torch.bfloat16
+                    and codes.is_contiguous() and scales.is_contiguous()):
+                matrix = dequantize_prefill_weight(codes, scales)
+            else:
+                matrix = (codes.unflatten(1, (-1, 32)).float() * scales.float()[..., None]).flatten(1).to(hidden.dtype)
             outputs.append(F.linear(hidden, matrix))
         return outputs[0] if len(outputs) == 1 else torch.cat(outputs, dim=-1)
 
@@ -98,6 +122,7 @@ def join_projections(first: Q8Projection, second: Q8Projection) -> Q8Projection:
     first.codes, second.codes = joined.codes.split(sizes)
     first.scales, second.scales = joined.scales.split(sizes)
     joined.integer_activations = first.integer_activations
+    joined.fused_prefill_dequant = first.fused_prefill_dequant
     return joined
 
 

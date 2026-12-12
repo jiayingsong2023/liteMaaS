@@ -262,6 +262,39 @@ def test_q8_projection_preserves_weight_mapping(operation: str) -> None:
 
 
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="Triton requires a GPU")
+def test_fused_q8_prefill_dequant_preserves_weight_bits_and_projection() -> None:
+    from mini_pd_engine.qwen4_q8 import Q8Projection, dequantize_prefill_weight
+
+    rng = torch.Generator().manual_seed(923)
+    codes = torch.randint(-128, 128, (19, 128), generator=rng, dtype=torch.int8).to("cuda")
+    codes[:, 0] = 0
+    factors = torch.randn((19, 4), generator=rng).to(device="cuda", dtype=torch.float16)
+    factors[0] = torch.tensor([-0.0, 2**-24, -2**-24, 65504], device="cuda", dtype=torch.float16)
+    reference = (codes.unflatten(1, (-1, 32)).float() * factors.float()[..., None]).flatten(1).bfloat16()
+    actual = dequantize_prefill_weight(codes, factors)
+    assert torch.equal(actual.view(torch.int16), reference.view(torch.int16))
+    projection = Q8Projection(codes, factors, prefill_rows=7)
+    hidden = torch.randn((1, 65, 128), generator=rng).to(device="cuda", dtype=torch.bfloat16)
+    expected = projection(hidden)
+    projection.fused_prefill_dequant = True
+    assert torch.equal(projection(hidden).view(torch.int16), expected.view(torch.int16))
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="Triton requires a GPU")
+def test_q8_prefill_dequant_exhausts_finite_scales_and_codes() -> None:
+    from mini_pd_engine.qwen4_q8 import dequantize_prefill_weight
+
+    bits = torch.arange(65536, dtype=torch.int32, device="cuda")
+    scale = bits[(bits & 0x7C00) != 0x7C00].to(torch.int16).view(torch.float16)
+    factors = scale[:, None].expand(-1, 8).contiguous()
+    codes = torch.arange(-128, 128, dtype=torch.int16, device="cuda").to(torch.int8)
+    codes = codes.expand(scale.numel(), -1).contiguous()
+    expected = (codes.float() * scale[:, None].float()).bfloat16()
+    actual = dequantize_prefill_weight(codes, factors)
+    assert torch.equal(actual.view(torch.int16), expected.view(torch.int16))
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="Triton requires a GPU")
 @pytest.mark.parametrize(("rows", "width"), [(13, 128), (2048, 4096)])
 def test_q8_gpu_projection_matches_bfloat16_linear(rows: int, width: int) -> None:
     from mini_pd_engine.qwen4_q8 import Q8Projection

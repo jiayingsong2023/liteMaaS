@@ -1,0 +1,37 @@
+[
+  {
+    "prompt_tokens": 259,
+    "tokens_consumed": 127,
+    "logits_bitwise_equal": true,
+    "cache_tensors_compared": 132,
+    "cache_mismatches": []
+  },
+  {
+    "prompt_tokens": 259,
+    "tokens_consumed": 254,
+    "logits_bitwise_equal": true,
+    "cache_tensors_compared": 132,
+    "cache_mismatches": []
+  },
+  {
+    "prompt_tokens": 259,
+    "tokens_consumed": 259,
+    "logits_bitwise_equal": true,
+    "cache_tensors_compared": 132,
+    "cache_mismatches": []
+  },
+  {
+    "prompt_tokens": 4072,
+    "tokens_consumed": 2048,
+    "logits_bitwise_equal": true,
+    "cache_tensors_compared": 132,
+    "cache_mismatches": []
+  },
+  {
+    "prompt_tokens": 4072,
+    "tokens_consumed": 4072,
+    "logits_bitwise_equal": true,
+    "cache_tensors_compared": 132,
+    "cache_mismatches": []
+  }
+]

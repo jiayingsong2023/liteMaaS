@@ -1,0 +1,92 @@
+[
+  {
+    "projection": "in_proj_qkv",
+    "mode": "baseline",
+    "ms": 4.689961774008615,
+    "bitwise": true,
+    "shape": [
+      8192,
+      2048
+    ]
+  },
+  {
+    "projection": "in_proj_qkv",
+    "mode": "fused",
+    "ms": 3.7372328281402587,
+    "bitwise": true,
+    "shape": [
+      8192,
+      2048
+    ]
+  },
+  {
+    "projection": "in_proj_qkv",
+    "mode": "cached",
+    "ms": 4.119597329033746,
+    "bitwise": true,
+    "shape": [
+      8192,
+      2048
+    ]
+  },
+  {
+    "projection": "in_proj_z",
+    "mode": "baseline",
+    "ms": 2.307379364967346,
+    "bitwise": true,
+    "shape": [
+      4096,
+      2048
+    ]
+  },
+  {
+    "projection": "in_proj_z",
+    "mode": "fused",
+    "ms": 1.7640338838100433,
+    "bitwise": true,
+    "shape": [
+      4096,
+      2048
+    ]
+  },
+  {
+    "projection": "in_proj_z",
+    "mode": "cached",
+    "ms": 2.276372994695391,
+    "bitwise": true,
+    "shape": [
+      4096,
+      2048
+    ]
+  },
+  {
+    "projection": "out_proj",
+    "mode": "baseline",
+    "ms": 2.381889854158674,
+    "bitwise": true,
+    "shape": [
+      2048,
+      4096
+    ]
+  },
+  {
+    "projection": "out_proj",
+    "mode": "fused",
+    "ms": 1.6428583330578275,
+    "bitwise": true,
+    "shape": [
+      2048,
+      4096
+    ]
+  },
+  {
+    "projection": "out_proj",
+    "mode": "cached",
+    "ms": 2.1817107439041137,
+    "bitwise": true,
+    "shape": [
+      2048,
+      4096
+    ]
+  }
+]
