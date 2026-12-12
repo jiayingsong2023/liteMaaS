@@ -557,9 +557,38 @@ The `paired-updates` scan mode combines the local output matrix and transposed k
 | 4,096 | 11.285 s | 11.216 s | 10.467 s | identical |
 | 32,768 | 83.258 s | 81.458 s | 79.782 s | identical |
 
-Each figure is one timed request after a full warmup. Paired updates measured 7.2% and 4.2% lower TTFT than the reference at 4K and 32K, but these are single samples and need repeated A/B runs before treating the gain as stable. The exact input-pack microbenchmark measured 7.16 ms for the reference layout conversions and padding versus 2.89 ms for the fused kernel (median of 20 runs after warmup). Both options stay opt-in and the reference path remains default until repeatable end-to-end gains are established.
+Each figure is one timed request after a full warmup. Paired updates measured 7.2% and 4.2% lower TTFT than the reference at 4K and 32K in these initial samples. The exact input-pack microbenchmark measured 7.16 ms for the reference layout conversions and padding versus 2.89 ms for the fused kernel (median of 20 runs after warmup).
 
 [Raw reference and packed trials](../benchmarks/results/2026-12-12/qwen4-gdn-pack-prefill/)
+
+#### Repeated GDN Prefill comparison
+
+Each context ran on one loaded Qwen4-35B-A3B Q4_K_M model on the Radeon 8060S. Every request started with a fresh sequence cache, used 2,048-token Prefill chunks, and generated 24 tokens greedily. Each path completed one full warmup. The 4K comparison used all six orders of the three paths and the 32K comparison used three cyclic orders. The 4K runs used reference QSA Prefill. The 32K runs held indexed QSA Prefill fixed across paths.
+
+The three paths were Transformers reference GDN, fused GDN input packing and pairwise mask with the reference scan, and the same fused path with paired updates. Comparing the last two isolates the scan change. The percentage reduction is calculated within each block before taking its median. Decode throughput uses the 23 token intervals after the first token.
+
+| Context | Timed blocks | Reference median TTFT | Packed median TTFT | Paired updates median TTFT | Scan-only reduction (median, range) | Reduction vs Transformers (median, range) |
+|---|---:|---:|---:|---:|---:|---:|
+| 4K | 6 | 11.168 s | 10.917 s | 10.724 s | 1.92% (1.32–2.48%) | 4.19% (3.37–4.73%) |
+| 32K | 3 | 83.617 s | 82.069 s | 80.474 s | 1.97% (1.94–2.05%) | 3.74% (3.65–3.94%) |
+
+Paired updates had lower TTFT than both controls in all nine blocks. The scan alone saved a median of 0.209 s at 4K and 1.613 s at 32K. Decode medians for reference, packed, and paired updates were 19.50, 19.43, and 19.32 tok/s at 4K and 19.14, 19.16, and 19.18 tok/s at 32K.
+
+All 27 timed requests and all six warmups matched the recorded reference sequence at their context length. Expert cache misses were zero. The parity result covers the fixed prompts and this hardware configuration. The candidate remains opt-in.
+
+Run the same comparison for each context using the Qwen4 Transformers overlay, the first GGUF shard, and the pinned text config.
+
+```bash
+PYTHONPATH="$QWEN4_HF_OVERLAY" uv run --locked --offline python benchmarks/run_qwen4_gdn_prefill_ab.py \
+  --model "$QWEN4_GGUF_FIRST_SHARD" --config "$QWEN4_CONFIG" \
+  --context 4096 --blocks 6 --output /tmp/qwen4-gdn-ab-4096.json
+
+PYTHONPATH="$QWEN4_HF_OVERLAY" uv run --locked --offline python benchmarks/run_qwen4_gdn_prefill_ab.py \
+  --model "$QWEN4_GGUF_FIRST_SHARD" --config "$QWEN4_CONFIG" \
+  --context 32768 --blocks 3 --output /tmp/qwen4-gdn-ab-32768.json
+```
+
+[Raw ordered trials and output IDs](../benchmarks/results/2026-12-12/qwen4-gdn-prefill-ab/)
 
 ### Qwen4 bitwise Q8 Prefill materialization
 
