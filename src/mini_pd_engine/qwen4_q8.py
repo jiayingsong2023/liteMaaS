@@ -57,6 +57,7 @@ class Q8Projection(nn.Module):
         super().__init__()
         self.prefill_rows = prefill_rows
         self.integer_activations = False
+        self.group_weight_cache = ""
         self.fused_prefill_dequant = False
         self.register_buffer("codes", codes, persistent=False)
         self.register_buffer("scales", scales, persistent=False)
@@ -70,7 +71,9 @@ class Q8Projection(nn.Module):
             if self.integer_activations:
                 from .qwen4_int8 import integer_q8_projection
 
-                integer_q8_projection(hidden.contiguous(), self.codes, self.scales, result)
+                integer_q8_projection(
+                    hidden.contiguous(), self.codes, self.scales, result, group_weight_cache=self.group_weight_cache,
+                )
                 return result
             tile_rows, tile_cols = 4, min(256, width)
             _gemv[(triton.cdiv(rows, tile_rows),)](

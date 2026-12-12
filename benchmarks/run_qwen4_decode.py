@@ -2,6 +2,7 @@
 
 import argparse
 from contextlib import ExitStack
+from copy import copy
 from dataclasses import replace
 import json
 from pathlib import Path
@@ -11,7 +12,9 @@ from time import perf_counter_ns
 import torch
 
 from mini_pd_engine.gguf import open_qwen4_gguf
-from mini_pd_engine.qwen4 import ReferenceModel, configure_qwen4_blas, generate, load_reference, prefill_prompt
+from mini_pd_engine.qwen4 import (
+    ReferenceModel, configure_qwen4_blas, gdn_q8_cache_projections, generate, load_reference, prefill_prompt,
+)
 from run_qwen4_comparison import PROMPTS, get_llama, sample_memory
 
 
@@ -104,6 +107,7 @@ def main() -> None:
     parser.add_argument("--qsa-shared-q8", action="store_true")
     parser.add_argument("--compare-qsa-shared-q8", action="store_true", help="Compare shared and separate QSA quantization")
     parser.add_argument("--profile-qsa-steps", type=int, default=0, help="Profile the final Decode steps in separate requests")
+    parser.add_argument("--profile-eager-gdn-steps", type=int, default=0, help="Run the last profiled steps eagerly for GDN attribution")
     parser.add_argument("--resident-expert-routing", choices=("cpu", "gpu"))
     parser.add_argument("--q8-shared-experts", action="store_true")
     parser.add_argument("--graph-decode-blocks", action="store_true")
@@ -111,6 +115,8 @@ def main() -> None:
     parser.add_argument("--expert-activation", choices=("bf16", "gate-up", "all"), default="bf16")
     parser.add_argument("--fused-hyper-connection", action="store_true")
     parser.add_argument("--integer-q8-projections", action="store_true")
+    parser.add_argument("--gdn-q8-global-cache", action="store_true", help="Use the .cg hint for grouped GDN weights")
+    parser.add_argument("--compare-gdn-q8-cache", action="store_true", help="Compare the GDN weight cache hint in alternating pairs")
     parser.add_argument("--short-qsa-graph", action="store_true")
     parser.add_argument("--fused-gdn-conv", action="store_true")
     parser.add_argument("--direct-qsa-index", action="store_true")
@@ -136,17 +142,23 @@ def main() -> None:
     if (args.reserve_qsa_kv or args.compare_reserved_qsa_kv) and not (args.qsa_decode and args.decode_segments):
         parser.error("QSA KV reservation requires indexed and segmented Decode")
     if args.llama_server and (args.reserve_qsa_kv or args.compare_reserved_qsa_kv or args.profile_qsa_steps
-                              or args.qsa_shared_q8 or args.compare_qsa_shared_q8):
-        parser.error("QSA experiments and profiling apply to the native runner")
-    comparison = args.compare_reserved_qsa_kv or args.compare_qsa_shared_q8
-    if args.compare_reserved_qsa_kv and args.compare_qsa_shared_q8:
-        parser.error("compare one QSA optimization at a time")
+                              or args.qsa_shared_q8 or args.compare_qsa_shared_q8
+                              or args.gdn_q8_global_cache or args.compare_gdn_q8_cache):
+        parser.error("Decode experiments and profiling apply to the native runner")
+    comparisons = (args.compare_reserved_qsa_kv, args.compare_qsa_shared_q8, args.compare_gdn_q8_cache)
+    comparison = any(comparisons)
+    if sum(comparisons) > 1:
+        parser.error("compare one optimization at a time")
     if comparison and (args.replay_ids is not None or args.warmup_rounds < 1):
-        parser.error("the QSA comparison requires free-running generation and at least one warmup")
+        parser.error("the Decode comparison requires free-running generation and at least one warmup")
+    if args.compare_gdn_q8_cache and args.trace_decode is not None:
+        parser.error("capture a single GDN cache mode when tracing Decode")
     if comparison and args.short_qsa_graph and args.prompt_tokens + args.output_tokens <= 128:
-        parser.error("the QSA comparison requires the dynamic Decode path")
+        parser.error("the Decode comparison requires the dynamic path")
     if not 0 <= args.profile_qsa_steps < args.output_tokens or (args.profile_qsa_steps and not args.decode_segments):
         parser.error("QSA profiling requires segmented Decode and no more than output_tokens - 1 steps")
+    if not 0 <= args.profile_eager_gdn_steps <= args.profile_qsa_steps:
+        parser.error("eager GDN profiling must fit in the profiled Decode window")
     original = PROMPTS[-1]
     repeats = (args.prompt_tokens + len(original) - 1) // len(original)
     prompt = list((original * repeats)[:args.prompt_tokens])
@@ -193,10 +205,18 @@ def main() -> None:
                 gdn_prefill_scan=args.gdn_prefill_scan,
                 reserve_qsa_kv=args.reserve_qsa_kv,
                 qsa_shared_q8=args.qsa_shared_q8 or args.compare_qsa_shared_q8,
+                gdn_q8_global_cache=args.gdn_q8_global_cache or args.compare_gdn_q8_cache,
             )
             torch.cuda.synchronize()
             load_ns = perf_counter_ns() - start
             modes = (False, True) if comparison else (False,)
+            gdn_projections = gdn_q8_cache_projections(model.model) if args.compare_gdn_q8_cache else []
+            cache_segments = None
+            if args.compare_gdn_q8_cache and model.segments is not None and model.segments.replay:
+                # Each arm must replay kernels with its own compile-time cache hint.
+                cache_segments = copy(model.segments)
+                cache_segments.graphs = {}
+                cache_segments.replays = 0
             layers = []
             if args.compare_qsa_shared_q8:
                 from mini_pd_engine.qwen4_qsa import SingleTokenQSA
@@ -209,8 +229,11 @@ def main() -> None:
                 for layer in layers:
                     layer.shared_q8 = enabled
                 reserved = enabled if args.compare_reserved_qsa_kv else args.reserve_qsa_kv
+                for projection in gdn_projections:
+                    projection.group_weight_cache = ".cg" if enabled else ""
+                segments = cache_segments if enabled and cache_segments is not None else model.segments
                 return generate(
-                    replace(model, reserve_qsa_kv=reserved), prompt, args.output_tokens,
+                    replace(model, reserve_qsa_kv=reserved, segments=segments), prompt, args.output_tokens,
                     ignore_eos=True, phase_stats=True, replay_ids=replay, context_tokens=args.context_tokens,
                     prefill_chunk_tokens=args.prefill_chunk_tokens,
                 )
@@ -228,6 +251,7 @@ def main() -> None:
                     trial["decode_p95_ms"] = sorted(intervals)[(95 * len(intervals) - 1) // 100] / 1e6
                     trial["reserve_qsa_kv"] = enabled if args.compare_reserved_qsa_kv else args.reserve_qsa_kv
                     trial["qsa_shared_q8"] = enabled if args.compare_qsa_shared_q8 else args.qsa_shared_q8
+                    trial["gdn_q8_global_cache"] = enabled if args.compare_gdn_q8_cache else args.gdn_q8_global_cache
                     trial["block"] = block + 1
                     trials.append(trial)
                     if comparison:
@@ -236,11 +260,14 @@ def main() -> None:
             from profile_qwen4_decode_stages import profile_qsa_decode
 
             for enabled in modes:
-                with profile_qsa_decode(len(prompt) + args.output_tokens - 1 - args.profile_qsa_steps) as timings:
+                end = len(prompt) + args.output_tokens - 1
+                eager_from = end - args.profile_eager_gdn_steps if args.profile_eager_gdn_steps else None
+                with profile_qsa_decode(end - args.profile_qsa_steps, eager_from=eager_from) as timings:
                     trial = request(enabled)
                 profiles.append({
                     "reserve_qsa_kv": enabled if args.compare_reserved_qsa_kv else args.reserve_qsa_kv,
                     "qsa_shared_q8": enabled if args.compare_qsa_shared_q8 else args.qsa_shared_q8,
+                    "gdn_q8_global_cache": enabled if args.compare_gdn_q8_cache else args.gdn_q8_global_cache,
                     "timings": timings, "output_ids": trial["output_ids"],
                 })
         if args.trace_decode:
@@ -264,7 +291,11 @@ def main() -> None:
         "compare_reserved_qsa_kv": args.compare_reserved_qsa_kv,
         "qsa_shared_q8": args.qsa_shared_q8,
         "compare_qsa_shared_q8": args.compare_qsa_shared_q8,
+        "gdn_q8_global_cache": args.gdn_q8_global_cache,
+        "compare_gdn_q8_cache": args.compare_gdn_q8_cache,
+        "gdn_q8_cache_graph_replays": cache_segments.replays if cache_segments is not None else 0,
         "profile_qsa_steps": args.profile_qsa_steps,
+        "profile_eager_gdn_steps": args.profile_eager_gdn_steps,
         "qsa_profiles": profiles,
         "warmup_rounds": args.warmup_rounds,
         "context_tokens": args.context_tokens,
@@ -293,8 +324,10 @@ def main() -> None:
     args.output.write_text(json.dumps(report, indent=2) + "\n")
     if comparison:
         expected = trials[0]["output_ids"]
-        if len(expected) != args.output_tokens or any(trial["output_ids"] != expected for trial in trials + profiles):
-            raise SystemExit("QSA comparison changed the free-running output sequence")
+        if len(expected) != args.output_tokens or any(trial["output_ids"] != expected for trial in trials):
+            raise SystemExit("Decode comparison changed the free-running output sequence")
+    if profiles and any(profile["output_ids"] != trials[0]["output_ids"] for profile in profiles):
+        raise SystemExit("Decode profiling changed the output sequence")
 
 
 if __name__ == "__main__":

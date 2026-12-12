@@ -35,6 +35,28 @@ def test_qwen4_blas_policy_at_process_start(
     assert tuple(os.environ[name] for name in names) == (("0", "0") if pinned else ("1", "1"))
 
 
+@pytest.mark.skipif(not torch.cuda.is_available() or not torch.version.hip, reason="requires ROCm")
+@pytest.mark.parametrize(("rows", "width"), ((12288, 2048), (2048, 4096)))
+def test_gdn_q8_global_cache_preserves_projection_bits(rows: int, width: int) -> None:
+    from mini_pd_engine.qwen4_int8 import integer_q8_projection
+
+    if torch.cuda.get_device_properties(0).gcnArchName.split(":")[0] != "gfx1151":
+        pytest.skip("requires gfx1151")
+    rng = torch.Generator(device="cuda").manual_seed(499)
+    codes = torch.randint(-128, 128, (rows, width), device="cuda", dtype=torch.int8, generator=rng)
+    scales = torch.randn((rows, width // 32), device="cuda", dtype=torch.float16, generator=rng) * 0.003
+    for dtype, bits in ((torch.float32, torch.int32), (torch.bfloat16, torch.int16)):
+        expected = torch.empty(rows, dtype=dtype, device="cuda")
+        actual = torch.empty_like(expected)
+        for sample in range(6):
+            x = torch.randn((1, width), device="cuda", dtype=torch.bfloat16, generator=rng)
+            if sample == 0:
+                x.zero_()
+            integer_q8_projection(x, codes, scales, expected)
+            integer_q8_projection(x, codes, scales, actual, group_weight_cache=".cg")
+            assert torch.equal(actual.view(bits), expected.view(bits))
+
+
 def test_expert_pair_decodes_only_the_selected_expert() -> None:
     reads: list[tuple[str, int, int]] = []
     matrix = torch.arange(24).view(6, 4)

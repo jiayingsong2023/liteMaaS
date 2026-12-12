@@ -23,6 +23,7 @@ from .qwen4_weights import TensorRows, WeightSpec, materialize_weight, qwen4_wei
 
 if TYPE_CHECKING:
     from .qwen4_graph import SegmentedDecode
+    from .qwen4_q8 import Q8Projection
 
 
 _CONTEXT_LIMIT = 4096
@@ -398,6 +399,20 @@ class ReferenceModel:
         }
 
 
+def gdn_q8_cache_projections(model: nn.Module) -> list[Q8Projection]:
+    """Find the GDN Decode projections that use the tested grouped shapes."""
+    from .qwen4_gdn import SingleTokenGatedDeltaNet
+    from .qwen4_q8 import Q8Projection
+
+    return [
+        projection
+        for layer in model.modules() if isinstance(layer, SingleTokenGatedDeltaNet)
+        for projection in (layer.joined, layer.reference.out_proj)
+        if isinstance(projection, Q8Projection) and projection.integer_activations
+        and projection.codes.shape in {(12288, 2048), (2048, 4096)}
+    ]
+
+
 def load_reference(
     checkpoint: Qwen4GGUF, config_file: Path, device: torch.device, expert_mib: int,
     *, compute_dtype: torch.dtype | None = None, packed_decode: bool = False,
@@ -414,6 +429,7 @@ def load_reference(
     gdn_prefill_scan: GDNScanMode = "reference",
     reserve_qsa_kv: bool = False,
     qsa_shared_q8: bool = False,
+    gdn_q8_global_cache: bool = False,
 ) -> ReferenceModel:
     try:
         from transformers import Qwen4MoeForCausalLM, Qwen4MoeTextConfig
@@ -455,6 +471,8 @@ def load_reference(
         raise ValueError("QSA KV reservation requires indexed and segmented Decode")
     if qsa_shared_q8 and (qsa_decode != "indexed-q8" or not integer_q8_projections):
         raise ValueError("shared QSA input quantization requires indexed Q8 Decode and integer Q8 projections")
+    if gdn_q8_global_cache and (not fused_gdn or not integer_q8_projections or q8_projections not in ("gdn", "all")):
+        raise ValueError("GDN Q8 global cache requires fused GDN and integer Q8 GDN projections")
     if indexed_qsa_prefill and (qsa_decode is None or not torch.version.hip or device.type != "cuda"
                                 or torch.cuda.get_device_properties(device).gcnArchName.split(":")[0] != "gfx1151"):
         raise ValueError("indexed QSA Prefill requires indexed QSA Decode on gfx1151")
@@ -595,6 +613,12 @@ def load_reference(
             if isinstance(module, Q8Projection):
                 module.integer_activations = integer_q8_projections
                 module.fused_prefill_dequant = fused_q8_prefill_dequant
+    if gdn_q8_global_cache:
+        projections = gdn_q8_cache_projections(model)
+        if not projections:
+            raise ValueError("no GDN projections support the global-cache hint")
+        for projection in projections:
+            projection.group_weight_cache = ".cg"
     if fused_hyper_connection:
         from .qwen4_hyper import FusedHyperConnection
 
@@ -786,6 +810,7 @@ def main() -> int:
     parser.add_argument("--expert-activation", choices=("bf16", "gate-up", "all"), default="bf16")
     parser.add_argument("--fused-hyper-connection", action="store_true")
     parser.add_argument("--integer-q8-projections", action="store_true")
+    parser.add_argument("--gdn-q8-global-cache", action="store_true", help="Use the .cg hint for grouped GDN weights")
     parser.add_argument("--short-qsa-graph", action="store_true")
     parser.add_argument("--fused-gdn-conv", action="store_true")
     parser.add_argument("--direct-qsa-index", action="store_true")
@@ -820,6 +845,7 @@ def main() -> int:
                 gdn_prefill_scan=args.gdn_prefill_scan,
                 reserve_qsa_kv=args.reserve_qsa_kv,
                 qsa_shared_q8=args.qsa_shared_q8,
+                gdn_q8_global_cache=args.gdn_q8_global_cache,
             )
             if device.type == "cuda":
                 torch.cuda.synchronize(device)
@@ -837,6 +863,7 @@ def main() -> int:
                 "gdn_prefill_scan": args.gdn_prefill_scan,
                 "reserve_qsa_kv": args.reserve_qsa_kv,
                 "qsa_shared_q8": args.qsa_shared_q8,
+                "gdn_q8_global_cache": args.gdn_q8_global_cache,
                 "fused_q8_prefill_dequant": args.fused_q8_prefill_dequant,
                 "resident_expert_routing": args.resident_expert_routing,
                 "q8_shared_experts": args.q8_shared_experts, "graph_decode_blocks": args.graph_decode_blocks,

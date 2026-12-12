@@ -348,6 +348,8 @@ With `--qsa-decode indexed-q8 --integer-q8-projections`, use `--qsa-shared-q8` t
 
 The Qwen4 ROCm CLI and long Decode benchmark select rocBLAS at startup for repeatability. Use `--blas-policy inherit` to use the process's existing PyTorch policy. For a dedicated process using the Python API, call `configure_qwen4_blas(device)` before the first GPU BLAS operation. [First-token reproducibility](docs/verification.md#qwen4-rocblas-startup-policy)
 
+On gfx1151, use `--gdn-q8-global-cache` to experiment with the `.cg` weight-read hint for grouped GDN Q8 Decode. Run the native benchmark with `--compare-gdn-q8-cache` to compare the two modes after warming their HIP graphs. [GDN Q8 Decode measurements](docs/verification.md#qwen4-gdn-q8-decode-profiling-and-weight-reads)
+
 Use `--fused-q8-prefill-dequant` with Q8 projections to materialize the same BF16 weights in one kernel per row tile. It preserves the projection's existing GEMM sizes and works with the reference GDN and QSA Prefill paths. [Q8 Prefill parity measurements](docs/verification.md#qwen4-bitwise-q8-prefill-materialization)
 
 ## Verify

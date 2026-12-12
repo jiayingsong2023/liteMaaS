@@ -131,7 +131,9 @@ def _q8_matvec(Weights, Factors, Codes, Scales, Output, K: tl.constexpr, N: tl.c
 
 
 @triton.jit
-def _q8_grouped_matvec(Weights, Factors, Codes, Scales, Output, K: tl.constexpr, N: tl.constexpr):
+def _q8_grouped_matvec(
+    Weights, Factors, Codes, Scales, Output, K: tl.constexpr, N: tl.constexpr, WEIGHT_CACHE: tl.constexpr = "",
+):
     # CTA [2 outputs][64 quant groups][8 dot4 words per group].
     # Scale each complete 32-value integer dot product once after reduction.
     row = tl.program_id(0) * 2 + tl.arange(0, 2)
@@ -143,6 +145,7 @@ def _q8_grouped_matvec(Weights, Factors, Codes, Scales, Output, K: tl.constexpr,
         word = j[:, None] * 8 + lanes[None, :]
         weight = tl.load(
             Weights + row[:, None, None] * (K // 4) + word[None, :, :], row[:, None, None] < N, 0,
+            cache_modifier=WEIGHT_CACHE,
         )
         code = tl.load(Codes + word)
         factor = tl.load(Factors + row[:, None] * (K // 32) + j[None, :], row[:, None] < N, 0).to(tl.float32)
@@ -165,11 +168,14 @@ def quantize_q8_projection_input(hidden: torch.Tensor) -> tuple[torch.Tensor, to
 
 def integer_q8_projection_from_codes(
     codes: torch.Tensor, scales: torch.Tensor, weights: torch.Tensor, factors: torch.Tensor, output: torch.Tensor,
+    *, group_weight_cache: str = "",
 ) -> None:
     rows, width = weights.shape
     packed = weights.view(torch.uint32)
     if (width == 2048 and rows >= 8192) or (width == 4096 and rows == 2048):
-        _q8_grouped_matvec[(triton.cdiv(rows, 2),)](packed, factors, codes, scales, output, width, rows, num_warps=4)
+        _q8_grouped_matvec[(triton.cdiv(rows, 2),)](
+            packed, factors, codes, scales, output, width, rows, group_weight_cache, num_warps=4,
+        )
     else:
         _q8_matvec[(triton.cdiv(rows, 4),)](
             packed, factors, codes, scales, output, width, rows, 4, min(64, width // 4), num_warps=4,
@@ -178,6 +184,7 @@ def integer_q8_projection_from_codes(
 
 def integer_q8_projection(
     hidden: torch.Tensor, weights: torch.Tensor, factors: torch.Tensor, output: torch.Tensor,
+    *, group_weight_cache: str = "",
 ) -> None:
     codes, scales = quantize_q8_projection_input(hidden)
-    integer_q8_projection_from_codes(codes, scales, weights, factors, output)
+    integer_q8_projection_from_codes(codes, scales, weights, factors, output, group_weight_cache=group_weight_cache)

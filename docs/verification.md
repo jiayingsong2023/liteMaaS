@@ -716,6 +716,54 @@ At 32K, one rocBLAS process ran the 32,256-token prompt with the same graph path
 
 [Independent process results and narrower controls](../benchmarks/results/2026-12-12/qwen4-rocblas-policy/)
 
+### Qwen4 GDN Q8 Decode profiling and weight reads
+
+The fixed rocBLAS runner generated 512 tokens from the 3,584-token and 32,256-token prompts on the Radeon 8060S. Both contexts used 2,048-token Prefill chunks, graph GDN Prefill, recurrent Decode graphs and GPU resident experts. The 4K run used reference QSA Prefill and the 32K run used indexed QSA Prefill. Each baseline had one full warmup and one uninstrumented request. The separate profiled request used graph replay for the first 24 steps of the last 32-step window and eager recurrence for the last eight. Both profiled requests reproduced their baseline's 512 output IDs.
+
+| Context | Baseline TTFT | Baseline Decode | P95 Decode interval | Complete graph step | Recurrent graph spans | Eager GDN input Q8 | Eager GDN output Q8 |
+|---|---:|---:|---:|---:|---:|---:|---:|
+| 4K | 7.175 s | 22.00 tok/s | 47.27 ms | 46.01 ms | 23.79 ms | 4.59 ms | 2.66 ms |
+| 32K | 68.046 s | 18.21 tok/s | 56.87 ms | 55.60 ms | 25.24 ms | 5.17 ms | 3.20 ms |
+
+Stream intervals in the last four columns are per-step means. The recurrent graph spans include routed expert and Hyper-Connection work on captured layers. Eager Q8 intervals quantify the two large projections in the eager sample. The profiler sees routed experts outside the graphs and all routed experts in the eager sample. Across the mixed 32-step windows, the ten QSA layers used 10.57 ms per step at 4K and 17.87 ms at 32K.
+
+Several row-tile and warp-count changes altered the FP32 reduction result. Row padding, interleaving pairs of weight rows and alternate thread layouts with the existing FP32 reduction did not show a clear gain. In the cache and row-order sweep with 16 rotating weight buffers, applying the `.cg` hint to packed weight reads preserved all sampled FP32 and BF16 bits. The input projection (12,288 × 2,048) went from 120.46 to 116.51 µs. The output projection (2,048 × 4,096) went from 64.10 to 55.17 µs. A follow-up restricted to the two production kernel variants measured 119.41 → 116.55 µs and 61.76 → 58.54 µs. The candidate retained two rows per CTA, the same reduction order and the same register counts of 26 and 34 per thread on the measured shapes.
+
+The model A/B applied the hint to the joined GDN input and GDN output projections. Each mode had its own warmed recurrent graphs on the same loaded model. Timed requests alternated which mode ran first. All ten timed requests reproduced every one of their context's 512 baseline IDs. Each arm replayed 22,484 spans at 4K and 16,863 at 32K across its warmup and timed requests.
+
+| Context | Pairs | Median Decode throughput | Paired throughput change | Median P95 Decode interval |
+|---|---:|---:|---:|---:|
+| 4K | 3 | 21.83 → 21.94 tok/s | +0.50% (+0.15% to +0.91%) | 47.37 → 47.26 ms |
+| 32K | 2 | 18.02 → 18.21 tok/s | +1.05% (+0.93% to +1.17%) | 57.35 → 56.79 ms |
+
+The measured effect is small on one GPU and one prompt per context. The runner exposes it as the opt-in `--gdn-q8-global-cache` option.
+
+Four fresh 4K processes, two per mode, produced the same full first-logit SHA-256 as the pinned rocBLAS baseline and selected token 17317. The first 24 greedy IDs also matched across all four runs. The native CLI reproduced those 24 IDs with the hint enabled and recorded 253 graph replays. The locked suite passed 225 tests with three overlay-dependent skips. The Qwen4 suite passed all 48 tests with the overlay, including FP32 and BF16 projection parity on the two tested shapes.
+
+Run the same workload with separate uninstrumented and profiled requests.
+
+```bash
+native_flags=(
+  --model "$QWEN4_GGUF_FIRST_SHARD" --config "$QWEN4_CONFIG" --vram-file "$VRAM_FILE"
+  --expert-cache-mib 4096 --packed-expert-prefill --q8-projections all
+  --fused-gdn-decode --fused-gdn-prefill --gdn-prefill-scan paired-updates-graph
+  --qsa-decode indexed-q8 --resident-expert-routing gpu --q8-shared-experts
+  --decode-segments graph --expert-activation all --fused-hyper-connection
+  --integer-q8-projections --fused-gdn-conv --direct-qsa-index
+  --joined-quantized-projections --host-ple --bf16-hyper-gemv
+  --prefill-chunk-tokens 2048 --output-tokens 512 --warmup-rounds 1
+)
+PYTHONPATH="$QWEN4_OVERLAY" uv run --locked --offline python benchmarks/run_qwen4_decode.py \
+  "${native_flags[@]}" --context-tokens 4096 --prompt-tokens 3584 --rounds 1 \
+  --profile-qsa-steps 32 --profile-eager-gdn-steps 8 --output /tmp/qwen4-gdn-profile-4096.json
+```
+
+For the 32K profile use `--context-tokens 32768 --prompt-tokens 32256 --indexed-qsa-prefill`. The saved measurements retain prompt and output IDs, individual token timestamps and stream event totals. Memory traces are summarized by sample count and extrema.
+
+For the weight-cache A/B, use the same workload with `--compare-gdn-q8-cache` in place of the profiling flags. Use `--rounds 3` at 4K and `--rounds 2` at 32K. Each mode has its own recurrent graph captures and warmup. To repeat the 16-buffer projection probe with the production kernel, run `uv run --locked --offline python benchmarks/run_qwen4_gdn_q8_cache.py --output /tmp/qwen4-gdn-cache-probe.json`.
+
+[Profiles and projection measurements](../benchmarks/results/2026-12-12/qwen4-gdn-decode-q8/)
+
 ### Qwen4 bitwise Q8 Prefill materialization
 
 The fused kernel reads the existing Q8_0 codes and FP16 scales, multiplies in FP32, and stores each result in BF16. The Prefill path keeps the existing output-row partitions and runs the same `F.linear` calls. The single-token Q8 path keeps its existing dispatch. The new option also works with the reference GDN and attention implementations.
