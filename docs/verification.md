@@ -634,6 +634,41 @@ PYTHONPATH="$QWEN4_HF_OVERLAY" uv run --locked --offline python benchmarks/run_q
 
 [Raw scan profiles and paired requests](../benchmarks/results/2026-12-12/qwen4-gdn-scan/)
 
+### Qwen4 long Decode with reserved QSA KV
+
+The dynamic QSA cache normally concatenates the full key and value histories on every Decode token. At 32K, ten layers with two BF16 KV heads of width 256 copy about 640 MiB of history per token, or roughly 1.25 GiB of read and write traffic. The opt-in `--reserve-qsa-kv` path copies each layer's Prefill prefix once on its first Decode step and then writes new rows into a buffer sized to the generation budget. The QSA layer continues to expose only its live prefix. The indexer and attention kernels use the same inputs and arithmetic. The request owns the buffers, and the existing short-QSA workspace handles its own requests.
+
+The 512-token benchmark used the same Q4_K_M model on Radeon 8060S and the same configuration on both sides of the A/B, including graph GDN Prefill, graph recurrent Decode and resident experts. It used 3,584-token and 32,256-token prompts, full warmups, and alternating measurement order. The 4K path used reference QSA Prefill. The 32K path used indexed QSA Prefill. Decode throughput and P95 use the intervals after the first token. A 4K run used a separate seeded prompt and a 1,024-token output.
+
+| Context / output | Pairs | Concat → reserved Decode | Concat → reserved P95 |
+|---|---:|---:|---:|
+| 4K / 512 | 2 | 19.80 → 19.19 tok/s | 55.45 → 56.67 ms |
+| 4K / 1,024, seed 77 | 1 | 20.06 → 19.61 tok/s | 55.58 → 55.97 ms |
+| 32K / 512 | 2 | 19.71 → 19.42 tok/s | 55.87 → 56.81 ms |
+
+All 10 timed outputs matched their in-process controls at every position. The independent 4K baseline process selected token 17317 first, whereas both arms in the paired 4K run selected 100. The first token comes from Prefill, before reservation can append a row. The reported parity compares the two arms of the same loaded model.
+
+Across the final 32 instrumented Decode steps at 32K, the mean KV update stream interval across ten QSA layers dropped from 6.77 to 0.21 ms per token. Total QSA fell from 17.47 to 15.04 ms, with higher index and attention intervals in the reserved trace. The full step did not improve. A separate indexed-attention probe at 32K compared several head strides and token-major storage and found bitwise equality with overlapping timing ranges. Reservation remains an opt-in experiment.
+
+The reproducible native runner accepts `--compare-reserved-qsa-kv --warmup-rounds 1 --rounds 2 --output-tokens 512` with indexed QSA and segmented Decode. At 32K use `--context-tokens 32768 --prompt-tokens 32256 --prefill-chunk-tokens 2048 --indexed-qsa-prefill`. Add `--profile-qsa-steps 32` to capture stream event timings for the final 32 Decode steps in separate requests.
+
+[Raw baselines, paired requests and Decode profiles](../benchmarks/results/2026-12-12/qwen4-long-decode/)
+
+### Qwen4 QSA shared Q8 input
+
+The opt-in `--qsa-shared-q8` path quantizes the single-token hidden vector once for three QSA projections. The large Q projection uses the existing grouped GEMV. Joined K/V uses the same four-row ungrouped kernel and a row boundary aligned to its tile. The projections retain the original activation rounding and per-row reduction. This path accepts the Qwen4-35B Q/K/V row counts of 8,192/512/512 at width 2,048 and leaves the multi-token projection calls in their original order.
+
+The production-shape synthetic probe measured median Q/K/V stream time of 71.64 µs for separate quantization and projections and 44.80 µs for shared quantization with joined K/V. The probe used 40 alternating measurement blocks of eight calls per mode. Unit tests compared BF16 outputs bitwise across the three projections.
+
+The same 512-token free-running prompts were used for the model comparison, with one warmup per mode, the default KV concatenation path and the same Prefill and Decode settings in both arms. All 512 IDs matched across both 4K pairs and the 32K pair.
+
+| Context | Pairs | Separate → shared Decode | Separate → shared P95 |
+|---|---:|---:|---:|
+| 4K | 2 | 19.34 → 20.04 tok/s | 55.90 → 54.28 ms |
+| 32K | 1 | 19.02 → 19.47 tok/s | 56.77 → 55.11 ms |
+
+The two 4K pairs both improved Decode throughput. The 32K result is a single pair. Run the long Decode benchmark with `--compare-qsa-shared-q8` to reproduce this comparison. [Raw shared Q8 trials](../benchmarks/results/2026-12-12/qwen4-long-decode/)
+
 ### Qwen4 bitwise Q8 Prefill materialization
 
 The fused kernel reads the existing Q8_0 codes and FP16 scales, multiplies in FP32, and stores each result in BF16. The Prefill path keeps the existing output-row partitions and runs the same `F.linear` calls. The single-token Q8 path keeps its existing dispatch. The new option also works with the reference GDN and attention implementations.

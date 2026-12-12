@@ -126,6 +126,21 @@ def join_projections(first: Q8Projection, second: Q8Projection) -> Q8Projection:
     return joined
 
 
+def qsa_qkv_from_shared_quantization(
+    hidden: torch.Tensor, query: Q8Projection, key_value: Q8Projection,
+) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+    """Use the same Q8 input for Q and a joint K/V row range."""
+    from .qwen4_int8 import integer_q8_projection_from_codes, quantize_q8_projection_input
+
+    codes, scales = quantize_q8_projection_input(hidden.contiguous())
+    q = hidden.new_empty((*hidden.shape[:-1], query.codes.shape[0]))
+    kv = hidden.new_empty((*hidden.shape[:-1], key_value.codes.shape[0]))
+    integer_q8_projection_from_codes(codes, scales, query.codes, query.scales, q)
+    integer_q8_projection_from_codes(codes, scales, key_value.codes, key_value.scales, kv)
+    k, v = kv.chunk(2, dim=-1)
+    return q, k, v
+
+
 class JoinedSharedExpert(nn.Module):
     """Reuse one Q8_0 projection for gate/up during batch-one Decode."""
 

@@ -218,19 +218,73 @@ def select_unpadded_indices(
     return torch.cat((selected, tail.view(1, 1, -1)), dim=-1).to(torch.int32)
 
 
+class ReservedQSAKV:
+    """Retain request-local K/V storage and expose only the visible prefix."""
+
+    def __init__(self, capacity: int) -> None:
+        self.capacity = capacity
+        self._layers: dict[int, tuple[tuple[torch.Tensor, torch.Tensor], tuple[torch.Tensor, torch.Tensor]]] = {}
+
+    def append(
+        self, index: int, layer: Any, key: torch.Tensor, value: torch.Tensor,
+    ) -> tuple[torch.Tensor, torch.Tensor] | None:
+        previous = (layer.keys, layer.values)
+        incoming = (key, value)
+        length = previous[0].shape[-2]
+        end = length + 1
+        saved = self._layers.get(index)
+        if end > self.capacity or any(
+            old.ndim != 4 or old.shape[0] != 1 or old.shape[-2] != length
+            or new.shape != (*old.shape[:-2], 1, old.shape[-1])
+            or old.device != new.device or old.dtype != new.dtype
+            for old, new in zip(previous, incoming, strict=True)
+        ):
+            self._layers.pop(index, None)
+            return None
+        if saved is None or any(old is not visible for old, visible in zip(previous, saved[1], strict=True)):
+            # A replaced cache layer (for example, after a crop) is seeded from its current prefix.
+            keys, values = previous
+            buffers = (
+                keys.new_empty((*keys.shape[:-2], self.capacity, keys.shape[-1])),
+                values.new_empty((*values.shape[:-2], self.capacity, values.shape[-1])),
+            )
+            for buffer, old in zip(buffers, previous, strict=True):
+                buffer[..., :length, :].copy_(old)
+        else:
+            buffers = saved[0]
+        for buffer, new in zip(buffers, incoming, strict=True):
+            buffer[..., length:end, :].copy_(new)
+        visible = (buffers[0][..., :end, :], buffers[1][..., :end, :])
+        layer.keys, layer.values = visible
+        self._layers[index] = (buffers, visible)
+        return visible
+
+
 class SingleTokenQSA(nn.Module):
     """Indexed QSA for unpadded requests with the dynamic compressed cache."""
 
-    def __init__(self, reference: nn.Module, *, direct_index: bool = False, indexed_prefill: bool = False) -> None:
+    def __init__(
+        self, reference: nn.Module, *, direct_index: bool = False, indexed_prefill: bool = False, shared_q8: bool = False,
+    ) -> None:
         super().__init__()
         self.reference = reference
         self.direct_index = direct_index
         self.indexed_prefill = indexed_prefill
+        self.shared_q8 = shared_q8
+        self.joined_kv = None
+        if shared_q8:
+            from .qwen4_q8 import Q8Projection, join_projections
+
+            q, k, v = reference.q_proj, reference.k_proj, reference.v_proj
+            if (all(isinstance(m, Q8Projection) for m in (q, k, v))
+                    and q.codes.shape == (8192, 2048) and k.codes.shape == v.codes.shape == (512, 2048)):
+                self.joined_kv = join_projections(k, v)
 
     def forward(
         self, hidden_states: torch.Tensor, position_embeddings: tuple[torch.Tensor, torch.Tensor],
         attention_mask: torch.Tensor | None = None, cache: Any = None, *, qsa_unpadded: bool = False,
-        qsa_workspace: tuple[torch.Tensor, torch.Tensor, torch.Tensor] | None = None, **kwargs: Any,
+        qsa_workspace: tuple[torch.Tensor, torch.Tensor, torch.Tensor] | None = None,
+        qsa_decode_kv: ReservedQSAKV | None = None, **kwargs: Any,
     ) -> tuple[torch.Tensor, torch.Tensor | None]:
         from transformers.cache_utils import DynamicCompressedLayer
         from transformers.models.qwen4_moe.modeling_qwen4_moe import apply_rotary_pos_emb
@@ -252,10 +306,20 @@ class SingleTokenQSA(nn.Module):
                 return layer(hidden_states, position_embeddings, attention_mask=attention_mask, cache=cache, **kwargs)
 
         shape = (1, length, -1, layer.head_dim)
-        q, gate = layer.q_proj(hidden_states).reshape(1, length, -1, 2 * layer.head_dim).chunk(2, dim=-1)
-        q = layer.q_norm(q).transpose(1, 2)
-        k = layer.k_norm(layer.k_proj(hidden_states).view(shape)).transpose(1, 2)
-        v = layer.v_proj(hidden_states).view(shape).transpose(1, 2)
+        if (self.shared_q8 and self.joined_kv is not None and self.joined_kv.integer_activations
+                and layer.q_proj.integer_activations and hidden_states.shape == (1, 1, 2048)):
+            from .qwen4_q8 import qsa_qkv_from_shared_quantization
+
+            q, k, v = qsa_qkv_from_shared_quantization(hidden_states, layer.q_proj, self.joined_kv)
+            q, gate = q.reshape(1, length, -1, 2 * layer.head_dim).chunk(2, dim=-1)
+            q = layer.q_norm(q).transpose(1, 2)
+            k = layer.k_norm(k.view(shape)).transpose(1, 2)
+            v = v.view(shape).transpose(1, 2)
+        else:
+            q, gate = layer.q_proj(hidden_states).reshape(1, length, -1, 2 * layer.head_dim).chunk(2, dim=-1)
+            q = layer.q_norm(q).transpose(1, 2)
+            k = layer.k_norm(layer.k_proj(hidden_states).view(shape)).transpose(1, 2)
+            v = layer.v_proj(hidden_states).view(shape).transpose(1, 2)
         q, k = apply_rotary_pos_emb(q, k, *position_embeddings)
         if qsa_workspace is not None:
             keys, values, position = qsa_workspace
@@ -263,7 +327,8 @@ class SingleTokenQSA(nn.Module):
             values.index_copy_(2, position, v)
             output = indexed_attention(q, keys, values, None, layer.scaling, position=position)
             return layer.o_proj(output.flatten(2) * gate.reshape(1, 1, -1).sigmoid()), None
-        k, v = cache.update(k, v, layer.layer_idx, kwargs=kwargs)
+        reserved = qsa_decode_kv.append(layer.layer_idx, cached, k, v) if qsa_decode_kv is not None and length == 1 else None
+        k, v = reserved if reserved is not None else cache.update(k, v, layer.layer_idx, kwargs=kwargs)
         if prefill:
             selection = layer.indexer(
                 hidden_states=hidden_states, position_embeddings=position_embeddings,

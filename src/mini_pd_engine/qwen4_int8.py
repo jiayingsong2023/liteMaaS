@@ -155,13 +155,18 @@ def _q8_grouped_matvec(Weights, Factors, Codes, Scales, Output, K: tl.constexpr,
     tl.store(Output + row, tl.sum(acc, axis=1), row < N)
 
 
-def integer_q8_projection(
-    hidden: torch.Tensor, weights: torch.Tensor, factors: torch.Tensor, output: torch.Tensor,
-) -> None:
-    rows, width = weights.shape
+def quantize_q8_projection_input(hidden: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
+    width = hidden.shape[-1]
     codes = torch.empty(width // 4, dtype=torch.uint32, device=hidden.device)
     scales = torch.empty(width // 32, dtype=torch.float32, device=hidden.device)
     _quantize32[(1, width // 32)](hidden, codes, scales, None, width, WITH_SUMS=False, num_warps=1)
+    return codes, scales
+
+
+def integer_q8_projection_from_codes(
+    codes: torch.Tensor, scales: torch.Tensor, weights: torch.Tensor, factors: torch.Tensor, output: torch.Tensor,
+) -> None:
+    rows, width = weights.shape
     packed = weights.view(torch.uint32)
     if (width == 2048 and rows >= 8192) or (width == 4096 and rows == 2048):
         _q8_grouped_matvec[(triton.cdiv(rows, 2),)](packed, factors, codes, scales, output, width, rows, num_warps=4)
@@ -169,3 +174,10 @@ def integer_q8_projection(
         _q8_matvec[(triton.cdiv(rows, 4),)](
             packed, factors, codes, scales, output, width, rows, 4, min(64, width // 4), num_warps=4,
         )
+
+
+def integer_q8_projection(
+    hidden: torch.Tensor, weights: torch.Tensor, factors: torch.Tensor, output: torch.Tensor,
+) -> None:
+    codes, scales = quantize_q8_projection_input(hidden)
+    integer_q8_projection_from_codes(codes, scales, weights, factors, output)

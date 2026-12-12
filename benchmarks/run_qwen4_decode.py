@@ -2,6 +2,7 @@
 
 import argparse
 from contextlib import ExitStack
+from dataclasses import replace
 import json
 from pathlib import Path
 from statistics import median
@@ -26,8 +27,13 @@ def trace_decode(
     segments = model.segments
     if model.short_segments is not None and len(prompt) + output_tokens <= model.short_segments.short.capacity:
         segments = model.short_segments
+    reservation = {}
     if segments is not None:
         segments.begin_request(cache)
+        if model.reserve_qsa_kv and segments.short is None:
+            from mini_pd_engine.qwen4_qsa import ReservedQSAKV
+
+            reservation["qsa_decode_kv"] = ReservedQSAKV(len(prompt) + output_tokens - 1)
     history = prompt + [int(next_id.item())] if model.host_ple else None
     torch.cuda.synchronize()
     with ExitStack() as hooks:
@@ -52,6 +58,7 @@ def trace_decode(
                 if segments is not None:
                     segments.step(
                         next_id, cache, len(prompt), qsa_unpadded=model.qsa_decode is not None, ple_history=history,
+                        **reservation,
                     )
                 else:
                     model.model(input_ids=next_id, cache=cache, use_cache=True, logits_to_keep=1, **qsa_args)
@@ -88,6 +95,11 @@ def main() -> None:
     )
     parser.add_argument("--fused-q8-prefill-dequant", action="store_true")
     parser.add_argument("--qsa-decode", choices=("indexed", "indexed-q8"))
+    parser.add_argument("--reserve-qsa-kv", action="store_true")
+    parser.add_argument("--compare-reserved-qsa-kv", action="store_true", help="Compare append against concatenation in alternating pairs")
+    parser.add_argument("--qsa-shared-q8", action="store_true")
+    parser.add_argument("--compare-qsa-shared-q8", action="store_true", help="Compare shared and separate QSA quantization")
+    parser.add_argument("--profile-qsa-steps", type=int, default=0, help="Profile the final Decode steps in separate requests")
     parser.add_argument("--resident-expert-routing", choices=("cpu", "gpu"))
     parser.add_argument("--q8-shared-experts", action="store_true")
     parser.add_argument("--graph-decode-blocks", action="store_true")
@@ -102,6 +114,7 @@ def main() -> None:
     parser.add_argument("--host-ple", action="store_true")
     parser.add_argument("--bf16-hyper-gemv", action="store_true")
     parser.add_argument("--prompt-tokens", type=int, default=32)
+    parser.add_argument("--prompt-seed", type=int, help="Generate varied prompt IDs from the ordinary vocabulary")
     parser.add_argument("--context-tokens", type=int, default=4096)
     parser.add_argument("--prefill-chunk-tokens", type=int)
     parser.add_argument("--output-tokens", type=int, default=24)
@@ -116,9 +129,26 @@ def main() -> None:
         parser.error("prompt and output must fit the requested context")
     if args.prefill_chunk_tokens is not None and args.prefill_chunk_tokens < 1:
         parser.error("Prefill chunk must be positive")
+    if (args.reserve_qsa_kv or args.compare_reserved_qsa_kv) and not (args.qsa_decode and args.decode_segments):
+        parser.error("QSA KV reservation requires indexed and segmented Decode")
+    if args.llama_server and (args.reserve_qsa_kv or args.compare_reserved_qsa_kv or args.profile_qsa_steps
+                              or args.qsa_shared_q8 or args.compare_qsa_shared_q8):
+        parser.error("QSA experiments and profiling apply to the native runner")
+    comparison = args.compare_reserved_qsa_kv or args.compare_qsa_shared_q8
+    if args.compare_reserved_qsa_kv and args.compare_qsa_shared_q8:
+        parser.error("compare one QSA optimization at a time")
+    if comparison and (args.replay_ids is not None or args.warmup_rounds < 1):
+        parser.error("the QSA comparison requires free-running generation and at least one warmup")
+    if comparison and args.short_qsa_graph and args.prompt_tokens + args.output_tokens <= 128:
+        parser.error("the QSA comparison requires the dynamic Decode path")
+    if not 0 <= args.profile_qsa_steps < args.output_tokens or (args.profile_qsa_steps and not args.decode_segments):
+        parser.error("QSA profiling requires segmented Decode and no more than output_tokens - 1 steps")
     original = PROMPTS[-1]
     repeats = (args.prompt_tokens + len(original) - 1) // len(original)
     prompt = list((original * repeats)[:args.prompt_tokens])
+    if args.prompt_seed is not None:
+        rng = torch.Generator().manual_seed(args.prompt_seed)
+        prompt = torch.randint(100, 23000, (args.prompt_tokens,), generator=rng).tolist()
     replay = [int(token) for token in args.replay_ids.split(",")] if args.replay_ids is not None else None
     args.output.parent.mkdir(parents=True, exist_ok=True)
     if args.llama_server:
@@ -137,6 +167,7 @@ def main() -> None:
         parser.error("the benchmark requires HIP Torch and a visible GPU")
     device = torch.device("cuda", 0)
     trials = []
+    profiles = []
     with open_qwen4_gguf(args.model) as checkpoint:
         with sample_memory(args.vram_file) as memory:
             start = perf_counter_ns()
@@ -155,23 +186,58 @@ def main() -> None:
                 fused_gdn_prefill=args.fused_gdn_prefill,
                 fused_q8_prefill_dequant=args.fused_q8_prefill_dequant,
                 gdn_prefill_scan=args.gdn_prefill_scan,
+                reserve_qsa_kv=args.reserve_qsa_kv,
+                qsa_shared_q8=args.qsa_shared_q8 or args.compare_qsa_shared_q8,
             )
             torch.cuda.synchronize()
             load_ns = perf_counter_ns() - start
-            for _ in range(args.warmup_rounds):
-                generate(model, prompt, args.output_tokens, ignore_eos=True, replay_ids=replay,
-                         context_tokens=args.context_tokens, prefill_chunk_tokens=args.prefill_chunk_tokens)
-            for _ in range(args.rounds):
-                trial = generate(
-                    model, prompt, args.output_tokens, ignore_eos=True, phase_stats=True, replay_ids=replay,
-                    context_tokens=args.context_tokens, prefill_chunk_tokens=args.prefill_chunk_tokens,
+            modes = (False, True) if comparison else (False,)
+            layers = []
+            if args.compare_qsa_shared_q8:
+                from mini_pd_engine.qwen4_qsa import SingleTokenQSA
+
+                layers = [m for m in model.model.modules() if isinstance(m, SingleTokenQSA) and m.joined_kv is not None]
+                if not layers:
+                    raise RuntimeError("no QSA layers support shared Q8 quantization")
+
+            def request(enabled: bool) -> dict[str, object]:
+                for layer in layers:
+                    layer.shared_q8 = enabled
+                reserved = enabled if args.compare_reserved_qsa_kv else args.reserve_qsa_kv
+                return generate(
+                    replace(model, reserve_qsa_kv=reserved), prompt, args.output_tokens,
+                    ignore_eos=True, phase_stats=True, replay_ids=replay, context_tokens=args.context_tokens,
+                    prefill_chunk_tokens=args.prefill_chunk_tokens,
                 )
-                timestamps = trial["token_ns"]
-                intervals = [last - first for first, last in zip(timestamps, timestamps[1:])]
-                trial["decode_tok_s"] = len(intervals) * 1e9 / sum(intervals)
-                trial["decode_median_ms"] = median(intervals) / 1e6
-                trial["decode_p95_ms"] = sorted(intervals)[(95 * len(intervals) - 1) // 100] / 1e6
-                trials.append(trial)
+
+            for _ in range(args.warmup_rounds):
+                for enabled in modes:
+                    request(enabled)
+            for block in range(args.rounds):
+                for enabled in modes if block % 2 == 0 else modes[::-1]:
+                    trial = request(enabled)
+                    timestamps = trial["token_ns"]
+                    intervals = [last - first for first, last in zip(timestamps, timestamps[1:])]
+                    trial["decode_tok_s"] = len(intervals) * 1e9 / sum(intervals)
+                    trial["decode_median_ms"] = median(intervals) / 1e6
+                    trial["decode_p95_ms"] = sorted(intervals)[(95 * len(intervals) - 1) // 100] / 1e6
+                    trial["reserve_qsa_kv"] = enabled if args.compare_reserved_qsa_kv else args.reserve_qsa_kv
+                    trial["qsa_shared_q8"] = enabled if args.compare_qsa_shared_q8 else args.qsa_shared_q8
+                    trial["block"] = block + 1
+                    trials.append(trial)
+                    if comparison:
+                        print(f"block {block + 1} candidate={enabled}: {trial['decode_tok_s']:.2f} tok/s", flush=True)
+        if args.profile_qsa_steps:
+            from profile_qwen4_decode_stages import profile_qsa_decode
+
+            for enabled in modes:
+                with profile_qsa_decode(len(prompt) + args.output_tokens - 1 - args.profile_qsa_steps) as timings:
+                    trial = request(enabled)
+                profiles.append({
+                    "reserve_qsa_kv": enabled if args.compare_reserved_qsa_kv else args.reserve_qsa_kv,
+                    "qsa_shared_q8": enabled if args.compare_qsa_shared_q8 else args.qsa_shared_q8,
+                    "timings": timings, "output_ids": trial["output_ids"],
+                })
         if args.trace_decode:
             trace_decode(model, prompt, args.trace_decode, args.output_tokens, args.prefill_chunk_tokens)
     report = {
@@ -188,8 +254,15 @@ def main() -> None:
         "gdn_prefill_scan": args.gdn_prefill_scan,
         "fused_q8_prefill_dequant": args.fused_q8_prefill_dequant,
         "qsa_decode": args.qsa_decode,
+        "reserve_qsa_kv": args.reserve_qsa_kv,
+        "compare_reserved_qsa_kv": args.compare_reserved_qsa_kv,
+        "qsa_shared_q8": args.qsa_shared_q8,
+        "compare_qsa_shared_q8": args.compare_qsa_shared_q8,
+        "profile_qsa_steps": args.profile_qsa_steps,
+        "qsa_profiles": profiles,
         "warmup_rounds": args.warmup_rounds,
         "context_tokens": args.context_tokens,
+        "prompt_seed": args.prompt_seed,
         "prefill_chunk_tokens": args.prefill_chunk_tokens,
         "resident_expert_routing": args.resident_expert_routing,
         "q8_shared_experts": args.q8_shared_experts,
@@ -212,6 +285,10 @@ def main() -> None:
         "memory": memory,
     }
     args.output.write_text(json.dumps(report, indent=2) + "\n")
+    if comparison:
+        expected = trials[0]["output_ids"]
+        if len(expected) != args.output_tokens or any(trial["output_ids"] != expected for trial in trials + profiles):
+            raise SystemExit("QSA comparison changed the free-running output sequence")
 
 
 if __name__ == "__main__":

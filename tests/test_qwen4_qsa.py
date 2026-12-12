@@ -112,6 +112,73 @@ def test_unpadded_index_history_survives_first_sparse_step(direct: bool) -> None
 
 
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="Triton requires a GPU")
+@torch.inference_mode()
+def test_reserved_qsa_kv_keeps_prefix_and_indexed_attention_bits() -> None:
+    from types import SimpleNamespace
+
+    from mini_pd_engine.qwen4_qsa import ReservedQSAKV
+
+    rng = torch.Generator(device="cuda").manual_seed(989)
+    keys, values = (
+        torch.randn((1, 2, 2056, 256), device="cuda", dtype=torch.bfloat16, generator=rng)
+        for _ in range(2)
+    )
+    q = torch.randn((1, 16, 1, 256), device="cuda", dtype=torch.bfloat16, generator=rng)
+    layer = SimpleNamespace(keys=keys[:, :, :2049].clone(), values=values[:, :, :2049].clone())
+    indices = torch.tensor([2048, 2047, 0, -1, 2050, 2056], device="cuda", dtype=torch.int32)
+    reservation = ReservedQSAKV(2055)
+    pointer = None
+    for i in range(2049, 2055):
+        if i == 2053:
+            # Replace the visible tensors while retaining the same cache length.
+            layer.keys, layer.values = layer.keys.clone(), layer.values.clone()
+            pointer = None
+        old_length = layer.keys.shape[2]
+        reference = tuple(torch.cat((old, new[:, :, i:i + 1]), dim=2)
+                          for old, new in zip((layer.keys, layer.values), (keys, values), strict=True))
+        actual = reservation.append(0, layer, keys[:, :, i:i + 1], values[:, :, i:i + 1])
+        assert actual is not None and layer.keys.shape[2] == old_length + 1
+        assert all(torch.equal(a.contiguous().view(torch.int16), b.view(torch.int16))
+                   for a, b in zip(actual, reference, strict=True))
+        assert torch.equal(
+            indexed_attention(q, *actual, indices, 0.0625).view(torch.int16),
+            indexed_attention(q, *reference, indices, 0.0625).view(torch.int16),
+        )
+        new_pointer = layer.keys.untyped_storage().data_ptr()
+        if pointer is not None:
+            assert pointer == new_pointer
+        pointer = new_pointer
+    full = layer.keys
+    assert reservation.append(0, layer, keys[:, :, -1:], values[:, :, -1:]) is None
+    assert layer.keys is full
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="Triton requires a GPU")
+def test_qsa_shared_q8_input_preserves_projection_bits() -> None:
+    from mini_pd_engine.qwen4_q8 import Q8Projection, join_projections, qsa_qkv_from_shared_quantization
+
+    if not torch.version.hip or torch.cuda.get_device_properties(0).gcnArchName.split(":")[0] != "gfx1151":
+        pytest.skip("requires gfx1151")
+    rng = torch.Generator(device="cuda").manual_seed(918)
+
+    def projection(rows: int) -> Q8Projection:
+        codes = torch.randint(-128, 128, (rows, 2048), generator=rng, device="cuda", dtype=torch.int8)
+        scales = torch.randn((rows, 64), generator=rng, device="cuda", dtype=torch.float16) * 0.004
+        module = Q8Projection(codes, scales)
+        module.integer_activations = True
+        return module
+
+    q, k, v = (projection(rows) for rows in (8192, 512, 512))
+    joined = join_projections(k, v)
+    for _ in range(3):
+        x = torch.randn((1, 1, 2048), generator=rng, device="cuda", dtype=torch.bfloat16)
+        expected = tuple(m(x) for m in (q, k, v))
+        actual = qsa_qkv_from_shared_quantization(x, q, joined)
+        assert all(torch.equal(a.view(torch.int16), e.view(torch.int16))
+                   for a, e in zip(actual, expected, strict=True))
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="Triton requires a GPU")
 def test_static_kv_uses_live_device_position() -> None:
     q = torch.randn((1, 16, 1, 256), device="cuda", dtype=torch.bfloat16)
     key, value = (torch.randn((1, 2, 128, 256), device="cuda", dtype=torch.bfloat16) for _ in range(2))

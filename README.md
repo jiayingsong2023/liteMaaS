@@ -342,6 +342,10 @@ The experimental `--fused-gdn-prefill` option fuses Q/K head expansion, FP32 lay
 
 On ROCm, use `--fused-gdn-decode --fused-gdn-prefill --gdn-prefill-scan paired-updates-graph` to replay the paired-update scan for eligible 2,048-token padded chunks. The model shares the capture across layers on one stream. [Scan replay measurements](docs/verification.md#gdn-prefill-scan-replay)
 
+With indexed QSA and segmented Decode, `--reserve-qsa-kv` reserves request-local key and value buffers and appends one row per token. The option is experimental. [Long Decode measurements](docs/verification.md#qwen4-long-decode-with-reserved-qsa-kv)
+
+With `--qsa-decode indexed-q8 --integer-q8-projections`, use `--qsa-shared-q8` to share input quantization across Q, K and V and project K/V together on the supported Qwen4-35B shapes. [Shared Q8 Decode measurements](docs/verification.md#qwen4-qsa-shared-q8-input)
+
 Use `--fused-q8-prefill-dequant` with Q8 projections to materialize the same BF16 weights in one kernel per row tile. It preserves the projection's existing GEMM sizes and works with the reference GDN and QSA Prefill paths. [Q8 Prefill parity measurements](docs/verification.md#qwen4-bitwise-q8-prefill-materialization)
 
 ## Verify

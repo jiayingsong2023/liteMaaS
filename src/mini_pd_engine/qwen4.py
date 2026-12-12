@@ -373,6 +373,7 @@ class ReferenceModel:
     segments: SegmentedDecode | None = None
     short_segments: SegmentedDecode | None = None
     host_ple: bool = False
+    reserve_qsa_kv: bool = False
 
     def counters(self) -> dict[str, int]:
         prefill = self.prefill_experts
@@ -397,6 +398,8 @@ def load_reference(
     packed_expert_prefill: bool = False, indexed_qsa_prefill: bool = False,
     fused_gdn_prefill: bool = False, fused_q8_prefill_dequant: bool = False,
     gdn_prefill_scan: GDNScanMode = "reference",
+    reserve_qsa_kv: bool = False,
+    qsa_shared_q8: bool = False,
 ) -> ReferenceModel:
     try:
         from transformers import Qwen4MoeForCausalLM, Qwen4MoeTextConfig
@@ -434,6 +437,10 @@ def load_reference(
         raise ValueError("GDN Prefill scan graph requires ROCm")
     if direct_qsa_index and qsa_decode is None:
         raise ValueError("direct QSA index requires indexed QSA Decode")
+    if reserve_qsa_kv and (qsa_decode is None or decode_segments is None):
+        raise ValueError("QSA KV reservation requires indexed and segmented Decode")
+    if qsa_shared_q8 and (qsa_decode != "indexed-q8" or not integer_q8_projections):
+        raise ValueError("shared QSA input quantization requires indexed Q8 Decode and integer Q8 projections")
     if indexed_qsa_prefill and (qsa_decode is None or not torch.version.hip or device.type != "cuda"
                                 or torch.cuda.get_device_properties(device).gcnArchName.split(":")[0] != "gfx1151"):
         raise ValueError("indexed QSA Prefill requires indexed QSA Decode on gfx1151")
@@ -544,6 +551,7 @@ def load_reference(
             if hasattr(layer, "self_attn"):
                 layer.self_attn = SingleTokenQSA(
                     layer.self_attn, direct_index=direct_qsa_index, indexed_prefill=indexed_qsa_prefill,
+                    shared_q8=qsa_shared_q8,
                 )
     for qualified, values in plan.ple_buffers.items():
         parent, _, name = qualified.rpartition(".")
@@ -628,7 +636,8 @@ def load_reference(
     if type(eos) is not int or not 0 <= eos < cfg.vocab_size:
         raise ValueError("Qwen4 GGUF has an invalid end-of-generation token")
     return ReferenceModel(
-        model.eval(), weights, packed or experts, frozenset({eos}), experts if packed else None, qsa_decode, segments, short_segments, host_ple,
+        model.eval(), weights, packed or experts, frozenset({eos}), experts if packed else None,
+        qsa_decode, segments, short_segments, host_ple, reserve_qsa_kv,
     )
 
 
@@ -679,6 +688,11 @@ def generate(
     segments = model.segments
     if model.short_segments is not None and len(tokens) + limit <= model.short_segments.short.capacity:
         segments = model.short_segments
+    reservation_args: dict[str, Any] = {}
+    if model.reserve_qsa_kv and limit > 1 and segments is not None and segments.short is None:
+        from .qwen4_qsa import ReservedQSAKV
+
+        reservation_args["qsa_decode_kv"] = ReservedQSAKV(len(tokens) + limit - 1)
     history = list(tokens) if model.host_ple else None
     for step in range(limit):
         if replay is not None and step:
@@ -692,6 +706,7 @@ def generate(
                 history.append(replay_ids[step - 1] if replay_ids is not None else output[-1])
             logits = segments.step(
                 ids, cache, len(tokens) + step - 1, qsa_unpadded=model.qsa_decode is not None, ple_history=history,
+                **reservation_args,
             )
         else:
             result = model.model(input_ids=ids, cache=cache, use_cache=True, logits_to_keep=1, **qsa_args)
@@ -744,6 +759,8 @@ def main() -> int:
     )
     parser.add_argument("--fused-q8-prefill-dequant", action="store_true")
     parser.add_argument("--qsa-decode", choices=("indexed", "indexed-q8"))
+    parser.add_argument("--reserve-qsa-kv", action="store_true")
+    parser.add_argument("--qsa-shared-q8", action="store_true")
     parser.add_argument("--resident-expert-routing", choices=("cpu", "gpu"))
     parser.add_argument("--q8-shared-experts", action="store_true")
     parser.add_argument("--graph-decode-blocks", action="store_true")
@@ -782,6 +799,8 @@ def main() -> int:
                 fused_gdn_prefill=args.fused_gdn_prefill,
                 fused_q8_prefill_dequant=args.fused_q8_prefill_dequant,
                 gdn_prefill_scan=args.gdn_prefill_scan,
+                reserve_qsa_kv=args.reserve_qsa_kv,
+                qsa_shared_q8=args.qsa_shared_q8,
             )
             if device.type == "cuda":
                 torch.cuda.synchronize(device)
@@ -797,6 +816,8 @@ def main() -> int:
                 "fused_gdn_decode": args.fused_gdn_decode, "qsa_decode": args.qsa_decode,
                 "fused_gdn_prefill": args.fused_gdn_prefill,
                 "gdn_prefill_scan": args.gdn_prefill_scan,
+                "reserve_qsa_kv": args.reserve_qsa_kv,
+                "qsa_shared_q8": args.qsa_shared_q8,
                 "fused_q8_prefill_dequant": args.fused_q8_prefill_dequant,
                 "resident_expert_routing": args.resident_expert_routing,
                 "q8_shared_experts": args.q8_shared_experts, "graph_decode_blocks": args.graph_decode_blocks,
