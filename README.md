@@ -346,6 +346,8 @@ With indexed QSA and segmented Decode, `--reserve-qsa-kv` reserves request-local
 
 With `--qsa-decode indexed-q8 --integer-q8-projections`, use `--qsa-shared-q8` to share input quantization across Q, K and V and project K/V together on the supported Qwen4-35B shapes. [Shared Q8 Decode measurements](docs/verification.md#qwen4-qsa-shared-q8-input)
 
+With `--direct-qsa-index --decode-segments graph`, use `--optimize-qsa-index` to try a request-local FP32 copy of completed index groups and a fused expansion of the selected groups into KV rows. The benchmark's `--compare-qsa-index` verifies the ordered KV selections while comparing the two modes. [32K QSA index measurements](docs/verification.md#qwen4-32k-qsa-index-decode)
+
 The Qwen4 ROCm CLI and long Decode benchmark select rocBLAS at startup for repeatability. Use `--blas-policy inherit` to use the process's existing PyTorch policy. For a dedicated process using the Python API, call `configure_qwen4_blas(device)` before the first GPU BLAS operation. [First-token reproducibility](docs/verification.md#qwen4-rocblas-startup-policy)
 
 On gfx1151, use `--gdn-q8-global-cache` to experiment with the `.cg` weight-read hint for grouped GDN Q8 Decode. Run the native benchmark with `--compare-gdn-q8-cache` to compare the two modes after warming their HIP graphs. [GDN Q8 Decode measurements](docs/verification.md#qwen4-gdn-q8-decode-profiling-and-weight-reads)

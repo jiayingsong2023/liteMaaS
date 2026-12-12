@@ -33,10 +33,14 @@ def trace_decode(
     reservation = {}
     if segments is not None:
         segments.begin_request(cache)
-        if model.reserve_qsa_kv and segments.short is None:
-            from mini_pd_engine.qwen4_qsa import ReservedQSAKV
+        if segments.short is None:
+            from mini_pd_engine.qwen4_qsa import QSAIndexWorkspace, ReservedQSAKV
 
-            reservation["qsa_decode_kv"] = ReservedQSAKV(len(prompt) + output_tokens - 1)
+            capacity = len(prompt) + output_tokens - 1
+            if model.reserve_qsa_kv:
+                reservation["qsa_decode_kv"] = ReservedQSAKV(capacity)
+            if model.optimize_qsa_index:
+                reservation["qsa_index_workspace"] = QSAIndexWorkspace(capacity)
     history = prompt + [int(next_id.item())] if model.host_ple else None
     torch.cuda.synchronize()
     with ExitStack() as hooks:
@@ -107,6 +111,7 @@ def main() -> None:
     parser.add_argument("--qsa-shared-q8", action="store_true")
     parser.add_argument("--compare-qsa-shared-q8", action="store_true", help="Compare shared and separate QSA quantization")
     parser.add_argument("--profile-qsa-steps", type=int, default=0, help="Profile the final Decode steps in separate requests")
+    parser.add_argument("--profile-qsa-index-details", action="store_true", help="Time the direct QSA index stages")
     parser.add_argument("--profile-eager-gdn-steps", type=int, default=0, help="Run the last profiled steps eagerly for GDN attribution")
     parser.add_argument("--resident-expert-routing", choices=("cpu", "gpu"))
     parser.add_argument("--q8-shared-experts", action="store_true")
@@ -120,6 +125,8 @@ def main() -> None:
     parser.add_argument("--short-qsa-graph", action="store_true")
     parser.add_argument("--fused-gdn-conv", action="store_true")
     parser.add_argument("--direct-qsa-index", action="store_true")
+    parser.add_argument("--optimize-qsa-index", action="store_true", help="Reuse FP32 index history and fuse KV index expansion")
+    parser.add_argument("--compare-qsa-index", action="store_true", help="Compare QSA index optimization and verify ordered KV selections")
     parser.add_argument("--joined-quantized-projections", action="store_true")
     parser.add_argument("--host-ple", action="store_true")
     parser.add_argument("--bf16-hyper-gemv", action="store_true")
@@ -141,11 +148,16 @@ def main() -> None:
         parser.error("Prefill chunk must be positive")
     if (args.reserve_qsa_kv or args.compare_reserved_qsa_kv) and not (args.qsa_decode and args.decode_segments):
         parser.error("QSA KV reservation requires indexed and segmented Decode")
+    optimize_index = args.optimize_qsa_index or args.compare_qsa_index
+    if optimize_index and not (args.qsa_decode and args.direct_qsa_index and args.decode_segments):
+        parser.error("QSA index optimization requires direct indexing and segmented Decode")
     if args.llama_server and (args.reserve_qsa_kv or args.compare_reserved_qsa_kv or args.profile_qsa_steps
                               or args.qsa_shared_q8 or args.compare_qsa_shared_q8
-                              or args.gdn_q8_global_cache or args.compare_gdn_q8_cache):
+                              or args.gdn_q8_global_cache or args.compare_gdn_q8_cache or optimize_index):
         parser.error("Decode experiments and profiling apply to the native runner")
-    comparisons = (args.compare_reserved_qsa_kv, args.compare_qsa_shared_q8, args.compare_gdn_q8_cache)
+    comparisons = (
+        args.compare_reserved_qsa_kv, args.compare_qsa_shared_q8, args.compare_gdn_q8_cache, args.compare_qsa_index,
+    )
     comparison = any(comparisons)
     if sum(comparisons) > 1:
         parser.error("compare one optimization at a time")
@@ -159,6 +171,8 @@ def main() -> None:
         parser.error("QSA profiling requires segmented Decode and no more than output_tokens - 1 steps")
     if not 0 <= args.profile_eager_gdn_steps <= args.profile_qsa_steps:
         parser.error("eager GDN profiling must fit in the profiled Decode window")
+    if args.profile_qsa_index_details and not (args.profile_qsa_steps and args.direct_qsa_index):
+        parser.error("index stage profiling requires a profiling window and direct QSA indexing")
     original = PROMPTS[-1]
     repeats = (args.prompt_tokens + len(original) - 1) // len(original)
     prompt = list((original * repeats)[:args.prompt_tokens])
@@ -206,6 +220,7 @@ def main() -> None:
                 reserve_qsa_kv=args.reserve_qsa_kv,
                 qsa_shared_q8=args.qsa_shared_q8 or args.compare_qsa_shared_q8,
                 gdn_q8_global_cache=args.gdn_q8_global_cache or args.compare_gdn_q8_cache,
+                optimize_qsa_index=optimize_index,
             )
             torch.cuda.synchronize()
             load_ns = perf_counter_ns() - start
@@ -232,8 +247,10 @@ def main() -> None:
                 for projection in gdn_projections:
                     projection.group_weight_cache = ".cg" if enabled else ""
                 segments = cache_segments if enabled and cache_segments is not None else model.segments
+                optimized = enabled if args.compare_qsa_index else args.optimize_qsa_index
                 return generate(
-                    replace(model, reserve_qsa_kv=reserved, segments=segments), prompt, args.output_tokens,
+                    replace(model, reserve_qsa_kv=reserved, segments=segments, optimize_qsa_index=optimized),
+                    prompt, args.output_tokens,
                     ignore_eos=True, phase_stats=True, replay_ids=replay, context_tokens=args.context_tokens,
                     prefill_chunk_tokens=args.prefill_chunk_tokens,
                 )
@@ -252,22 +269,29 @@ def main() -> None:
                     trial["reserve_qsa_kv"] = enabled if args.compare_reserved_qsa_kv else args.reserve_qsa_kv
                     trial["qsa_shared_q8"] = enabled if args.compare_qsa_shared_q8 else args.qsa_shared_q8
                     trial["gdn_q8_global_cache"] = enabled if args.compare_gdn_q8_cache else args.gdn_q8_global_cache
+                    trial["optimize_qsa_index"] = enabled if args.compare_qsa_index else args.optimize_qsa_index
                     trial["block"] = block + 1
                     trials.append(trial)
                     if comparison:
                         print(f"block {block + 1} candidate={enabled}: {trial['decode_tok_s']:.2f} tok/s", flush=True)
-        if args.profile_qsa_steps:
+        if args.profile_qsa_steps or args.compare_qsa_index:
             from profile_qwen4_decode_stages import profile_qsa_decode
 
             for enabled in modes:
                 end = len(prompt) + args.output_tokens - 1
                 eager_from = end - args.profile_eager_gdn_steps if args.profile_eager_gdn_steps else None
-                with profile_qsa_decode(end - args.profile_qsa_steps, eager_from=eager_from) as timings:
+                selections: dict[str, str | int] | None = {} if args.compare_qsa_index else None
+                with profile_qsa_decode(
+                    end - args.profile_qsa_steps, eager_from=eager_from, index_details=args.profile_qsa_index_details,
+                    selections=selections,
+                ) as timings:
                     trial = request(enabled)
                 profiles.append({
                     "reserve_qsa_kv": enabled if args.compare_reserved_qsa_kv else args.reserve_qsa_kv,
                     "qsa_shared_q8": enabled if args.compare_qsa_shared_q8 else args.qsa_shared_q8,
                     "gdn_q8_global_cache": enabled if args.compare_gdn_q8_cache else args.gdn_q8_global_cache,
+                    "optimize_qsa_index": enabled if args.compare_qsa_index else args.optimize_qsa_index,
+                    "qsa_selection": selections,
                     "timings": timings, "output_ids": trial["output_ids"],
                 })
         if args.trace_decode:
@@ -295,7 +319,10 @@ def main() -> None:
         "compare_gdn_q8_cache": args.compare_gdn_q8_cache,
         "gdn_q8_cache_graph_replays": cache_segments.replays if cache_segments is not None else 0,
         "profile_qsa_steps": args.profile_qsa_steps,
+        "profile_qsa_index_details": args.profile_qsa_index_details,
         "profile_eager_gdn_steps": args.profile_eager_gdn_steps,
+        "optimize_qsa_index": args.optimize_qsa_index,
+        "compare_qsa_index": args.compare_qsa_index,
         "qsa_profiles": profiles,
         "warmup_rounds": args.warmup_rounds,
         "context_tokens": args.context_tokens,
@@ -328,6 +355,10 @@ def main() -> None:
             raise SystemExit("Decode comparison changed the free-running output sequence")
     if profiles and any(profile["output_ids"] != trials[0]["output_ids"] for profile in profiles):
         raise SystemExit("Decode profiling changed the output sequence")
+    if args.compare_qsa_index:
+        baseline, candidate = (profile["qsa_selection"] for profile in profiles)
+        if not baseline["calls"] or baseline != candidate:
+            raise SystemExit("QSA index comparison requires identical nonempty ordered KV selections")
 
 
 if __name__ == "__main__":

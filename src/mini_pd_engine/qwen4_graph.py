@@ -9,7 +9,7 @@ from torch import nn
 
 if TYPE_CHECKING:
     from .qwen4 import PackedExpertCache
-    from .qwen4_qsa import ReservedQSAKV
+    from .qwen4_qsa import QSAIndexWorkspace, ReservedQSAKV
 
 
 class DecodeBlockGraph(nn.Module):
@@ -195,6 +195,7 @@ class SegmentedDecode:
     def step(
         self, ids: torch.Tensor, cache: Any, position: int, *, qsa_unpadded: bool,
         ple_history: list[int] | None = None, qsa_decode_kv: "ReservedQSAKV | None" = None,
+        qsa_index_workspace: "QSAIndexWorkspace | None" = None,
     ) -> torch.Tensor:
         from transformers.masking_utils import create_compression_mask
 
@@ -209,18 +210,19 @@ class SegmentedDecode:
             self.short.position.fill_(position)
             rotary, attention_mask = None, None
         x = x.repeat(1, 1, body.config.hc_count)
+        qsa_options = {}
+        if qsa_decode_kv is not None:
+            qsa_options["qsa_decode_kv"] = qsa_decode_kv
+        if qsa_index_workspace is not None:
+            qsa_options["qsa_index_workspace"] = qsa_index_workspace
         index = 0
         while index < len(body.layers):
             stop = self.spans.get(index)
             if stop is None:
-                reservation = (
-                    {"qsa_decode_kv": qsa_decode_kv}
-                    if qsa_decode_kv is not None and hasattr(body.layers[index], "self_attn") else {}
-                )
                 x = self._layer(
                     index, x, cache, rotary, attention_mask=attention_mask,
                     ple_input_ids=ids, qsa_unpadded=qsa_unpadded, ple_history=ple_history,
-                    **reservation,
+                    **(qsa_options if qsa_options and hasattr(body.layers[index], "self_attn") else {}),
                 )
                 index += 1
                 continue

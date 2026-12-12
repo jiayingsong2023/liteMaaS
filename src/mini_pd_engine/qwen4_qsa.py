@@ -190,9 +190,67 @@ def maintain_index_history(
         )
 
 
+class QSAIndexWorkspace:
+    """Keep FP32 copies of the completed groups in one append-only Decode request."""
+
+    def __init__(self, capacity: int) -> None:
+        self.capacity = capacity
+        self.layers: dict[int, tuple[torch.Tensor, int]] = {}
+
+    def fp32_prefix(self, layer: int, length: int, ratio: int, pooled: torch.Tensor) -> torch.Tensor:
+        count = length // ratio
+        saved = self.layers.get(layer)
+        if saved is None:
+            buffer = pooled.new_empty((1, self.capacity // ratio, pooled.shape[-1]), dtype=torch.float32)
+            start = 0
+        else:
+            buffer, previous_length = saved
+            start = previous_length // ratio if previous_length + 1 == length else 0
+        if count > start:
+            buffer[:, start:count].copy_(pooled[:, start:count])
+        self.layers[layer] = buffer, length
+        return buffer[:, :count]
+
+
+def _rank_index_groups(scores: torch.Tensor, dim: int, tail_count: int, groups: int) -> torch.Tensor:
+    scores = scores.relu().sum(dim=-2) / dim ** 0.5
+    if tail_count:
+        # Keep the reference Top-k input shape, including the invalid unfinished group.
+        scores = torch.nn.functional.pad(scores, (0, 1), value=float("-inf"))
+    return scores.topk(groups, dim=-1).indices
+
+
+@triton.jit(do_not_specialize=["count", "tail_count"])
+def _expand_qsa_indices(Groups, Output, count, tail_count,
+                        GROUPS: tl.constexpr, RATIO: tl.constexpr, TILE: tl.constexpr):
+    # Output = [rank 0 tokens | ... | rank GROUPS-1 tokens | unfinished group].
+    # A CTA maps TILE adjacent output indices; each ranked group supplies RATIO indices.
+    i = tl.program_id(0) * TILE + tl.arange(0, TILE)
+    ranked = i < GROUPS * RATIO
+    group = tl.load(Groups + i // RATIO, ranked, 0).to(tl.int32)
+    tail_offset = i - GROUPS * RATIO
+    tail = tl.where(tail_offset < tail_count, count * RATIO + tail_offset, -1)
+    tl.store(Output + i, tl.where(ranked, group * RATIO + i % RATIO, tail), i < GROUPS * RATIO + RATIO - 1)
+
+
+def _expand_index_groups(
+    groups: torch.Tensor, ratio: int, count: int, tail_count: int, *, fused: bool = False,
+) -> torch.Tensor:
+    if fused:
+        indices = groups.new_empty((1, 1, groups.numel() * ratio + ratio - 1), dtype=torch.int32)
+        _expand_qsa_indices[(triton.cdiv(indices.numel(), 256),)](
+            groups, indices, count, tail_count, groups.numel(), ratio, 256, num_warps=4,
+        )
+        return indices
+    offsets = torch.arange(ratio, device=groups.device)
+    selected = (groups[..., None] * ratio + offsets).flatten(-2)
+    tail = (offsets[:-1] + count * ratio).masked_fill(offsets[:-1] >= tail_count, -1)
+    return torch.cat((selected, tail.view(1, 1, -1)), dim=-1).to(torch.int32)
+
+
 def select_unpadded_indices(
     indexer: nn.Module, hidden: torch.Tensor, rotary: tuple[torch.Tensor, torch.Tensor],
-    mask: torch.Tensor, cache: Any, length: int,
+    mask: torch.Tensor, cache: Any, length: int, *, workspace: QSAIndexWorkspace | None = None,
 ) -> torch.Tensor:
     """Score completed groups and translate their ranks directly to physical tokens."""
     from transformers.models.qwen4_moe.modeling_qwen4_moe import apply_rotary_pos_emb
@@ -206,16 +264,11 @@ def select_unpadded_indices(
     q = indexer.q_layernorm(q.view(1, 1, -1, dim))
     q = apply_rotary_pos_emb(q, cos=rotary[0], sin=rotary[1], unsqueeze_dim=2)
     pooled = cache.layers[indexer.layer_idx].compressed_states["indexer"][:, :count]
+    if workspace is not None:
+        pooled = workspace.fp32_prefix(indexer.layer_idx, length, ratio, pooled)
     scores = torch.matmul(q.float(), pooled.transpose(-1, -2).float().unsqueeze(1))
-    scores = scores.relu().sum(dim=-2) / dim ** 0.5
-    if tail_count:
-        # Keep the reference Top-k input shape, including the invalid unfinished group.
-        scores = torch.nn.functional.pad(scores, (0, 1), value=float("-inf"))
-    groups = scores.topk(indexer.token_budget // ratio, dim=-1).indices
-    offsets = torch.arange(ratio, device=hidden.device)
-    selected = (groups[..., None] * ratio + offsets).flatten(-2)
-    tail = (offsets[:-1] + count * ratio).masked_fill(offsets[:-1] >= tail_count, -1)
-    return torch.cat((selected, tail.view(1, 1, -1)), dim=-1).to(torch.int32)
+    groups = _rank_index_groups(scores, dim, tail_count, indexer.token_budget // ratio)
+    return _expand_index_groups(groups, ratio, count, tail_count, fused=workspace is not None)
 
 
 class ReservedQSAKV:
@@ -284,7 +337,8 @@ class SingleTokenQSA(nn.Module):
         self, hidden_states: torch.Tensor, position_embeddings: tuple[torch.Tensor, torch.Tensor],
         attention_mask: torch.Tensor | None = None, cache: Any = None, *, qsa_unpadded: bool = False,
         qsa_workspace: tuple[torch.Tensor, torch.Tensor, torch.Tensor] | None = None,
-        qsa_decode_kv: ReservedQSAKV | None = None, **kwargs: Any,
+        qsa_decode_kv: ReservedQSAKV | None = None, qsa_index_workspace: QSAIndexWorkspace | None = None,
+        **kwargs: Any,
     ) -> tuple[torch.Tensor, torch.Tensor | None]:
         from transformers.cache_utils import DynamicCompressedLayer
         from transformers.models.qwen4_moe.modeling_qwen4_moe import apply_rotary_pos_emb
@@ -343,7 +397,9 @@ class SingleTokenQSA(nn.Module):
             maintain_index_history(indexer, hidden_states, position_embeddings, attention_mask, cache, count)
             selection = None
         elif self.direct_index:
-            selection = select_unpadded_indices(indexer, hidden_states, position_embeddings, attention_mask, cache, count)
+            selection = select_unpadded_indices(
+                indexer, hidden_states, position_embeddings, attention_mask, cache, count, workspace=qsa_index_workspace,
+            )
         else:
             selection = indexer(
                 hidden_states=hidden_states, position_embeddings=position_embeddings,

@@ -111,6 +111,50 @@ def test_unpadded_index_history_survives_first_sparse_step(direct: bool) -> None
         )
 
 
+def test_qsa_index_workspace_keeps_only_complete_groups() -> None:
+    from mini_pd_engine.qwen4_qsa import QSAIndexWorkspace
+
+    workspace = QSAIndexWorkspace(16)
+    all_groups = torch.arange(20, dtype=torch.bfloat16).view(1, 4, 5)
+    initial = workspace.fp32_prefix(0, 0, 4, all_groups[:, :0])
+    assert initial.shape == (1, 0, 5)
+    pointer = initial.untyped_storage().data_ptr()
+    for length in (5, 6, 7, 8, 9, 15, 16):
+        complete = all_groups[:, :length // 4]
+        prefix = workspace.fp32_prefix(0, length, 4, complete.clone())
+        assert torch.equal(prefix, complete.float())
+        assert prefix.untyped_storage().data_ptr() == pointer
+    # A discontinuous position reseeds and two layer slots have independent histories.
+    replacement = all_groups[:, :1] + 3
+    assert torch.equal(workspace.fp32_prefix(0, 5, 4, replacement), replacement.float())
+    assert torch.equal(workspace.fp32_prefix(1, 5, 4, all_groups[:, :1]), all_groups[:, :1].float())
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="Triton requires a GPU")
+@torch.inference_mode()
+def test_qsa_index_optimization_preserves_scores_and_order_at_32k() -> None:
+    from mini_pd_engine.qwen4_qsa import QSAIndexWorkspace, _expand_index_groups, _rank_index_groups
+
+    rng = torch.Generator(device="cuda").manual_seed(888)
+    pooled = torch.randn((1, 8192, 128), dtype=torch.bfloat16, device="cuda", generator=rng)
+    query = torch.randn((1, 1, 4, 128), dtype=torch.bfloat16, device="cuda", generator=rng).float()
+    workspace = QSAIndexWorkspace(32768)
+    for length in range(32759, 32769):
+        count, tail = divmod(length, 4)
+        keys = pooled[:, :count].clone()
+        old_matrix = keys.transpose(-1, -2).float().unsqueeze(1)
+        new_matrix = workspace.fp32_prefix(0, length, 4, keys).transpose(-1, -2).unsqueeze(1)
+        assert old_matrix.stride()[-2:] == new_matrix.stride()[-2:]
+        old_scores = torch.matmul(query, old_matrix)
+        new_scores = torch.matmul(query, new_matrix)
+        assert torch.equal(old_scores.view(torch.int32), new_scores.view(torch.int32))
+        # All-zero scores exercise tied Top-k, including the unfinished-group sentinel.
+        for scores in (new_scores, torch.zeros_like(new_scores)):
+            groups = _rank_index_groups(scores, 128, tail, 512)
+            expected = _expand_index_groups(groups, 4, count, tail)
+            assert torch.equal(_expand_index_groups(groups, 4, count, tail, fused=True), expected)
+
+
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="Triton requires a GPU")
 @torch.inference_mode()
 def test_reserved_qsa_kv_keeps_prefix_and_indexed_attention_bits() -> None:

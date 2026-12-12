@@ -389,6 +389,7 @@ class ReferenceModel:
     short_segments: SegmentedDecode | None = None
     host_ple: bool = False
     reserve_qsa_kv: bool = False
+    optimize_qsa_index: bool = False
 
     def counters(self) -> dict[str, int]:
         prefill = self.prefill_experts
@@ -430,6 +431,7 @@ def load_reference(
     reserve_qsa_kv: bool = False,
     qsa_shared_q8: bool = False,
     gdn_q8_global_cache: bool = False,
+    optimize_qsa_index: bool = False,
 ) -> ReferenceModel:
     try:
         from transformers import Qwen4MoeForCausalLM, Qwen4MoeTextConfig
@@ -469,6 +471,8 @@ def load_reference(
         raise ValueError("direct QSA index requires indexed QSA Decode")
     if reserve_qsa_kv and (qsa_decode is None or decode_segments is None):
         raise ValueError("QSA KV reservation requires indexed and segmented Decode")
+    if optimize_qsa_index and (not direct_qsa_index or decode_segments is None):
+        raise ValueError("QSA index optimization requires direct indexing and segmented Decode")
     if qsa_shared_q8 and (qsa_decode != "indexed-q8" or not integer_q8_projections):
         raise ValueError("shared QSA input quantization requires indexed Q8 Decode and integer Q8 projections")
     if gdn_q8_global_cache and (not fused_gdn or not integer_q8_projections or q8_projections not in ("gdn", "all")):
@@ -675,7 +679,7 @@ def load_reference(
         raise ValueError("Qwen4 GGUF has an invalid end-of-generation token")
     return ReferenceModel(
         model.eval(), weights, packed or experts, frozenset({eos}), experts if packed else None,
-        qsa_decode, segments, short_segments, host_ple, reserve_qsa_kv,
+        qsa_decode, segments, short_segments, host_ple, reserve_qsa_kv, optimize_qsa_index,
     )
 
 
@@ -731,6 +735,10 @@ def generate(
         from .qwen4_qsa import ReservedQSAKV
 
         reservation_args["qsa_decode_kv"] = ReservedQSAKV(len(tokens) + limit - 1)
+    if model.optimize_qsa_index and limit > 1 and segments is not None and segments.short is None:
+        from .qwen4_qsa import QSAIndexWorkspace
+
+        reservation_args["qsa_index_workspace"] = QSAIndexWorkspace(len(tokens) + limit - 1)
     history = list(tokens) if model.host_ple else None
     for step in range(limit):
         if replay is not None and step:
@@ -814,6 +822,7 @@ def main() -> int:
     parser.add_argument("--short-qsa-graph", action="store_true")
     parser.add_argument("--fused-gdn-conv", action="store_true")
     parser.add_argument("--direct-qsa-index", action="store_true")
+    parser.add_argument("--optimize-qsa-index", action="store_true", help="Reuse FP32 index history and fuse KV index expansion")
     parser.add_argument("--joined-quantized-projections", action="store_true")
     parser.add_argument("--host-ple", action="store_true")
     parser.add_argument("--bf16-hyper-gemv", action="store_true")
@@ -846,6 +855,7 @@ def main() -> int:
                 reserve_qsa_kv=args.reserve_qsa_kv,
                 qsa_shared_q8=args.qsa_shared_q8,
                 gdn_q8_global_cache=args.gdn_q8_global_cache,
+                optimize_qsa_index=args.optimize_qsa_index,
             )
             if device.type == "cuda":
                 torch.cuda.synchronize(device)
@@ -864,6 +874,7 @@ def main() -> int:
                 "reserve_qsa_kv": args.reserve_qsa_kv,
                 "qsa_shared_q8": args.qsa_shared_q8,
                 "gdn_q8_global_cache": args.gdn_q8_global_cache,
+                "optimize_qsa_index": args.optimize_qsa_index,
                 "fused_q8_prefill_dequant": args.fused_q8_prefill_dequant,
                 "resident_expert_routing": args.resident_expert_routing,
                 "q8_shared_experts": args.q8_shared_experts, "graph_decode_blocks": args.graph_decode_blocks,

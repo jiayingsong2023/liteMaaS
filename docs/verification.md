@@ -764,6 +764,43 @@ For the weight-cache A/B, use the same workload with `--compare-gdn-q8-cache` in
 
 [Profiles and projection measurements](../benchmarks/results/2026-12-12/qwen4-gdn-decode-q8/)
 
+### Qwen4 32K QSA index Decode
+
+The opt-in `--optimize-qsa-index` option keeps a request-local FP32 copy of completed QSA index groups. The first scored token seeds the copy from the existing BF16 index cache. Later steps copy only new completed groups. The matrix keeps the original score input's visible shape and inner strides. The score matmul, normalization, Top-k and incomplete-group sentinel use the existing Torch operations. One Triton kernel expands the ranked groups into KV rows and writes the padded tail, preserving their order. The FP32 buffers total approximately 40 MiB across ten QSA layers at 32K. The request releases them when generation returns.
+
+The Radeon 8060S used the native rocBLAS workload above with 32,256 prompt tokens, 512 output tokens and one warmup per arm. Each experiment ran two timed pairs in alternating order. The laptop was on battery during the monitored runs. The two experiments use their own controls.
+
+| Experiment | Median Decode throughput | Paired throughput change | Median P95 Decode interval |
+|---|---:|---:|---:|
+| FP32 index reuse and fused KV row expansion | 15.07 → 15.19 tok/s | +0.76% (+0.72% to +0.81%) | 69.23 → 68.45 ms |
+| Shared Q8 input projections | 14.75 → 15.02 tok/s | +1.81% (+1.01% to +2.61%) | 71.13 → 70.52 ms |
+
+Separate profiling requests measured the last 32 Decode steps with graph replay. The entries are mean stream intervals per token across ten QSA layers. The index total also includes query/key projection and query normalization and rotation. The rank interval includes Top-k.
+
+| Index stage | Reference | Optimized |
+|---|---:|---:|
+| BF16 history update | 0.812 ms | 0.810 ms |
+| FP32 history conversion or reuse | 0.369 ms | 0.091 ms |
+| Score matmul | 0.434 ms | 0.630 ms |
+| Rank including Top-k | 1.229 ms | 1.226 ms |
+| KV row expansion | 0.900 ms | 0.146 ms |
+| Complete index selection | 7.148 ms | 6.267 ms |
+| Complete QSA | 22.795 ms | 21.802 ms |
+
+Both index profiles recorded 5,110 ordered selections with the same SHA-256. Every timed and profiled request, including the separate shared Q8 comparison, matched the archived rocBLAS 32K run at all 512 output positions. The GPU regression test verified bitwise-equal FP32 score matrices on production dimensions, all four tail lengths, and ordered KV rows with tied scores. The native CLI also matched the first eight IDs of the archived 4K request with the optimization enabled. The locked suite passed 227 tests with three overlay-dependent skips. All 63 Qwen4 and QSA tests passed with the overlay.
+
+To reproduce the index A/B, reuse `native_flags` above.
+
+```bash
+PYTHONPATH="$QWEN4_OVERLAY" uv run --locked --offline python benchmarks/run_qwen4_decode.py \
+  "${native_flags[@]}" --context-tokens 32768 --prompt-tokens 32256 --indexed-qsa-prefill --rounds 2 \
+  --compare-qsa-index --profile-qsa-steps 32 --profile-qsa-index-details --output /tmp/qwen4-qsa-index-32768.json
+```
+
+For the shared Q8 experiment, replace the comparison and profiling flags with `--compare-qsa-shared-q8`. The archived reports include the complete output IDs, token timestamps, ordered-selection hashes and sampled power state. Memory samples are summarized by count and extrema.
+
+[32K index A/B and shared Q8 rerun](../benchmarks/results/2026-12-12/qwen4-qsa-index-decode/)
+
 ### Qwen4 bitwise Q8 Prefill materialization
 
 The fused kernel reads the existing Q8_0 codes and FP16 scales, multiplies in FP32, and stores each result in BF16. The Prefill path keeps the existing output-row partitions and runs the same `F.linear` calls. The single-token Q8 path keeps its existing dispatch. The new option also works with the reference GDN and attention implementations.
