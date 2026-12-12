@@ -1,0 +1,114 @@
+[
+  {
+    "cached": false,
+    "enabled": false,
+    "ms": 53.05540084838867,
+    "output_rmse": 0.0,
+    "state_max_abs": 0.0
+  },
+  {
+    "cached": false,
+    "enabled": true,
+    "ms": 37.90118408203125,
+    "output_rmse": 2.3964916181284934e-05,
+    "state_max_abs": 1.471489667892456e-07
+  },
+  {
+    "cached": true,
+    "enabled": false,
+    "ms": 46.77181625366211,
+    "output_rmse": 0.0,
+    "state_max_abs": 0.0
+  },
+  {
+    "cached": true,
+    "enabled": true,
+    "ms": 33.6256103515625,
+    "output_rmse": 2.7671299903886393e-05,
+    "state_max_abs": 1.755543053150177e-07
+  },
+  {
+    "cached": false,
+    "enabled": false,
+    "ms": 52.75714111328125,
+    "output_rmse": 0.0,
+    "state_max_abs": 0.0
+  },
+  {
+    "cached": false,
+    "enabled": true,
+    "ms": 40.115108489990234,
+    "output_rmse": 2.3964916181284934e-05,
+    "state_max_abs": 1.471489667892456e-07
+  },
+  {
+    "cached": true,
+    "enabled": false,
+    "ms": 45.17337417602539,
+    "output_rmse": 0.0,
+    "state_max_abs": 0.0
+  },
+  {
+    "cached": true,
+    "enabled": true,
+    "ms": 33.13422393798828,
+    "output_rmse": 2.7671299903886393e-05,
+    "state_max_abs": 1.755543053150177e-07
+  },
+  {
+    "cached": false,
+    "enabled": false,
+    "ms": 52.17246627807617,
+    "output_rmse": 0.0,
+    "state_max_abs": 0.0
+  },
+  {
+    "cached": false,
+    "enabled": true,
+    "ms": 38.410465240478516,
+    "output_rmse": 2.3964916181284934e-05,
+    "state_max_abs": 1.471489667892456e-07
+  },
+  {
+    "cached": true,
+    "enabled": false,
+    "ms": 45.069915771484375,
+    "output_rmse": 0.0,
+    "state_max_abs": 0.0
+  },
+  {
+    "cached": true,
+    "enabled": true,
+    "ms": 33.556602478027344,
+    "output_rmse": 2.7671299903886393e-05,
+    "state_max_abs": 1.755543053150177e-07
+  },
+  {
+    "cached": false,
+    "enabled": false,
+    "ms": 52.6676025390625,
+    "output_rmse": 0.0,
+    "state_max_abs": 0.0
+  },
+  {
+    "cached": false,
+    "enabled": true,
+    "ms": 38.13602828979492,
+    "output_rmse": 2.3964916181284934e-05,
+    "state_max_abs": 1.471489667892456e-07
+  },
+  {
+    "cached": true,
+    "enabled": false,
+    "ms": 45.13469696044922,
+    "output_rmse": 0.0,
+    "state_max_abs": 0.0
+  },
+  {
+    "cached": true,
+    "enabled": true,
+    "ms": 33.45213317871094,
+    "output_rmse": 2.7671299903886393e-05,
+    "state_max_abs": 1.755543053150177e-07
+  }
+]

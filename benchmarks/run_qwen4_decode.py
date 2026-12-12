@@ -81,6 +81,7 @@ def main() -> None:
     parser.add_argument("--indexed-qsa-prefill", action="store_true")
     parser.add_argument("--q8-projections", choices=("gdn", "head", "all"))
     parser.add_argument("--fused-gdn-decode", action="store_true")
+    parser.add_argument("--fused-gdn-prefill", action="store_true")
     parser.add_argument("--qsa-decode", choices=("indexed", "indexed-q8"))
     parser.add_argument("--resident-expert-routing", choices=("cpu", "gpu"))
     parser.add_argument("--q8-shared-experts", action="store_true")
@@ -146,6 +147,7 @@ def main() -> None:
                 bf16_hyper_gemv=args.bf16_hyper_gemv,
                 packed_expert_prefill=args.packed_expert_prefill,
                 indexed_qsa_prefill=args.indexed_qsa_prefill,
+                fused_gdn_prefill=args.fused_gdn_prefill,
             )
             torch.cuda.synchronize()
             load_ns = perf_counter_ns() - start
@@ -175,6 +177,7 @@ def main() -> None:
         "indexed_qsa_prefill": args.indexed_qsa_prefill,
         "q8_projections": args.q8_projections,
         "fused_gdn_decode": args.fused_gdn_decode,
+        "fused_gdn_prefill": args.fused_gdn_prefill,
         "qsa_decode": args.qsa_decode,
         "warmup_rounds": args.warmup_rounds,
         "context_tokens": args.context_tokens,

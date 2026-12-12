@@ -394,6 +394,7 @@ def load_reference(
     fused_gdn_conv: bool = False, direct_qsa_index: bool = False,
     joined_quantized_projections: bool = False, host_ple: bool = False, bf16_hyper_gemv: bool = False,
     packed_expert_prefill: bool = False, indexed_qsa_prefill: bool = False,
+    fused_gdn_prefill: bool = False,
 ) -> ReferenceModel:
     try:
         from transformers import Qwen4MoeForCausalLM, Qwen4MoeTextConfig
@@ -423,6 +424,8 @@ def load_reference(
         raise ValueError("fused GDN requires GPU BF16 compute")
     if fused_gdn_conv and not fused_gdn:
         raise ValueError("fused convolution requires fused GDN")
+    if fused_gdn_prefill and not fused_gdn:
+        raise ValueError("fused GDN Prefill requires fused GDN")
     if direct_qsa_index and qsa_decode is None:
         raise ValueError("direct QSA index requires indexed QSA Decode")
     if indexed_qsa_prefill and (qsa_decode is None or not torch.version.hip or device.type != "cuda"
@@ -523,6 +526,7 @@ def load_reference(
             if hasattr(layer, "linear_attn"):
                 layer.linear_attn = SingleTokenGatedDeltaNet(
                     layer.linear_attn, fused_convolution=fused_gdn_conv, join_projections=joined_quantized_projections,
+                    fused_prefill=fused_gdn_prefill,
                 )
     if qsa_decode:
         from .qwen4_qsa import SingleTokenQSA
@@ -724,6 +728,7 @@ def main() -> int:
     parser.add_argument("--indexed-qsa-prefill", action="store_true")
     parser.add_argument("--q8-projections", choices=("gdn", "head", "all"))
     parser.add_argument("--fused-gdn-decode", action="store_true")
+    parser.add_argument("--fused-gdn-prefill", action="store_true")
     parser.add_argument("--qsa-decode", choices=("indexed", "indexed-q8"))
     parser.add_argument("--resident-expert-routing", choices=("cpu", "gpu"))
     parser.add_argument("--q8-shared-experts", action="store_true")
@@ -760,6 +765,7 @@ def main() -> int:
                 direct_qsa_index=args.direct_qsa_index, joined_quantized_projections=args.joined_quantized_projections,
                 host_ple=args.host_ple, bf16_hyper_gemv=args.bf16_hyper_gemv,
                 packed_expert_prefill=args.packed_expert_prefill, indexed_qsa_prefill=args.indexed_qsa_prefill,
+                fused_gdn_prefill=args.fused_gdn_prefill,
             )
             if device.type == "cuda":
                 torch.cuda.synchronize(device)
@@ -773,6 +779,7 @@ def main() -> int:
                 "packed_expert_prefill": args.packed_expert_prefill, "indexed_qsa_prefill": args.indexed_qsa_prefill,
                 "packed_expert_decode": args.packed_expert_decode or args.resident_expert_routing is not None, "q8_projections": args.q8_projections,
                 "fused_gdn_decode": args.fused_gdn_decode, "qsa_decode": args.qsa_decode,
+                "fused_gdn_prefill": args.fused_gdn_prefill,
                 "resident_expert_routing": args.resident_expert_routing,
                 "q8_shared_experts": args.q8_shared_experts, "graph_decode_blocks": args.graph_decode_blocks,
                 "decode_segments": args.decode_segments, "expert_activation": args.expert_activation,

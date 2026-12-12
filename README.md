@@ -338,6 +338,8 @@ For a 32K run, add `--context-tokens 32768 --prompt-tokens 32744 --output-tokens
 
 On gfx1151, add `--packed-expert-prefill --indexed-qsa-prefill` to the native runner to reuse the GPU-resident experts and attend directly to QSA's selected KV rows during Prefill. Both switches also work with the native `mini_pd_engine.qwen4` runner. [Prefill measurements](docs/verification.md#optimized-qwen4-prefill)
 
+Add `--fused-gdn-prefill` alongside `--fused-gdn-decode` to enable the multi-token GDN path for unpadded batch-one Prefill. [GDN Prefill measurements](docs/verification.md#qwen4-gated-deltanet-prefill)
+
 ## Verify
 
 ```bash

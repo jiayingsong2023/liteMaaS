@@ -1,4 +1,4 @@
-"""Fused single-token Gated DeltaNet recurrent state update."""
+"""Gated DeltaNet execution for cached batch-one inference."""
 
 from typing import Any
 
@@ -99,14 +99,16 @@ def recurrent_step(
 
 
 class SingleTokenGatedDeltaNet(nn.Module):
-    """Use fused recurrence on this model's cached batch-one Decode calls."""
+    """Dispatch fused Decode and optional multi-token Prefill."""
 
     def __init__(
         self, reference: nn.Module, *, fused_convolution: bool = False, join_projections: bool = False,
+        fused_prefill: bool = False,
     ) -> None:
         super().__init__()
         self.reference = reference
         self.fused_convolution = fused_convolution
+        self.fused_prefill = fused_prefill
         self.joined = None
         if join_projections:
             from .qwen4_q8 import Q8Projection, join_projections as join_q8
@@ -124,14 +126,19 @@ class SingleTokenGatedDeltaNet(nn.Module):
         )
 
         layer = self.reference
-        if (self.training or torch.is_grad_enabled() or cache is None or hidden_states.shape[:2] != (1, 1)
+        batch, length = hidden_states.shape[:2]
+        if (self.training or torch.is_grad_enabled() or cache is None or batch != 1 or length < 1
                 or hidden_states.dtype != torch.bfloat16 or not hidden_states.is_cuda
                 or layer.head_k_dim != 128 or layer.head_v_dim != 128
-                or kwargs.get("cu_seq_lens_q") is not None):
+                or kwargs.get("cu_seq_lens_q") is not None
+                or (length > 1 and (not self.fused_prefill or attention_mask is not None))):
             return layer(hidden_states, cache=cache, attention_mask=attention_mask, **kwargs)
         state = cache.get_recurrent_state(layer.layer_idx, state_idx=0)
-        if state is None or state.dtype != torch.float32 or cache.is_recording_past(layer.layer_idx):
+        if (cache.is_recording_past(layer.layer_idx) or (state is not None and state.dtype != torch.float32)
+                or (length == 1 and state is None)):
             return layer(hidden_states, cache=cache, attention_mask=attention_mask, **kwargs)
+        if length > 1:
+            return self._prefill(hidden_states, cache, state, **kwargs)
 
         x = apply_mask_to_padding_states(hidden_states, attention_mask)
         if self.joined is None:
@@ -158,3 +165,32 @@ class SingleTokenGatedDeltaNet(nn.Module):
         )
         cache.update_recurrent_state(fresh, layer.layer_idx)
         return layer.out_proj(layer.norm(attended.reshape(-1, 128), z.reshape(-1, 128)).reshape(1, 1, -1))
+
+    def _prefill(
+        self, hidden: torch.Tensor, cache: Any, state: torch.Tensor | None, **kwargs: Any,
+    ) -> torch.Tensor:
+        from transformers.models.qwen4_moe.modeling_qwen4_moe import causal_conv1d_forward
+
+        from .qwen4_gdn_prefill import chunked_prefill, prefill_convolution
+
+        layer = self.reference
+        length = hidden.shape[1]
+        mixed = layer.in_proj_qkv(hidden).transpose(1, 2)
+        z = layer.in_proj_z(hidden)
+        beta = layer.in_proj_b(hidden).sigmoid()
+        g = -layer.A_log.float().exp() * F.softplus(layer.in_proj_a(hidden).float() + layer.dt_bias)
+        conv = layer.conv1d
+        if (conv.kernel_size == (4,) and conv.dilation == (1,) and conv.bias is None
+                and conv.weight.dtype == mixed.dtype and conv.weight.is_contiguous() and layer.activation == "silu"):
+            history = cache.update_conv_state(mixed, layer.layer_idx, state_idx=0, conv_kernel_size=4)
+            mixed = prefill_convolution(history, conv.weight, length)
+        else:
+            mixed = causal_conv1d_forward(conv, mixed, cache, layer.layer_idx, activation=layer.activation, **kwargs)
+            mixed = mixed.transpose(1, 2)
+        q, k, v = (t.unflatten(-1, (-1, 128)) for t in mixed.split(
+            (layer.key_dim, layer.key_dim, layer.value_dim), dim=-1,
+        ))
+        attended, fresh = chunked_prefill(q, k, v, g, beta, state)
+        cache.update_recurrent_state(fresh, layer.layer_idx)
+        normalized = layer.norm(attended.reshape(-1, 128), z.reshape(-1, 128))
+        return layer.out_proj(normalized.reshape(1, length, -1))

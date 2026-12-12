@@ -520,3 +520,24 @@ At 32K the optimization reduced first-token latency by 78.9%, reproduced all 24 
 The 4K ablation measured 11.35 seconds with resident expert Prefill alone and matched all 24 tokens. Indexed QSA alone measured 17.71 seconds and produced the same first-token difference as the combined path. The locked suite passed 212 tests and skipped two overlay-dependent cases, which passed separately with the overlay loaded.
 
 [Raw optimized trials and phase profiles](../benchmarks/results/2026-12-12/qwen4-prefill-opt/)
+
+### Qwen4 Gated DeltaNet Prefill
+
+The multi-token GDN path fuses four-tap causal convolution with SiLU and prepares grouped Q/K normalization, Q scaling, beta scaling and the head-major FP32 layout in one kernel. The convolution continues to use the model's cache update API. The recurrent scan pairs the reads of the previous state in one FP32 GEMM per chunk. A second GEMM pairs the local output and the state correction. It writes the final FP32 recurrent state to the existing cache. The path applies to unpadded BF16 batch-one inference with a cache and does not enter when recurrent rollback is recording intermediate states.
+
+A merged right-hand side for the two triangular solves raised `HIPBLAS_STATUS_ALLOC_FAILED` at the 2,048-token layer shape. Splitting the batch into groups of 256 solved the allocation issue, but raised the isolated solve interval from about 3.7 to about 16 ms. The selected path retains the separate solves and 64-token scan chunks.
+
+On one real-weight layer at 2,048 input tokens, the paired-scan experiment reduced the median scan interval from 15.88 to 7.49 ms starting empty and from 13.71 to 7.38 ms starting with cached state. The integrated path with the convolution and Q/K/V preparation reduced median whole-layer time from about 52.7 to 38.3 ms starting empty and from 45.2 to 33.5 ms with cached state. The layer probe used sampled activations and four measured runs after warmup. Maximum absolute FP32 state differences were below 1.8e-7, and output RMSE was below 2.8e-5.
+
+The end-to-end runs use the same 2,048-token Prefill chunks, 24-output greedy budget and one full warmup as the preceding results. The 4K control uses resident expert Prefill, while the 32K control also enables indexed QSA Prefill.
+
+| Context | Previous first token | GDN first token | GDN Decode | Previous → GDN peak device memory |
+|---|---:|---:|---:|---:|
+| 4,096 | 11.35 s | 10.59 s | 18.37 tok/s | 27.30 → 27.34 GiB |
+| 32,768 | 83.09 s | 68.61 s | 20.02 tok/s | 27.86 → 27.88 GiB |
+
+In the 8K instrumented A/B, total Prefill moved from 21.56 to 18.01 seconds and GDN stream intervals moved from 10.05 to 6.47 seconds. Both produced token 100 first. The profiler includes first-use compilation and stream gaps.
+
+The 32K run matched all 24 output IDs from the preceding native and llama.cpp runs. In the first 4K run and two timed repeats at 10.00–10.06 seconds, 18 of 24 positions matched the resident-expert control. In a separate direct-Prefill probe, both paths selected the same first token, with the two highest BF16 logits separated by 0.125 in the control and 0.25 in the optimized path. The new path is opt-in. The locked suite passed 214 tests with three overlay-dependent cases skipped. Those cases passed with the overlay, including a test comparing output, convolution state and FP32 recurrence through two Prefill chunks and the following Decode step.
+
+[Raw GDN benchmarks and layer measurements](../benchmarks/results/2026-12-12/qwen4-gdn-prefill/)

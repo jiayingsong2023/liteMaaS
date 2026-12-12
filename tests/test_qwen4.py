@@ -305,6 +305,55 @@ def test_fused_gdn_recurrence_tracks_float32_reference_state() -> None:
 
 
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="Triton requires a GPU")
+@pytest.mark.parametrize("cached", [False, True])
+def test_gdn_prefill_convolution_matches_causal_reference(cached: bool) -> None:
+    from mini_pd_engine.qwen4_gdn_prefill import prefill_convolution
+
+    rng = torch.Generator().manual_seed(256)
+    length, channels = 65, 13
+    total = length + 4 if cached else length
+    source = torch.randn((1, total, channels), generator=rng).to(device="cuda", dtype=torch.bfloat16).transpose(1, 2)
+    if cached:
+        source = source.contiguous()
+    weight = torch.randn((channels, 1, 4), generator=rng).to(device="cuda", dtype=torch.bfloat16)
+    expected = torch.nn.functional.conv1d(source, weight, groups=channels, padding=3)[:, :, :total]
+    expected = torch.nn.functional.silu(expected[:, :, -length:]).transpose(1, 2)
+    torch.testing.assert_close(prefill_convolution(source, weight, length), expected, atol=0.004, rtol=0.009)
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="requires a GPU")
+@torch.inference_mode()
+def test_gdn_prefill_retains_state_across_chunks_and_decode() -> None:
+    hf = pytest.importorskip("transformers.models.qwen4_moe.modeling_qwen4_moe")
+    from transformers.cache_utils import DynamicCache
+
+    from mini_pd_engine.qwen4_gdn import SingleTokenGatedDeltaNet
+
+    config = hf.Qwen4MoeTextConfig(
+        hidden_size=128, num_hidden_layers=1, layer_types=["linear_attention"],
+        linear_num_key_heads=2, linear_num_value_heads=4,
+        linear_key_head_dim=128, linear_value_head_dim=128, linear_conv_kernel_dim=4,
+    )
+    torch.manual_seed(271)
+    layer = hf.Qwen4MoeTextGatedDeltaNet(config, 0).to(device="cuda", dtype=torch.bfloat16).eval()
+    reference = SingleTokenGatedDeltaNet(layer).eval()
+    optimized = SingleTokenGatedDeltaNet(layer, fused_prefill=True).eval()
+    control_cache, actual_cache = (DynamicCache(config=config) for _ in range(2))
+    for length in (129, 65, 1):
+        hidden = torch.randn((1, length, 128), device="cuda", dtype=torch.bfloat16)
+        expected = reference(hidden, cache=control_cache)
+        result = optimized(hidden, cache=actual_cache)
+        torch.testing.assert_close(result, expected, atol=0.001, rtol=0.02)
+        torch.testing.assert_close(
+            actual_cache.get_conv_state(0), control_cache.get_conv_state(0), atol=0, rtol=0,
+        )
+        torch.testing.assert_close(
+            actual_cache.get_recurrent_state(0), control_cache.get_recurrent_state(0), atol=0.0002, rtol=0.005,
+        )
+        assert actual_cache.get_seq_length(0) == control_cache.get_seq_length(0)
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="Triton requires a GPU")
 def test_joined_shared_expert_matches_separate_projections() -> None:
     from mini_pd_engine.qwen4_q8 import JoinedSharedExpert, Q8Projection
 

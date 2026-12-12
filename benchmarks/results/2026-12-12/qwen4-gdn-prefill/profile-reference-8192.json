@@ -1,0 +1,38 @@
+{
+  "context": 8192,
+  "seconds": 21.560584973012737,
+  "chunk_seconds": [
+    6.392265156006033,
+    5.045344011996349,
+    5.0735988470041775,
+    5.049376958006178
+  ],
+  "token": 100,
+  "counters": {
+    "packed_weight_bytes_read": 20160,
+    "expert_cache_hits": 2621440,
+    "expert_cache_misses": 0
+  },
+  "timings": {
+    "linear_attn": {
+      "calls": 120,
+      "stream_seconds": 10.046452224731445,
+      "host_call_seconds": 12.565947399983997
+    },
+    "experts": {
+      "calls": 160,
+      "stream_seconds": 5.113458790779114,
+      "host_call_seconds": 7.8484042339841835
+    },
+    "ple": {
+      "calls": 4,
+      "stream_seconds": 0.2738808689117432,
+      "host_call_seconds": 0.23253572200337658
+    },
+    "self_attn": {
+      "calls": 40,
+      "stream_seconds": 3.4425402603149413,
+      "host_call_seconds": 0.1835417879628949
+    }
+  }
+}
