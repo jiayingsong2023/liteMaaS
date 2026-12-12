@@ -232,3 +232,157 @@ def test_static_kv_uses_live_device_position() -> None:
         expected = indexed_attention(q, key[:, :, :length], value[:, :, :length], None, 0.0625)
         actual = indexed_attention(q, key, value, None, 0.0625, position=position)
         torch.testing.assert_close(actual, expected, atol=0, rtol=0)
+
+
+def test_sparse_graph_requires_pruning_and_respects_last_physical_slot() -> None:
+    from types import SimpleNamespace
+
+    from mini_pd_engine.qwen4_graph import SegmentedDecode
+
+    config = SimpleNamespace(indexer_compress_ratio=4, indexer_budget=2048)
+    body = SimpleNamespace(config=config, layers=[])
+    segments = SegmentedDecode(SimpleNamespace(model=body), None, {}, replay=True, sparse_capacity=32768)
+    assert not segments.supports_sparse(0, 1)
+    assert not segments.supports_sparse(2050, 100)
+    assert segments.supports_sparse(2051, 100)
+    assert not segments.supports_sparse(32768, 1)
+    assert segments.supports_sparse(32767, 2)
+    assert not segments.supports_sparse(32767, 3)
+
+
+@pytest.mark.skipif(not torch.cuda.is_available() or not torch.version.hip, reason="requires ROCm")
+@torch.inference_mode()
+def test_sparse_shared_gate_matches_ordered_fp32_accumulation() -> None:
+    from mini_pd_engine.qwen4_sparse_graph import shared_gate
+
+    if torch.cuda.get_device_properties(0).gcnArchName.split(":")[0] != "gfx1151":
+        pytest.skip("requires gfx1151")
+    rng = torch.Generator().manual_seed(412)
+    x = torch.randn((1024, 2048), generator=rng).bfloat16()
+    w = torch.randn((1, 2048), generator=rng).bfloat16()
+    # Deliberate cancellation exposes a different reduction order in BF16.
+    x[0].zero_()
+    x[0, :3] = torch.tensor([2**25, 1, -(2**25)], dtype=torch.bfloat16)
+    w[0, :3] = 1
+    expected = torch.zeros((len(x), 1))
+    for col in (x.float() * w.float()).split(1, 1):
+        expected.add_(col)
+    assert expected[0, 0].item() == 0
+    actual = shared_gate(x.cuda(), w.cuda())
+    assert torch.equal(actual.cpu(), expected.bfloat16())
+    assert shared_gate(x[:0].cuda(), w.cuda()).shape == (0, 1)
+    with pytest.raises(ValueError):
+        shared_gate(x[:, :512].cuda(), w.cuda())
+
+
+@pytest.mark.skipif(not torch.cuda.is_available() or not torch.version.hip, reason="requires ROCm")
+@pytest.mark.parametrize(("heads", "width", "stride"), [(16, 256, 512), (2, 256, 256), (4, 128, 128)])
+@torch.inference_mode()
+def test_sparse_normalize_rotate_preserves_bf16_roundings(heads: int, width: int, stride: int) -> None:
+    from types import SimpleNamespace
+
+    from mini_pd_engine.qwen4_sparse_graph import normalize_rotate
+
+    rng = torch.Generator(device="cuda").manual_seed(809)
+    norm = SimpleNamespace(weight=torch.randn(width, device="cuda", generator=rng).bfloat16(), eps=1e-6)
+    for _ in range(32):
+        x = torch.randn((1, 1, heads, stride), device="cuda", generator=rng).bfloat16()[..., :width]
+        angle = torch.randn((1, 1, 64), device="cuda", generator=rng)
+        cos, sin = angle.cos().bfloat16(), angle.sin().bfloat16()
+        normalized = x.float() * torch.rsqrt(x.float().pow(2).mean(-1, keepdim=True) + norm.eps)
+        expected = (normalized * (1 + norm.weight.float())).bfloat16()
+        a, b = expected[..., :64].chunk(2, dim=-1)
+        expected[..., :64] = expected[..., :64] * cos + torch.cat((-b, a), dim=-1) * sin
+        actual = normalize_rotate(x, norm, (cos, sin))
+        assert torch.equal(actual.view(torch.int16), expected.view(torch.int16))
+
+
+@pytest.mark.skipif(not torch.cuda.is_available() or not torch.version.hip, reason="requires ROCm")
+@torch.inference_mode()
+def test_sparse_graph_reseeds_mixed_prefixes_and_incomplete_groups() -> None:
+    from types import SimpleNamespace
+
+    from torch import nn
+
+    qwen4 = pytest.importorskip("transformers.models.qwen4_moe.modeling_qwen4_moe")
+    from transformers.cache_utils import Cache, DynamicCompressedLayer
+
+    from mini_pd_engine.qwen4_qsa import SingleTokenQSA
+    from mini_pd_engine.qwen4_sparse_graph import SparseQSAGraph
+
+    if torch.cuda.get_device_properties(0).gcnArchName.split(":")[0] != "gfx1151":
+        pytest.skip("requires gfx1151")
+
+    cfg = SimpleNamespace(indexer_n_heads=4, indexer_kv_heads=1, indexer_head_dim=128, indexer_budget=2048,
+                          indexer_compress_ratio=4, hidden_size=2048, rms_norm_eps=1e-6)
+    attention = nn.Module()
+    attention.layer_idx = 0
+    attention.head_dim = 256
+    attention.scaling = 0.0625
+    attention.indexer = qwen4.Qwen4MoeTextQSAIndexer(cfg, 0)
+    attention.q_norm = qwen4.Qwen4MoeTextRMSNorm(256)
+    attention.k_norm = qwen4.Qwen4MoeTextRMSNorm(256)
+    attention.q_proj = nn.Linear(2048, 1024, bias=False)
+    attention.k_proj = nn.Linear(2048, 512, bias=False)
+    attention.v_proj = nn.Linear(2048, 512, bias=False)
+    attention.o_proj = nn.Linear(512, 2048, bias=False)
+    module = SingleTokenQSA(attention, direct_index=True).to(device="cuda", dtype=torch.bfloat16).eval()
+    rng = torch.Generator(device="cuda").manual_seed(561)
+
+    def rand(*shape: int) -> torch.Tensor:
+        return torch.randn(shape, generator=rng, device="cuda", dtype=torch.bfloat16)
+
+    def mix(x: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+        return x[..., :2048], x, x.new_ones((1, 1, 4))
+
+    mlp = SimpleNamespace(
+        shared_expert=nn.Identity(), gate=lambda x: (None, None, None), experts=lambda x, *_: x,
+        shared_expert_gate=SimpleNamespace(weight=rand(1, 2048)),
+    )
+    layer = SimpleNamespace(self_attn=module, attn_hyper_connection=mix, mlp_hyper_connection=mix, mlp=mlp)
+    position = torch.empty(1, dtype=torch.long, device="cuda")
+    rotary = rand(1, 1, 64), rand(1, 1, 64)
+    workspace = None
+    for start in (2051, 2055, 2052):
+        cache = Cache(layers=[DynamicCompressedLayer()])
+        cache.update(rand(1, 2, start, 256), rand(1, 2, start, 256), 0)
+        cached = cache.layers[0]
+        cached.compression_tails["indexer"] = rand(1, 4, 256)
+        cached.compressed_states["indexer"] = rand(1, start // 4, 128)
+        position.fill_(start)
+        if workspace is None:
+            workspace = SparseQSAGraph(layer, cached, 2060, rand(1, 1, 8192), position, rotary)
+        else:
+            workspace.seed(cached)
+        for pos in range(start, 2060):
+            x = rand(1, 1, 8192)
+            position.fill_(pos)
+            for t in rotary:
+                t.copy_(rand(1, 1, 64))
+            result = workspace.replay(x, pos + 1)
+            mask = torch.arange(pos + 2, device="cuda").view(1, -1)
+            out, _ = module(mix(x)[0], rotary, mask, cache, qsa_unpadded=True)
+            residual = x + out.repeat(1, 1, 4)
+            h = mix(residual)[0]
+            gate = torch.nn.functional.linear(h, mlp.shared_expert_gate.weight)
+            expected = residual + (h + h * gate.sigmoid()).repeat(1, 1, 4)
+            assert torch.equal(result, expected)
+            assert torch.equal(workspace.k[:, :, :pos + 1], cached.keys)
+            assert torch.equal(workspace.v[:, :, :pos + 1], cached.values)
+            count = (pos + 1) // 4
+            assert torch.equal(workspace.pooled[:, :count], cached.compressed_states["indexer"][:, :count].float())
+
+
+@pytest.mark.skipif(not torch.cuda.is_available() or not torch.version.hip, reason="requires ROCm")
+def test_sparse_shared_expert_addition_matches_torch() -> None:
+    from mini_pd_engine.qwen4_sparse_graph import add_shared
+
+    if torch.cuda.get_device_properties(0).gcnArchName.split(":")[0] != "gfx1151":
+        pytest.skip("requires gfx1151")
+    rng = torch.Generator(device="cuda").manual_seed(108)
+    gate = torch.linspace(-100, 100, 2048, device="cuda").bfloat16().view(-1, 1)
+    routed, shared = (torch.randn((len(gate), 2048), generator=rng, device="cuda").bfloat16() for _ in range(2))
+    expected = routed + gate.sigmoid() * shared
+    actual = add_shared(routed, shared, gate)
+    assert torch.equal(actual.view(torch.int16), expected.view(torch.int16))
+    assert add_shared(routed[:0], shared[:0], gate[:0]).shape == (0, 2048)

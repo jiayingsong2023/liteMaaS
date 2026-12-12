@@ -151,6 +151,8 @@ class HostPLEEmbedding(nn.Module):
     def forward(
         self, ids: torch.Tensor, cache: Any, *, ple_history: list[int] | None = None, **kwargs: Any,
     ) -> torch.Tensor:
+        if "ple_staged" in kwargs:
+            return kwargs["ple_staged"]
         if ple_history is None:
             return self.reference(ids, cache, **kwargs)
         embedding = self.reference.ngram_embedding
@@ -391,6 +393,7 @@ class ReferenceModel:
     host_ple: bool = False
     reserve_qsa_kv: bool = False
     optimize_qsa_index: bool = False
+    sparse_segments: SegmentedDecode | None = None
 
     def counters(self) -> dict[str, int]:
         prefill = self.prefill_experts
@@ -435,6 +438,7 @@ def load_reference(
     optimize_qsa_index: bool = False,
     tune_expert_rows: bool = False,
     fuse_gdn_output_norm: bool = False,
+    sparse_qsa_capacity: int = 0,
 ) -> ReferenceModel:
     try:
         from transformers import Qwen4MoeForCausalLM, Qwen4MoeTextConfig
@@ -488,6 +492,15 @@ def load_reference(
     if indexed_qsa_prefill and (qsa_decode is None or not torch.version.hip or device.type != "cuda"
                                 or torch.cuda.get_device_properties(device).gcnArchName.split(":")[0] != "gfx1151"):
         raise ValueError("indexed QSA Prefill requires indexed QSA Decode on gfx1151")
+    if sparse_qsa_capacity and (
+        not cfg.indexer_budget + cfg.indexer_compress_ratio <= sparse_qsa_capacity <= cfg.max_position_embeddings
+        or decode_segments != "graph" or not direct_qsa_index or not host_ple or not fused_hyper_connection
+        or cfg.hidden_size != 2048 or cfg.indexer_head_dim != 128 or cfg.head_dim != 256
+        or graph_decode_blocks or not torch.version.hip or device.type != "cuda"
+        or torch.cuda.get_device_properties(device).gcnArchName.split(":")[0] != "gfx1151"
+    ):
+        raise ValueError("sparse QSA graphs require a valid capacity, gfx1151, graph segments, direct QSA, "
+                         "host PLE, fused hyper-connection and no nested graph blocks")
     if host_ple and decode_segments is None:
         raise ValueError("host PLE requires the segmented Decode path")
     if short_qsa_graph and (decode_segments != "graph" or qsa_decode is None or cfg.indexer_budget < 128):
@@ -655,6 +668,15 @@ def load_reference(
         segments = SegmentedDecode(
             model, packed, spans, replay=decode_segments == "graph", fused_residuals=fused_hyper_connection,
         )
+    sparse_segments = None
+    if sparse_qsa_capacity:
+        assert packed is not None
+        if any(layer.ple is not None and hasattr(layer, "self_attn") for layer in model.model.layers):
+            raise ValueError("sparse QSA graphs require separate PLE and QSA layers")
+        sparse_segments = SegmentedDecode(
+            model, packed, recurrent_segments(model.model.layers, include_ple=True),
+            replay=True, fused_residuals=True, sparse_capacity=sparse_qsa_capacity,
+        )
     if short_qsa_graph:
         from .qwen4_graph import ShortQSAWorkspace
 
@@ -687,7 +709,7 @@ def load_reference(
         raise ValueError("Qwen4 GGUF has an invalid end-of-generation token")
     return ReferenceModel(
         model.eval(), weights, packed or experts, frozenset({eos}), experts if packed else None,
-        qsa_decode, segments, short_segments, host_ple, reserve_qsa_kv, optimize_qsa_index,
+        qsa_decode, segments, short_segments, host_ple, reserve_qsa_kv, optimize_qsa_index, sparse_segments,
     )
 
 
@@ -738,12 +760,15 @@ def generate(
     segments = model.segments
     if model.short_segments is not None and len(tokens) + limit <= model.short_segments.short.capacity:
         segments = model.short_segments
+    if model.sparse_segments is not None and model.sparse_segments.supports_sparse(len(tokens), limit):
+        segments = model.sparse_segments
     reservation_args: dict[str, Any] = {}
-    if model.reserve_qsa_kv and limit > 1 and segments is not None and segments.short is None:
+    dynamic = limit > 1 and segments is not None and segments.short is None and segments is not model.sparse_segments
+    if model.reserve_qsa_kv and dynamic:
         from .qwen4_qsa import ReservedQSAKV
 
         reservation_args["qsa_decode_kv"] = ReservedQSAKV(len(tokens) + limit - 1)
-    if model.optimize_qsa_index and limit > 1 and segments is not None and segments.short is None:
+    if model.optimize_qsa_index and dynamic:
         from .qwen4_qsa import QSAIndexWorkspace
 
         reservation_args["qsa_index_workspace"] = QSAIndexWorkspace(len(tokens) + limit - 1)
@@ -829,6 +854,7 @@ def main() -> int:
     parser.add_argument("--fused-hyper-connection", action="store_true")
     parser.add_argument("--integer-q8-projections", action="store_true")
     parser.add_argument("--gdn-q8-global-cache", action="store_true", help="Use the .cg hint for grouped GDN weights")
+    parser.add_argument("--sparse-qsa-graph", action="store_true", help="Capture sparse Decode within the context budget")
     parser.add_argument("--short-qsa-graph", action="store_true")
     parser.add_argument("--fused-gdn-conv", action="store_true")
     parser.add_argument("--direct-qsa-index", action="store_true")
@@ -838,6 +864,8 @@ def main() -> int:
     parser.add_argument("--bf16-hyper-gemv", action="store_true")
     args = parser.parse_args()
     try:
+        if args.sparse_qsa_graph and args.blas_policy != "rocblas":
+            raise ValueError("sparse graphs require the validated rocBLAS policy")
         if args.rounds < 1:
             raise ValueError("rounds must be positive")
         if args.device == "rocm" and (not torch.version.hip or not torch.cuda.is_available()):
@@ -868,6 +896,7 @@ def main() -> int:
                 optimize_qsa_index=args.optimize_qsa_index,
                 tune_expert_rows=args.tune_expert_rows,
                 fuse_gdn_output_norm=args.fuse_gdn_output_norm,
+                sparse_qsa_capacity=args.context_tokens if args.sparse_qsa_graph else 0,
             )
             if device.type == "cuda":
                 torch.cuda.synchronize(device)
@@ -896,6 +925,8 @@ def main() -> int:
                 "segment_graph_replays": model.segments.replays if model.segments else 0,
                 "fused_hyper_connection": args.fused_hyper_connection,
                 "integer_q8_projections": args.integer_q8_projections,
+                "sparse_qsa_graph": args.sparse_qsa_graph,
+                "sparse_qsa_layer_replays": model.sparse_segments.sparse_replays if model.sparse_segments else 0,
                 "short_qsa_graph_replays": model.short_segments.replays if model.short_segments else 0,
                 "fused_gdn_conv": args.fused_gdn_conv, "direct_qsa_index": args.direct_qsa_index,
                 "joined_quantized_projections": args.joined_quantized_projections,

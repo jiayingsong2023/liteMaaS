@@ -2,12 +2,14 @@
 
 import argparse
 from contextlib import ExitStack
-from copy import copy
+from copy import copy, deepcopy
 from dataclasses import replace
 import json
 from pathlib import Path
 from statistics import median
 from time import perf_counter_ns
+from typing import Any
+from unittest.mock import patch
 
 import torch
 
@@ -126,6 +128,9 @@ def main() -> None:
     parser.add_argument("--integer-q8-projections", action="store_true")
     parser.add_argument("--gdn-q8-global-cache", action="store_true", help="Use the .cg hint for grouped GDN weights")
     parser.add_argument("--compare-gdn-q8-cache", action="store_true", help="Compare the GDN weight cache hint in alternating pairs")
+    parser.add_argument("--sparse-qsa-graph", action="store_true")
+    parser.add_argument("--compare-sparse-qsa-graph", action="store_true")
+    parser.add_argument("--reuse-prefill", action="store_true", help="Clone one Prefill cache per Decode trial. TTFT is invalid.")
     parser.add_argument("--short-qsa-graph", action="store_true")
     parser.add_argument("--fused-gdn-conv", action="store_true")
     parser.add_argument("--direct-qsa-index", action="store_true")
@@ -152,6 +157,15 @@ def main() -> None:
         parser.error("Prefill chunk must be positive")
     if (args.reserve_qsa_kv or args.compare_reserved_qsa_kv) and not (args.qsa_decode and args.decode_segments):
         parser.error("QSA KV reservation requires indexed and segmented Decode")
+    sparse = args.sparse_qsa_graph or args.compare_sparse_qsa_graph
+    if sparse and args.blas_policy != "rocblas":
+        parser.error("sparse graphs require the validated rocBLAS policy")
+    if args.reuse_prefill and not args.compare_sparse_qsa_graph:
+        parser.error("Prefill reuse is for sparse graph comparisons only")
+    if sparse and (args.llama_server or args.trace_decode or args.profile_eager_gdn_steps
+                   or args.compare_projection_kernels or args.compare_gdn_q8_cache or args.compare_qsa_shared_q8
+                   or args.compare_reserved_qsa_kv or args.compare_qsa_index):
+        parser.error("sparse graph experiments require native graph Decode without other comparisons or tracing")
     optimize_index = args.optimize_qsa_index or args.compare_qsa_index
     compare_rows = args.compare_projection_kernels in ("expert-rows", "both")
     compare_norm = args.compare_projection_kernels in ("gdn-output-norm", "both")
@@ -164,7 +178,7 @@ def main() -> None:
         parser.error("Decode experiments and profiling apply to the native runner")
     comparisons = (
         args.compare_reserved_qsa_kv, args.compare_qsa_shared_q8, args.compare_gdn_q8_cache, args.compare_qsa_index,
-        bool(args.compare_projection_kernels),
+        bool(args.compare_projection_kernels), args.compare_sparse_qsa_graph,
     )
     comparison = any(comparisons)
     if sum(comparisons) > 1:
@@ -207,7 +221,7 @@ def main() -> None:
     blas_policy = configure_qwen4_blas(device, args.blas_policy)
     trials = []
     profiles = []
-    with open_qwen4_gguf(args.model) as checkpoint:
+    with open_qwen4_gguf(args.model) as checkpoint, ExitStack() as stack:
         with sample_memory(args.vram_file) as memory:
             start = perf_counter_ns()
             model = load_reference(
@@ -231,9 +245,24 @@ def main() -> None:
                 optimize_qsa_index=optimize_index,
                 tune_expert_rows=args.tune_expert_rows or compare_rows,
                 fuse_gdn_output_norm=args.fuse_gdn_output_norm or compare_norm,
+                sparse_qsa_capacity=args.context_tokens if sparse else 0,
             )
             torch.cuda.synchronize()
             load_ns = perf_counter_ns() - start
+            if sparse and (model.sparse_segments is None or not model.sparse_segments.supports_sparse(len(prompt), args.output_tokens)):
+                parser.error("the first Decode step must already require QSA pruning")
+            if args.reuse_prefill:
+                with torch.inference_mode():
+                    ids = torch.tensor([prompt], device=device)
+                    logits, seed = prefill_prompt(model, ids, args.prefill_chunk_tokens)
+                    torch.cuda.synchronize()
+
+                def clone_prompt(*_: Any) -> tuple[torch.Tensor, Any]:
+                    cache = deepcopy(seed)
+                    torch.cuda.synchronize()
+                    return logits, cache
+
+                stack.enter_context(patch("mini_pd_engine.qwen4.prefill_prompt", clone_prompt))
             modes = (False, True) if comparison else (False,)
             gdn_projections = gdn_q8_cache_projections(model.model) if args.compare_gdn_q8_cache else []
             tuned_experts = [m for m in model.model.modules() if isinstance(m, DiskExperts)] if compare_rows else []
@@ -266,7 +295,8 @@ def main() -> None:
                 segments = candidate_segments if enabled and candidate_segments is not None else model.segments
                 optimized = enabled if args.compare_qsa_index else args.optimize_qsa_index
                 return generate(
-                    replace(model, reserve_qsa_kv=reserved, segments=segments, optimize_qsa_index=optimized),
+                    replace(model, reserve_qsa_kv=reserved, segments=segments, optimize_qsa_index=optimized,
+                            sparse_segments=model.sparse_segments if enabled or not args.compare_sparse_qsa_graph else None),
                     prompt, args.output_tokens,
                     ignore_eos=True, phase_stats=True, replay_ids=replay, context_tokens=args.context_tokens,
                     prefill_chunk_tokens=args.prefill_chunk_tokens,
@@ -289,17 +319,20 @@ def main() -> None:
                     trial["optimize_qsa_index"] = enabled if args.compare_qsa_index else args.optimize_qsa_index
                     trial["tune_expert_rows"] = enabled if compare_rows else args.tune_expert_rows
                     trial["fuse_gdn_output_norm"] = enabled if compare_norm else args.fuse_gdn_output_norm
+                    trial["sparse_qsa_graph"] = enabled if args.compare_sparse_qsa_graph else args.sparse_qsa_graph
                     trial["block"] = block + 1
                     trials.append(trial)
                     if comparison:
                         print(f"block {block + 1} candidate={enabled}: {trial['decode_tok_s']:.2f} tok/s", flush=True)
-        if args.profile_qsa_steps or args.compare_qsa_index:
+        if args.profile_qsa_steps or args.compare_qsa_index or args.compare_sparse_qsa_graph:
             from profile_qwen4_decode_stages import profile_qsa_decode
 
             for enabled in modes:
                 end = len(prompt) + args.output_tokens - 1
                 eager_from = end - args.profile_eager_gdn_steps if args.profile_eager_gdn_steps else None
-                selections: dict[str, str | int] | None = {} if args.compare_qsa_index else None
+                selections: dict[str, str | int] | None = (
+                    {} if args.compare_qsa_index or args.compare_sparse_qsa_graph else None
+                )
                 with profile_qsa_decode(
                     end - args.profile_qsa_steps, eager_from=eager_from, index_details=args.profile_qsa_index_details,
                     selections=selections,
@@ -312,6 +345,7 @@ def main() -> None:
                     "optimize_qsa_index": enabled if args.compare_qsa_index else args.optimize_qsa_index,
                     "tune_expert_rows": enabled if compare_rows else args.tune_expert_rows,
                     "fuse_gdn_output_norm": enabled if compare_norm else args.fuse_gdn_output_norm,
+                    "sparse_qsa_graph": enabled if args.compare_sparse_qsa_graph else args.sparse_qsa_graph,
                     "qsa_selection": selections,
                     "timings": timings, "output_ids": trial["output_ids"],
                 })
@@ -361,6 +395,11 @@ def main() -> None:
         "expert_activation": args.expert_activation,
         "fused_hyper_connection": args.fused_hyper_connection,
         "integer_q8_projections": args.integer_q8_projections,
+        "sparse_qsa_graph": args.sparse_qsa_graph,
+        "compare_sparse_qsa_graph": args.compare_sparse_qsa_graph,
+        "reuse_prefill": args.reuse_prefill,
+        "sparse_qsa_layer_replays": model.sparse_segments.sparse_replays if model.sparse_segments else 0,
+        "sparse_segment_replays": model.sparse_segments.replays if model.sparse_segments else 0,
         "short_qsa_graph": args.short_qsa_graph,
         "short_qsa_graph_replays": model.short_segments.replays if model.short_segments else 0,
         "fused_gdn_conv": args.fused_gdn_conv,
@@ -380,8 +419,12 @@ def main() -> None:
             raise SystemExit("Decode comparison changed the free-running output sequence")
     if profiles and any(profile["output_ids"] != trials[0]["output_ids"] for profile in profiles):
         raise SystemExit("Decode profiling changed the output sequence")
-    if args.compare_qsa_index:
+    if args.compare_qsa_index or args.compare_sparse_qsa_graph:
         baseline, candidate = (profile["qsa_selection"] for profile in profiles)
+        if args.compare_sparse_qsa_graph:
+            expected_calls = len(model.sparse_segments.sparse) * (args.output_tokens - 1)
+            if baseline["calls"] != expected_calls or any(t["phases"] != trials[0]["phases"] for t in trials):
+                raise SystemExit("sparse graph comparison changed the number of selections or phase counters")
         if not baseline["calls"] or baseline != candidate:
             raise SystemExit("QSA index comparison requires identical nonempty ordered KV selections")
     if args.profile_eager_gdn_steps and args.compare_projection_kernels:

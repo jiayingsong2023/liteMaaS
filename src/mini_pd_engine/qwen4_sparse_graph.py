@@ -1,0 +1,200 @@
+"""Two fixed HIP graphs around the variable-length QSA ranking operation."""
+
+from typing import Any
+
+import torch
+from torch import nn
+import triton
+from triton import language as tl
+from triton.language.extra import libdevice
+
+from .qwen4_hyper import inject_residual
+from .qwen4_qsa import _expand_index_groups, _rank_index_groups, indexed_attention, pool_index_group
+
+
+@triton.jit
+def _shared_gate(X, W, Y, WIDTH: tl.constexpr, UNROLL: tl.constexpr):
+    # One wave per input [row | 512 words of 4 BF16 lanes].
+    # rocBLAS on gfx1151 uses a single ordered FP32 accumulator for this shape.
+    # Load consecutive words together without changing the order of the FMAs.
+    row = tl.program_id(0)
+    acc = tl.full((), 0.0, tl.float32)
+    for start in range(0, WIDTH // 4, UNROLL):
+        for i in tl.static_range(UNROLL):
+            x = tl.load(X + row * (WIDTH // 4) + start + i)
+            w = tl.load(W + start + i)
+            for lane in tl.static_range(4):
+                a = ((x >> (16 * lane)).to(tl.uint32) << 16).to(tl.float32, bitcast=True)
+                b = ((w >> (16 * lane)).to(tl.uint32) << 16).to(tl.float32, bitcast=True)
+                acc = tl.fma(a, b, acc)
+    tl.store(Y + row, acc)
+
+
+def shared_gate(x: torch.Tensor, weight: torch.Tensor) -> torch.Tensor:
+    """Project contiguous BF16 rows with the shared expert's one-row gate."""
+    if (x.ndim != 2 or x.shape[1] != 2048 or weight.shape != (1, 2048)
+            or x.dtype != torch.bfloat16 or weight.dtype != x.dtype
+            or not x.is_contiguous() or not weight.is_contiguous()):
+        raise ValueError("expected contiguous BF16 rows and a 1 x 2048 gate")
+    out = x.new_empty((x.shape[0], 1))
+    if x.shape[0]:
+        _shared_gate[(x.shape[0],)](x.view(torch.uint64), weight.view(torch.uint64), out, 2048, 16, num_warps=1)
+    return out
+
+
+@triton.jit
+def _add_shared(Routed, Shared, Gate, Output, TILE: tl.constexpr):
+    # [token][2048 channels]. Each CTA adds one tile to the routed sum.
+    row = tl.program_id(1)
+    i = row * 2048 + tl.program_id(0) * TILE + tl.arange(0, TILE)
+    z = tl.load(Gate + row).to(tl.float32)
+    gate = tl.div_rn(1.0, 1.0 + libdevice.exp(-z)).to(tl.bfloat16).to(tl.float32)
+    weighted = (tl.load(Shared + i).to(tl.float32) * gate).to(tl.bfloat16)
+    tl.store(Output + i, tl.load(Routed + i).to(tl.float32) + weighted.to(tl.float32))
+
+
+def add_shared(routed: torch.Tensor, shared: torch.Tensor, gate: torch.Tensor) -> torch.Tensor:
+    if (routed.ndim != 2 or routed.shape[1] != 2048 or routed.shape != shared.shape
+            or gate.shape != (routed.shape[0], 1)
+            or any(t.dtype != torch.bfloat16 or not t.is_contiguous() for t in (routed, shared, gate))):
+        raise ValueError("expected BF16 expert outputs with one scalar gate per token")
+    output = torch.empty_like(routed)
+    if routed.shape[0]:
+        _add_shared[(16, routed.shape[0])](routed, shared, gate, output, 128, num_warps=2, enable_fp_fusion=False)
+    return output
+
+
+def decode_mlp(mlp: nn.Module, hidden: torch.Tensor) -> torch.Tensor:
+    """Use the ordered gate only within the optimized Decode graphs."""
+    x = hidden.view(1, -1)
+    shared = mlp.shared_expert(x)
+    _, scores, routes = mlp.gate(x)
+    routed = mlp.experts(x, routes, scores)
+    gate = shared_gate(x, mlp.shared_expert_gate.weight)
+    return add_shared(routed, shared, gate).view_as(hidden)
+
+
+@triton.jit
+def _normalize_rotate(X, W, C, S, Inv, Out, STRIDE: tl.constexpr, WIDTH: tl.constexpr, ROT: tl.constexpr):
+    # X [head][width | optional gate]. Each CTA normalizes a head and
+    # rotates paired channels [0..ROT/2 | ROT/2..ROT] with BF16 products.
+    head = tl.program_id(0)
+    i = tl.arange(0, WIDTH)
+    j = i ^ (ROT // 2)
+    inv = tl.load(Inv + head)
+    row = X + head * STRIDE
+    a = (tl.load(row + i).to(tl.float32) * inv * (1.0 + tl.load(W + i).to(tl.float32))).to(tl.bfloat16)
+    b = (tl.load(row + j).to(tl.float32) * inv * (1.0 + tl.load(W + j).to(tl.float32))).to(tl.bfloat16)
+    c = tl.load(C + i, i < ROT, 0).to(tl.float32)
+    s = tl.load(S + i, i < ROT, 0).to(tl.float32)
+    left = (a.to(tl.float32) * c).to(tl.bfloat16)
+    right = (b.to(tl.float32) * tl.where(i < ROT // 2, -s, s)).to(tl.bfloat16)
+    y = left.to(tl.float32) + right.to(tl.float32)
+    tl.store(Out + head * WIDTH + i, tl.where(i < ROT, y, a.to(tl.float32)))
+
+
+def normalize_rotate(
+    x: torch.Tensor, norm: nn.Module, rotary: tuple[torch.Tensor, torch.Tensor],
+) -> torch.Tensor:
+    """Keep Torch's reduction tree and inverse RMS, then fuse the pointwise work."""
+    if (x.shape[:2] != (1, 1) or x.ndim != 4 or x.stride(-1) != 1 or x.shape[-1] not in (128, 256)
+            or norm.weight.shape != (x.shape[-1],) or not norm.weight.is_contiguous()
+            or x.dtype != torch.bfloat16 or any(t.shape != (1, 1, 64) or t.stride(-1) != 1
+                                                or t.dtype != x.dtype for t in rotary)):
+        raise ValueError("expected single-token BF16 QSA heads and 64 rotary channels")
+    inv = torch.rsqrt(x.float().pow(2).mean(-1, keepdim=True) + norm.eps)
+    y = torch.empty_like(x, memory_format=torch.contiguous_format)
+    _normalize_rotate[(x.shape[-2],)](
+        x, norm.weight, *rotary, inv, y, x.stride(-2), x.shape[-1], rotary[0].shape[-1],
+        num_warps=1, enable_fp_fusion=False,
+    )
+    return y
+
+
+class SparseQSAGraph:
+    """One QSA layer in sequential, unpadded generation with a private cache."""
+
+    def __init__(
+        self, layer: nn.Module, cached: Any, capacity: int, x: torch.Tensor, position: torch.Tensor,
+        rotary: tuple[torch.Tensor, torch.Tensor],
+    ) -> None:
+        self.layer = layer
+        self.indexer = layer.self_attn.reference.indexer
+        self.ratio = self.indexer.compress_ratio
+        self.dim = self.indexer.index_head_dim
+        self.budget = self.indexer.token_budget
+        self.x = torch.zeros_like(x)
+        self.position = position
+        self.rotary = rotary
+        # Fixed buffers retain addresses across requests. Only visible rows are read.
+        # K/V [1, heads, capacity, dim], tail [1, ratio, key | cos | sin].
+        keys = cached.keys
+        self.k = keys.new_empty((1, keys.shape[1], capacity, keys.shape[3]))
+        self.v = torch.empty_like(self.k)
+        self.tail = torch.empty_like(cached.compression_tails["indexer"])
+        self.pooled = keys.new_empty((1, capacity // self.ratio, self.dim), dtype=torch.float32)
+        self.indices = keys.new_full((1, 1, self.budget + self.ratio - 1), -1, dtype=torch.int32)
+        self.front = torch.cuda.CUDAGraph()
+        self.back = torch.cuda.CUDAGraph()
+        current = torch.cuda.current_stream(x.device)
+        stream = torch.cuda.Stream(device=x.device)
+        stream.wait_stream(current)
+        with torch.cuda.stream(stream):
+            for _ in range(2):
+                self._prepare()
+                self._finish()
+        current.wait_stream(stream)
+        with torch.cuda.graph(self.front, stream=stream):
+            self._prepare()
+        with torch.cuda.graph(self.back, stream=stream):
+            self.output = self._finish()
+        current.wait_stream(stream)
+        self.seed(cached)
+
+    def seed(self, cached: Any) -> None:
+        length = cached.keys.shape[2]
+        count = length // self.ratio
+        self.k[:, :, :length].copy_(cached.keys)
+        self.v[:, :, :length].copy_(cached.values)
+        self.tail.copy_(cached.compression_tails["indexer"])
+        self.pooled[:, :count].copy_(cached.compressed_states["indexer"][:, :count])
+
+    def _prepare(self) -> None:
+        hidden, _, self.inject = self.layer.attn_hyper_connection(self.x)
+        attention = self.layer.self_attn.reference
+        q, k, v, self.gate = self.layer.self_attn.project(hidden)
+        self.q = normalize_rotate(q, attention.q_norm, self.rotary).transpose(1, 2)
+        k = normalize_rotate(k, attention.k_norm, self.rotary).transpose(1, 2)
+        self.k.index_copy_(2, self.position, k)
+        self.v.index_copy_(2, self.position, v)
+        projected = self.indexer.index_qk_proj(hidden)
+        q, key = projected.split((self.indexer.index_n_heads * self.dim, self.dim), dim=-1)
+        self.query = normalize_rotate(q.view(1, 1, -1, self.dim), self.indexer.q_layernorm, self.rotary).float()
+        self.current = torch.cat((key, *self.rotary), dim=-1)
+
+    def select(self, length: int) -> torch.Tensor:
+        count, tail = divmod(length, self.ratio)
+        slot = (length - 1) % self.ratio
+        self.tail[:, slot:slot + 1].copy_(self.current)
+        if not tail:
+            pooled = pool_index_group(self.indexer, self.tail, self.rotary[0].shape[-1])
+            self.pooled[:, count - 1:count].copy_(pooled)
+        # Preserve the score matrix width and Top-k sentinel even for tied ranks.
+        scores = torch.matmul(self.query, self.pooled[:, :count].transpose(-1, -2).unsqueeze(1))
+        groups = _rank_index_groups(scores, self.dim, tail, self.budget // self.ratio)
+        return _expand_index_groups(groups, self.ratio, count, tail, fused=True)
+
+    def _finish(self) -> torch.Tensor:
+        attention = self.layer.self_attn.reference
+        out = indexed_attention(self.q, self.k, self.v, self.indices, attention.scaling, position=self.position)
+        hidden = attention.o_proj(out.flatten(2) * self.gate.reshape(1, 1, -1).sigmoid())
+        hidden = inject_residual(hidden, self.x, self.inject)
+        hidden, residual, weights = self.layer.mlp_hyper_connection(hidden)
+        return inject_residual(decode_mlp(self.layer.mlp, hidden), residual, weights)
+
+    def replay(self, x: torch.Tensor, length: int) -> torch.Tensor:
+        self.x.copy_(x)
+        self.front.replay()
+        self.indices.copy_(self.select(length))
+        self.back.replay()
+        return self.output

@@ -332,7 +332,7 @@ The experimental gfx1151 integer Decode path uses a signed Q8 activation group f
   --short-qsa-graph --host-ple --bf16-hyper-gemv
 ```
 
-The short QSA graph applies to batch-one requests with an input plus output budget of at most 128 tokens. Longer requests use the recurrent segment graphs and dynamic QSA. See numerical and performance limits in the [integer Decode report](docs/verification.md#qwen4-integer-decode-and-static-qsa).
+The short QSA graph applies to batch-one requests with an input plus output budget of at most 128 tokens. By default longer requests use the recurrent segment graphs and dynamic QSA. See numerical and performance limits in the [integer Decode report](docs/verification.md#qwen4-integer-decode-and-static-qsa).
 
 For a 32K run, add `--context-tokens 32768 --prompt-tokens 32744 --output-tokens 24 --prefill-chunk-tokens 2048` to the native benchmark. Pass the same context, prompt and output lengths to the `--llama-server` invocation and omit the native Prefill chunk option.
 
@@ -353,6 +353,8 @@ The Qwen4 ROCm CLI and long Decode benchmark select rocBLAS at startup for repea
 On gfx1151, use `--gdn-q8-global-cache` to experiment with the `.cg` weight-read hint for grouped GDN Q8 Decode. Run the native benchmark with `--compare-gdn-q8-cache` to compare the two modes after warming their HIP graphs. [GDN Q8 Decode measurements](docs/verification.md#qwen4-gdn-q8-decode-profiling-and-weight-reads)
 
 On gfx1151, `--tune-expert-rows` specializes the integer MoE projections for the full gate/up and down row tiles. `--fuse-gdn-output-norm` fuses the gated BF16 normalization before the GDN output projection. Use `--compare-projection-kernels both` to test the two options together with independent warmed graph captures. [MoE and GDN Decode measurements](docs/verification.md#qwen4-moe-projections-and-gdn-output-normalization)
+
+For sequential batch-one Qwen4-35B Decode on gfx1151, add `--sparse-qsa-graph` to the [long Decode configuration](docs/verification.md#qwen4-sparse-decode-graphs-on-gfx1151). This requires rocBLAS, graph segments, direct QSA indexing, host PLE and fused hyper-connections. Omit `--graph-decode-blocks` to avoid nested capture. Generation uses the new graphs if the first Decode step already requires sparse selection (at least 2,051 prompt tokens for this checkpoint). The runner reserves graph storage up to `--context-tokens`. The benchmark accepts `--compare-sparse-qsa-graph` for alternating A/B and ordered KV checks. Its optional `--reuse-prefill` only measures Decode.
 
 Use `--fused-q8-prefill-dequant` with Q8 projections to materialize the same BF16 weights in one kernel per row tile. It preserves the projection's existing GEMM sizes and works with the reference GDN and QSA Prefill paths. [Q8 Prefill parity measurements](docs/verification.md#qwen4-bitwise-q8-prefill-materialization)
 

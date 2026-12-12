@@ -371,8 +371,13 @@ def test_fused_gdn_recurrence_tracks_float32_reference_state() -> None:
     beta = torch.rand(36, 1, 1, 32, generator=rng).to(device=device, dtype=torch.bfloat16)
     current = torch.randn((1, 32, 128, 128), generator=rng).to(device) / 4
     reference = current.clone()
+    persistent = current.clone()
     for q, k, v, g, b in zip(query, key, value, decay, beta, strict=True):
         actual, current = recurrent_step(q, k, v, g, b, current)
+        optimized, updated = recurrent_step(q, k, v, g, b, persistent, inplace=True)
+        assert updated.data_ptr() == persistent.data_ptr()
+        assert torch.equal(optimized.view(torch.int16), actual.view(torch.int16))
+        assert torch.equal(updated.view(torch.int32), current.view(torch.int32))
         qf, kf = (t[:, 0].float().repeat_interleave(2, dim=1) for t in (q, k))
         qf = qf * torch.rsqrt(qf.square().sum(-1, keepdim=True) + 1e-6) / (128 ** 0.5)
         kf = kf * torch.rsqrt(kf.square().sum(-1, keepdim=True) + 1e-6)
@@ -588,6 +593,7 @@ def test_recurrent_segments_stop_at_qsa_and_ple() -> None:
         if index != 4:
             layer.linear_attn = nn.Identity()
     assert recurrent_segments(layers) == {0: 1, 2: 4, 5: 7}
+    assert recurrent_segments(layers, include_ple=True) == {0: 4, 5: 7}
 
 
 @pytest.mark.skipif(not torch.cuda.is_available() or not torch.version.hip, reason="requires ROCm graph capture")

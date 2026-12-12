@@ -90,11 +90,13 @@ def decode_gates(
 
 def recurrent_step(
     query: torch.Tensor, key: torch.Tensor, value: torch.Tensor,
-    g: torch.Tensor, beta: torch.Tensor, state: torch.Tensor,
+    g: torch.Tensor, beta: torch.Tensor, state: torch.Tensor, *, inplace: bool = False,
 ) -> tuple[torch.Tensor, torch.Tensor]:
     heads, dim = value.shape[-2:]
     group = heads // key.shape[-2]
-    fresh = torch.empty_like(state, memory_format=torch.contiguous_format)
+    # Each CTA reads and writes only its own value columns. No other program
+    # consumes their old contents during an append-only Decode step.
+    fresh = state if inplace and state.is_contiguous() else torch.empty_like(state, memory_format=torch.contiguous_format)
     output = torch.empty_like(value, memory_format=torch.contiguous_format)
     tile = 8
     _recurrent[(heads, dim // tile)](
@@ -154,7 +156,7 @@ class SingleTokenGatedDeltaNet(nn.Module):
 
     def forward(
         self, hidden_states: torch.Tensor, cache: Any = None, attention_mask: torch.Tensor | None = None,
-        **kwargs: Any,
+        *, inplace_state: bool = False, **kwargs: Any,
     ) -> torch.Tensor:
         from transformers.models.qwen4_moe.modeling_qwen4_moe import (
             apply_mask_to_padding_states,
@@ -180,7 +182,9 @@ class SingleTokenGatedDeltaNet(nn.Module):
         if self.joined is None:
             mixed, z = layer.in_proj_qkv(x), layer.in_proj_z(x)
         else:
-            mixed, z = self.joined(x).split((2 * layer.key_dim + layer.value_dim, layer.value_dim), dim=-1)
+            mixed, z = self.joined(x, global_cache=inplace_state).split(
+                (2 * layer.key_dim + layer.value_dim, layer.value_dim), dim=-1,
+            )
         mixed = mixed.transpose(1, 2)
         width = x.shape[-1]
         if self.joined is not None and x.is_contiguous() and (width & (width - 1)) == 0:
@@ -198,6 +202,7 @@ class SingleTokenGatedDeltaNet(nn.Module):
         q, k, v = mixed.transpose(1, 2).split((layer.key_dim, layer.key_dim, layer.value_dim), dim=-1)
         attended, fresh = recurrent_step(
             q.view(1, 1, -1, 128), k.view(1, 1, -1, 128), v.view(1, 1, -1, 128), g, beta, state,
+            inplace=inplace_state,
         )
         cache.update_recurrent_state(fresh, layer.layer_idx)
         attended, z = attended.reshape(-1, 128), z.reshape(-1, 128)
@@ -210,6 +215,11 @@ class SingleTokenGatedDeltaNet(nn.Module):
             )
         else:
             normalized = norm(attended, z)
+        if inplace_state:
+            from .qwen4_q8 import Q8Projection
+
+            if isinstance(layer.out_proj, Q8Projection):
+                return layer.out_proj(normalized.reshape(1, 1, -1), global_cache=True)
         return layer.out_proj(normalized.reshape(1, 1, -1))
 
     def _prefill(

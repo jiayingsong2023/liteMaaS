@@ -169,8 +169,6 @@ def maintain_index_history(
     mask: torch.Tensor, cache: Any, length: int, *, key: torch.Tensor | None = None,
 ) -> None:
     """Append the raw key and materialize newly completed compression groups."""
-    from transformers.models.qwen4_moe.modeling_qwen4_moe import apply_rotary_pos_emb
-
     layer = cache.layers[indexer.layer_idx]
     cos, sin = position_embeddings
     if key is None:
@@ -180,14 +178,21 @@ def maintain_index_history(
     slot = (length - 1) % indexer.compress_ratio
     tail[:, slot:slot + 1].copy_(current)
     if slot + 1 == indexer.compress_ratio:
-        keys, cos_group, sin_group = tail.split((indexer.index_head_dim, cos.shape[-1], sin.shape[-1]), dim=-1)
-        pooled = indexer.k_layernorm(keys.float().mean(dim=1, keepdim=True).to(key.dtype))
-        pooled = apply_rotary_pos_emb(
-            pooled.unsqueeze(2), cos=cos_group[:, :1], sin=sin_group[:, :1], unsqueeze_dim=2,
-        ).squeeze(2)
+        pooled = pool_index_group(indexer, tail, cos.shape[-1])
         cache.update_compressed_states(
             pooled, indexer.layer_idx, mask, 1, group_size=indexer.compress_ratio, tail=torch.zeros_like(tail),
         )
+
+
+def pool_index_group(indexer: nn.Module, tail: torch.Tensor, rotary_width: int) -> torch.Tensor:
+    from transformers.models.qwen4_moe.modeling_qwen4_moe import apply_rotary_pos_emb
+
+    keys, cos_group, sin_group = tail.split((indexer.index_head_dim, rotary_width, rotary_width), dim=-1)
+    pooled = indexer.k_layernorm(keys.float().mean(dim=1, keepdim=True).to(tail.dtype))
+    pooled = apply_rotary_pos_emb(
+        pooled.unsqueeze(2), cos=cos_group[:, :1], sin=sin_group[:, :1], unsqueeze_dim=2,
+    ).squeeze(2)
+    return pooled
 
 
 class QSAIndexWorkspace:
@@ -341,7 +346,6 @@ class SingleTokenQSA(nn.Module):
         **kwargs: Any,
     ) -> tuple[torch.Tensor, torch.Tensor | None]:
         from transformers.cache_utils import DynamicCompressedLayer
-        from transformers.models.qwen4_moe.modeling_qwen4_moe import apply_rotary_pos_emb
 
         layer = self.reference
         length = hidden_states.shape[1]
@@ -359,22 +363,10 @@ class SingleTokenQSA(nn.Module):
                     or (not prefill and (not cached.is_initialized or "indexer" not in cached.compression_tails))):
                 return layer(hidden_states, position_embeddings, attention_mask=attention_mask, cache=cache, **kwargs)
 
-        shape = (1, length, -1, layer.head_dim)
-        if (self.shared_q8 and self.joined_kv is not None and self.joined_kv.integer_activations
-                and layer.q_proj.integer_activations and hidden_states.shape == (1, 1, 2048)):
-            from .qwen4_q8 import qsa_qkv_from_shared_quantization
+        from transformers.models.qwen4_moe.modeling_qwen4_moe import apply_rotary_pos_emb
 
-            q, k, v = qsa_qkv_from_shared_quantization(hidden_states, layer.q_proj, self.joined_kv)
-            q, gate = q.reshape(1, length, -1, 2 * layer.head_dim).chunk(2, dim=-1)
-            q = layer.q_norm(q).transpose(1, 2)
-            k = layer.k_norm(k.view(shape)).transpose(1, 2)
-            v = v.view(shape).transpose(1, 2)
-        else:
-            q, gate = layer.q_proj(hidden_states).reshape(1, length, -1, 2 * layer.head_dim).chunk(2, dim=-1)
-            q = layer.q_norm(q).transpose(1, 2)
-            k = layer.k_norm(layer.k_proj(hidden_states).view(shape)).transpose(1, 2)
-            v = layer.v_proj(hidden_states).view(shape).transpose(1, 2)
-        q, k = apply_rotary_pos_emb(q, k, *position_embeddings)
+        q, k, v, gate = self.project(hidden_states)
+        q, k = apply_rotary_pos_emb(layer.q_norm(q).transpose(1, 2), layer.k_norm(k).transpose(1, 2), *position_embeddings)
         if qsa_workspace is not None:
             keys, values, position = qsa_workspace
             keys.index_copy_(2, position, k)
@@ -407,3 +399,19 @@ class SingleTokenQSA(nn.Module):
             )
         output = indexed_attention(q, k, v, selection, layer.scaling)
         return layer.o_proj(output.flatten(2) * gate.reshape(1, 1, -1).sigmoid()), None
+
+    def project(
+        self, hidden_states: torch.Tensor,
+    ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
+        layer = self.reference
+        length = hidden_states.shape[1]
+        shape = (1, length, -1, layer.head_dim)
+        if (self.shared_q8 and self.joined_kv is not None and self.joined_kv.integer_activations
+                and layer.q_proj.integer_activations and hidden_states.shape == (1, 1, 2048)):
+            from .qwen4_q8 import qsa_qkv_from_shared_quantization
+
+            q, k, v = qsa_qkv_from_shared_quantization(hidden_states, layer.q_proj, self.joined_kv)
+        else:
+            q, k, v = layer.q_proj(hidden_states), layer.k_proj(hidden_states), layer.v_proj(hidden_states)
+        q, gate = q.reshape(1, length, -1, 2 * layer.head_dim).chunk(2, dim=-1)
+        return q, k.view(shape), v.view(shape).transpose(1, 2), gate

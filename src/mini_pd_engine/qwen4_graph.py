@@ -9,6 +9,7 @@ from torch import nn
 
 if TYPE_CHECKING:
     from .qwen4 import PackedExpertCache
+    from .qwen4_sparse_graph import SparseQSAGraph
     from .qwen4_qsa import QSAIndexWorkspace, ReservedQSAKV
 
 
@@ -45,13 +46,13 @@ class DecodeBlockGraph(nn.Module):
         return self.output
 
 
-def recurrent_segments(layers: nn.ModuleList, *, include_qsa: bool = False) -> dict[int, int]:
+def recurrent_segments(layers: nn.ModuleList, *, include_qsa: bool = False, include_ple: bool = False) -> dict[int, int]:
     """Map the beginning of each contiguous recurrent span to its exclusive end."""
     spans = {}
     start = 0
     while start < len(layers):
         stop = start
-        while stop < len(layers) and layers[stop].ple is None and (
+        while stop < len(layers) and (include_ple or layers[stop].ple is None) and (
             include_qsa or hasattr(layers[stop], "linear_attn")
         ):
             stop += 1
@@ -61,8 +62,10 @@ def recurrent_segments(layers: nn.ModuleList, *, include_qsa: bool = False) -> d
     return spans
 
 
-def _state_tensors(layer: Any) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
-    return layer.conv_states[0], layer.recurrent_states[0], layer.cumulative_length_linear
+def _state_tensors(layer: Any) -> tuple[torch.Tensor, ...]:
+    # Also restore the PLE convolution and token history when that layer is captured.
+    conv = tuple(layer.conv_states[i] for i in range(len(layer.conv_states)) if layer.conv_states[i] is not None)
+    return *conv, layer.recurrent_states[0], layer.cumulative_length_linear
 
 
 class RecurrentSegmentGraph:
@@ -141,20 +144,37 @@ class SegmentedDecode:
 
     def __init__(
         self, model: nn.Module, experts: "PackedExpertCache", spans: dict[int, int], *, replay: bool,
-        short: ShortQSAWorkspace | None = None, fused_residuals: bool = False,
+        short: ShortQSAWorkspace | None = None, fused_residuals: bool = False, sparse_capacity: int = 0,
     ) -> None:
         self.model = model
         self.experts = experts
         self.spans = spans
         self.replay = replay
         self.short = short
+        self.sparse_capacity = sparse_capacity
+        self.sparse: dict[int, SparseQSAGraph] = {}
+        self.sparse_position: torch.Tensor | None = None
+        self.sparse_rotary: tuple[torch.Tensor, torch.Tensor] | None = None
+        self.sparse_replays = 0
+        self.ple_staged: dict[int, torch.Tensor] = {}
+        self.ple_layers = tuple(i for i, layer in enumerate(model.model.layers)
+                                if sparse_capacity and layer.ple is not None)
         self.fused_residuals = fused_residuals
         self.graphs: dict[int, RecurrentSegmentGraph] = {}
         self.replays = 0
 
+    def supports_sparse(self, prompt: int, limit: int) -> bool:
+        """The very first Decode step must already have more groups than the budget."""
+        cfg = self.model.model.config
+        ratio = cfg.indexer_compress_ratio
+        return (prompt > 0 and limit > 1 and prompt + limit - 1 <= self.sparse_capacity
+                and (prompt + 1) // ratio > cfg.indexer_budget // ratio)
+
     def begin_request(self, cache: Any) -> None:
         if self.short is not None:
             self.short.begin_request(cache)
+        for index, sparse in self.sparse.items():
+            sparse.seed(cache.layers[index])
         for graph in self.graphs.values():
             graph.bind(cache)
 
@@ -165,7 +185,9 @@ class SegmentedDecode:
             assert self.short.position is not None
             rotary = body.rotary_emb(x, self.short.position.view(1, 1, 1).expand(3, 1, 1))
         for index in range(start, stop):
-            if self.short is not None and index in self.short.kv:
+            if index in self.ple_staged:
+                x = self._layer(index, x, cache, None, ple_staged=self.ple_staged[index])
+            elif self.short is not None and index in self.short.kv:
                 x = self._layer(index, x, cache, rotary, qsa_workspace=self.short.workspace(index))
             else:
                 x = self._layer(index, x, cache, None)
@@ -177,19 +199,25 @@ class SegmentedDecode:
         **kwargs: Any,
     ) -> torch.Tensor:
         layer = self.model.model.layers[index]
-        if not self.fused_residuals or layer.ple is not None:
+        if not self.fused_residuals or (layer.ple is not None and not self.sparse_capacity):
             if layer.ple is not None:
                 kwargs.update(ple_input_ids=ple_input_ids, ple_history=ple_history)
             return layer(x, cache=cache, position_embeddings=rotary, **kwargs)
         from .qwen4_hyper import inject_residual
 
+        if layer.ple is not None:
+            x = x + layer.ple(x, None, cache, ple_staged=kwargs["ple_staged"])
         hidden, residual, weights = layer.attn_hyper_connection(x)
         if hasattr(layer, "linear_attn"):
-            hidden = layer.linear_attn(hidden, cache=cache)
+            hidden = layer.linear_attn(hidden, cache=cache, inplace_state=bool(self.sparse_capacity))
         else:
             hidden, _ = layer.self_attn(hidden, cache=cache, position_embeddings=rotary, **kwargs)
         hidden = inject_residual(hidden, residual, weights)
         hidden, residual, weights = layer.mlp_hyper_connection(hidden)
+        if self.sparse_capacity:
+            from .qwen4_sparse_graph import decode_mlp
+
+            return inject_residual(decode_mlp(layer.mlp, hidden), residual, weights)
         return inject_residual(layer.mlp(hidden), residual, weights)
 
     def step(
@@ -201,7 +229,26 @@ class SegmentedDecode:
 
         body = self.model.model
         x = body.embed_tokens(ids)
-        if self.short is None:
+        if self.sparse_capacity:
+            if not 0 <= position < self.sparse_capacity:
+                raise ValueError("position outside sparse QSA storage")
+            if self.sparse_position is None:
+                self.sparse_position = torch.empty(1, device=ids.device, dtype=torch.long)
+            self.sparse_position.fill_(position)
+            for index in self.ple_layers:
+                embedding = body.layers[index].ple.ple_embedding(ids, cache, ple_history=ple_history)
+                if index in self.ple_staged:
+                    self.ple_staged[index].copy_(embedding)
+                else:
+                    self.ple_staged[index] = embedding
+            rotary = body.rotary_emb(x, self.sparse_position.view(1, 1, 1).expand(3, 1, 1))
+            if self.sparse_rotary is None:
+                self.sparse_rotary = rotary
+            else:
+                for dst, src in zip(self.sparse_rotary, rotary, strict=True):
+                    dst.copy_(src)
+            attention_mask = None
+        elif self.short is None:
             pos = torch.full((3, 1, 1), position, device=ids.device, dtype=torch.long)
             rotary = body.rotary_emb(x, pos)
             attention_mask = create_compression_mask(body.config, x, None, cache=cache)
@@ -218,6 +265,24 @@ class SegmentedDecode:
         index = 0
         while index < len(body.layers):
             stop = self.spans.get(index)
+            if self.sparse_capacity and hasattr(body.layers[index], "self_attn"):
+                if index not in self.sparse:
+                    from .qwen4_sparse_graph import SparseQSAGraph
+
+                    assert self.sparse_position is not None and self.sparse_rotary is not None
+                    hits = self.experts.hits
+                    try:
+                        self.sparse[index] = SparseQSAGraph(
+                            body.layers[index], cache.layers[index], self.sparse_capacity, x,
+                            self.sparse_position, self.sparse_rotary,
+                        )
+                    finally:
+                        self.experts.hits = hits
+                x = self.sparse[index].replay(x, position + 1)
+                self.experts.hits += body.config.num_experts_per_tok
+                self.sparse_replays += 1
+                index += 1
+                continue
             if stop is None:
                 x = self._layer(
                     index, x, cache, rotary, attention_mask=attention_mask,

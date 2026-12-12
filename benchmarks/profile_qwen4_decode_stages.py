@@ -14,6 +14,7 @@ import torch
 from mini_pd_engine import qwen4_gdn, qwen4_int8, qwen4_q4k, qwen4_qsa
 from mini_pd_engine.qwen4 import DiskExperts, HostPLEEmbedding, SingleTokenRouter
 from mini_pd_engine.qwen4_gdn import SingleTokenGatedDeltaNet
+from mini_pd_engine.qwen4_sparse_graph import SparseQSAGraph
 from mini_pd_engine.qwen4_graph import RecurrentSegmentGraph, SegmentedDecode
 
 
@@ -25,6 +26,7 @@ def profile_qsa_decode(
     from transformers.cache_utils import DynamicCompressedLayer, LinearAttentionLayer
     from transformers.models.qwen4_moe.modeling_qwen4_moe import Qwen4MoeTextRMSNormGated
 
+    inside_decode = False
     active = False
     eager = False
     in_gdn = False
@@ -52,7 +54,8 @@ def profile_qsa_decode(
     eager_step = timed(SegmentedDecode.step, "decode_step_eager")
 
     def profile_step(self: SegmentedDecode, ids: torch.Tensor, cache: Any, position: int, **kwargs: Any) -> torch.Tensor:
-        nonlocal active, eager, decode_position
+        nonlocal active, eager, decode_position, inside_decode
+        inside_decode = True
         decode_position = position
         active = position >= first_position
         eager = active and eager_from is not None and position >= eager_from
@@ -64,6 +67,7 @@ def profile_qsa_decode(
             return step(self, ids, cache, position, **kwargs)
         finally:
             self.replay = replay
+            inside_decode = False
             active = False
             eager = False
 
@@ -126,11 +130,19 @@ def profile_qsa_decode(
         in_index = active and index_details
         try:
             indices = select_indices(*args, **kwargs)
-            if selections is not None:
+            if inside_decode and selections is not None:
                 index_outputs.append(indices)
             return indices
         finally:
             in_index = False
+
+    sparse_select = timed(SparseQSAGraph.select, "sparse_rank_and_history")
+
+    def profile_sparse(*args: Any, **kwargs: Any) -> torch.Tensor:
+        indices = sparse_select(*args, **kwargs)
+        if selections is not None:
+            index_outputs.append(indices)
+        return indices
 
     def timed_when(fn: Callable[..., Any], label: str, enabled: Callable[[], bool]) -> Callable[..., Any]:
         measure = timed(fn, label)
@@ -152,6 +164,7 @@ def profile_qsa_decode(
 
     with ExitStack() as scope:
         scope.enter_context(patch.object(SegmentedDecode, "step", profile_step))
+        scope.enter_context(patch.object(SparseQSAGraph, "select", profile_sparse))
         scope.enter_context(patch.object(qwen4_qsa, "select_unpadded_indices", profile_indices))
         if index_details:
             for obj, name, label in (
@@ -187,6 +200,7 @@ def profile_qsa_decode(
             ):
                 scope.enter_context(patch.object(obj, name, timed_when(getattr(obj, name), label, lambda: eager)))
         for obj, name, label in (
+            (SparseQSAGraph, "replay", "sparse_layer"),
             (DynamicCompressedLayer, "update", "kv_concat"),
             (qwen4_qsa.ReservedQSAKV, "append", "kv_append"),
             (qwen4_qsa.SingleTokenQSA, "forward", "qsa"),

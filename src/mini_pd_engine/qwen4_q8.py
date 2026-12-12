@@ -62,7 +62,7 @@ class Q8Projection(nn.Module):
         self.register_buffer("codes", codes, persistent=False)
         self.register_buffer("scales", scales, persistent=False)
 
-    def forward(self, hidden: torch.Tensor) -> torch.Tensor:
+    def forward(self, hidden: torch.Tensor, *, global_cache: bool = False) -> torch.Tensor:
         rows, width = self.codes.shape
         if hidden.ndim == 0 or hidden.shape[-1] != width:
             raise ValueError("Q8 projection input width does not match the weight")
@@ -72,7 +72,8 @@ class Q8Projection(nn.Module):
                 from .qwen4_int8 import integer_q8_projection
 
                 integer_q8_projection(
-                    hidden.contiguous(), self.codes, self.scales, result, group_weight_cache=self.group_weight_cache,
+                    hidden.contiguous(), self.codes, self.scales, result,
+                    group_weight_cache=".cg" if global_cache else self.group_weight_cache,
                 )
                 return result
             tile_rows, tile_cols = 4, min(256, width)

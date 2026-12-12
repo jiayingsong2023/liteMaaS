@@ -844,6 +844,47 @@ Use `--profile-qsa-steps 32 --profile-eager-gdn-steps 8` with `native_flags` abo
 
 [Profiles, projection probes and paired requests](../benchmarks/results/2026-12-12/qwen4-moe-gdn-decode/)
 
+### Qwen4 sparse Decode graphs on gfx1151
+
+The target is a 50% increase in batch-one Decode throughput at 32K with the previous expert row tiles and fused GDN output norm enabled. A 19.02 tok/s historical reference gives a target of 28.53 tok/s, or 35.05 ms per interval. Acceptance uses the median of **paired** throughput changes against a freshly measured control, plus exact free-running output IDs, ordered QSA selections, and expert/cache counters. The benchmarks use Qwen4-35B-A3B Q4_K_M on a Radeon 8060S with rocBLAS.
+
+1. Remove the growing K/V concatenation and capture fixed operations on either side of QSA ranking. Keep the FP32 score matrix at the original length, including the unfinished-group sentinel for Top-k. Seed K/V, the partial group and the completed FP32 groups once per request. The first Decode step must already use sparse attention.
+2. Keep PLE table reads on the host and stage each embedding before replay. Include PLE convolutions in the captured recurrent spans, restore their states on capture and copy fresh state when binding the next request. Use in-place GDN updates on disjoint value columns and the grouped Q8 global cache hint.
+3. Replace the 40 single-output shared expert GEMMs with an ordered FP32 dot product over BF16 weights and inputs packed four per word. Preserve the Torch RMS reduction and reciprocal square root when fusing QSA scaling and rotary operations. Retain BF16 roundings at the intermediate products.
+4. Run alternating A/B trials, then separate instrumented requests to compare every ordered QSA index tensor. Check short, incomplete-tail and varied input cases. Keep the feature opt-in and preserve dynamic Decode outside the supported range.
+
+| Workload | A/B pairs | Control | Sparse graphs | Median paired gain | Control / sparse P95 |
+|---|---:|---:|---:|---:|---:|
+| 32K, 32,256 prompt tokens, 512 output | 3 | 19.10 tok/s | 29.48 tok/s | **54.36%** | 54.28 / 35.25 ms |
+| 4K, 3,583 varied prompt tokens, 512 output | 2 | 22.97 tok/s | 30.06 tok/s | 30.90% | 45.05 / 34.69 ms |
+| 32K, 32,253 varied prompt tokens, 512 output | 1 | 19.40 tok/s | 29.68 tok/s | 52.99% | 53.49 / 35.12 ms |
+
+The 32K paired gains were 53.05%, 54.36% and 55.16% on AC power. Every timed trial and separate profiling request reproduced its workload's 512 greedy output IDs. Each workload compared 5,110 ordered QSA selections per arm. The varied 32K run generated 220 distinct token IDs. Packed weight bytes read and expert cache hit and miss counters also agreed.
+
+In the separate 24-step profile, the baseline spent a median 6.87 ms per step concatenating K/V. The sparse path used fixed buffers and performed zero growing K/V concatenations during Decode. Its variable-length ranking and index history update took 1.52 ms per step. The complete profiled Decode step fell from 52.88 to 34.43 ms. Before fusing the shared-expert Sigmoid, multiply and add, the earlier 32K candidate gave a 49.71% median paired gain.
+
+In the fresh-Prefill boundary check, a 4,097-token varied prompt left one token in the final 2,048-token Prefill chunk. Both arms matched 64 greedy outputs and all 630 Decode selections. The native CLI also matched all eight outputs and phase counters at the 2,051-token pruning boundary, with 70 sparse layer replays. The locked test suite passed 236 tests with four overlay-dependent skips. With the Transformers 5.27.0 overlay, all 73 Qwen4 and QSA tests passed.
+
+A separate 40-layer projection probe reduced shared gate time from 4.61 to 0.54–0.56 ms. The ordered gate matched 8,192 BF16 outputs from rocBLAS. Fusing the activation and add matched 16,777,216 BF16 outputs from Torch. The compiled gate, add, and rotary kernels used 2, 10, and 23–43 vector registers per thread, respectively, with zero spills.
+
+Each benchmark arm warms its own Decode graphs. Timed trials alternate the starting arm. From the 512 generated tokens, the 511 intervals after the first token contribute to throughput and P95 latency. With `--reuse-prefill`, both arms clone the same already computed Prefill cache before each Decode trial. The clone finishes before the measured intervals. Use a run with fresh Prefill to measure time to first token.
+
+The 32K sparse graphs retain 640 MiB of BF16 K/V and 40 MiB of FP32 completed groups before accounting for graph scratch and allocator overhead. Buffers are reseeded from Prefill at the start of each request. The runner uses one stream and handles one request at a time. Shared-process memory samples include both arms and, with Prefill reuse, the seed cache.
+
+To reproduce the main benchmark, start with `native_flags` from the [GDN profiling command](#qwen4-gdn-q8-decode-profiling-and-weight-reads) and keep the overlay in `PYTHONPATH`.
+
+```bash
+uv run --locked --offline python benchmarks/run_qwen4_decode.py "${native_flags[@]}" \
+  --tune-expert-rows --fuse-gdn-output-norm --indexed-qsa-prefill \
+  --prompt-tokens 32256 --context-tokens 32768 --rounds 3 \
+  --compare-sparse-qsa-graph --reuse-prefill --profile-qsa-steps 24 \
+  --output /tmp/qwen4-sparse-32768.json
+```
+
+For the 4K varied prompt, use `--prompt-tokens 3583 --context-tokens 4096 --prompt-seed 113 --rounds 2` and omit `--indexed-qsa-prefill`. For the varied 32K check, use `--prompt-tokens 32253 --context-tokens 32768 --prompt-seed 113 --rounds 1`. The comparison exits with an error on any output ID, ordered index, or phase-counter disagreement.
+
+[Raw Decode trials and checks](../benchmarks/results/2026-12-13/qwen4-sparse-graph/)
+
 ### Qwen4 bitwise Q8 Prefill materialization
 
 The fused kernel reads the existing Q8_0 codes and FP16 scales, multiplies in FP32, and stores each result in BF16. The Prefill path keeps the existing output-row partitions and runs the same `F.linear` calls. The single-token Q8 path keeps its existing dispatch. The new option also works with the reference GDN and attention implementations.
