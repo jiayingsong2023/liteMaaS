@@ -590,6 +590,25 @@ PYTHONPATH="$QWEN4_HF_OVERLAY" uv run --locked --offline python benchmarks/run_q
 
 [Raw ordered trials and output IDs](../benchmarks/results/2026-12-12/qwen4-gdn-prefill-ab/)
 
+#### Warm 32K Prefill stage profile
+
+The profiler used the same Radeon 8060S, Q4_K_M weights, prompt and options as the repeated 32K paired-update run. One full warmup preceded the uninstrumented control and the instrumented request. TTFT was 80.465 s for the control and 81.526 s with instrumentation. All three requests matched the 24 output IDs from the Transformers GDN reference in the repeated comparison.
+
+| Stage | Cumulative stream time | Breakdown |
+|---|---:|---|
+| GDN layers | 36.114 s | Chunk core 27.637 s, input projections 3.143 s, convolution 2.999 s, norm and output projection 2.276 s |
+| MoE blocks | 19.114 s | Routed experts 18.120 s, including 1.825 s of weight unpacking |
+| Sparse attention (QSA) | 17.136 s | Indexed attention 11.147 s, indexer 4.178 s |
+
+GPU events enclose each stage on the stream and can include idle time between launches. The breakdowns are nested within the parent rows. Inside the GDN core, triangular solves took 1.794 s, input packing 0.594 s, and pairwise mask generation 0.023 s. The other 25.226 s include normalization, decay preparation, matrix products, the recurrent scan and output materialization. The scan and its preparation are the next profiling target. The earlier paired-read GEMM variants failed token parity, so a launch or elementwise optimization should preserve the existing read GEMMs and verify layer output and recurrent state before the model-level token comparison.
+
+```bash
+PYTHONPATH="$QWEN4_HF_OVERLAY" uv run --locked --offline python benchmarks/profile_qwen4_prefill.py \
+  --model "$QWEN4_GGUF_FIRST_SHARD" --config "$QWEN4_CONFIG" --output /tmp/qwen4-prefill-profile.json
+```
+
+[Per-chunk stream timings and generated IDs](../benchmarks/results/2026-12-12/qwen4-gdn-prefill-ab/profile-32768.json)
+
 ### Qwen4 bitwise Q8 Prefill materialization
 
 The fused kernel reads the existing Q8_0 codes and FP16 scales, multiplies in FP32, and stores each result in BF16. The Prefill path keeps the existing output-row partitions and runs the same `F.linear` calls. The single-token Q8 path keeps its existing dispatch. The new option also works with the reference GDN and attention implementations.
