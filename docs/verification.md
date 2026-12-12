@@ -550,7 +550,7 @@ The earlier `fused_gdn_prefill` measurements above used a kernel that changed GD
 
 The packed inputs were bitwise equal to the reference tensors at a non-aligned 65/128 boundary. Layer-level output and both cache states were bitwise equal across 129, 65, 64 and one-token continuation calls.
 
-The `paired-updates` scan mode combines the local output matrix and transposed key matrix into one batched row set, runs one matrix multiplication, then splits the result for output and state correction. It retains the reference read matmuls and triangular solves. The paired read-matmul variant changed the 4K generated sequence, so that variant was rejected and removed. With `paired-updates`, every one of the 24 generated IDs matched the reference on the fixed real-model 4K and 32K prompts.
+The `paired-updates` scan mode combines the local output matrix and transposed key matrix into one batched row set, runs one matrix multiplication, then splits the result for output and state correction. It retains the reference read matmuls and triangular solves. Both the original and transposed paired-read GEMMs changed the 4K generated sequence (the first token changed from 17317 to 100), so those variants were rejected and removed. The transposed attempt measured 10.185 s TTFT versus 11.285 s for the reference in one sample, but its token mismatch makes that speed unusable. With `paired-updates`, every one of the 24 generated IDs matched the reference on the fixed real-model 4K and 32K prompts.
 
 | Context | Reference | Exact input pack | Paired updates | Paired-update token IDs |
 |---|---:|---:|---:|---|
