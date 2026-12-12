@@ -340,6 +340,8 @@ On gfx1151, add `--packed-expert-prefill --indexed-qsa-prefill` to the native ru
 
 The experimental `--fused-gdn-prefill` option fuses Q/K head expansion, FP32 layout conversion and padding in one kernel. Add `--gdn-prefill-scan paired-updates` to combine the local output and recurrent state update matmuls. On the tested Radeon 8060S, paired updates reduced time to first token by about 2% compared with the fused path's reference scan and matched every output ID on the fixed 4K and 32K prompts. Both options are opt-in. [Repeated GDN Prefill measurements](docs/verification.md#repeated-gdn-prefill-comparison)
 
+On ROCm, use `--fused-gdn-decode --fused-gdn-prefill --gdn-prefill-scan paired-updates-graph` to replay the paired-update scan for eligible 2,048-token padded chunks. The model shares the capture across layers on one stream. [Scan replay measurements](docs/verification.md#gdn-prefill-scan-replay)
+
 Use `--fused-q8-prefill-dequant` with Q8 projections to materialize the same BF16 weights in one kernel per row tile. It preserves the projection's existing GEMM sizes and works with the reference GDN and QSA Prefill paths. [Q8 Prefill parity measurements](docs/verification.md#qwen4-bitwise-q8-prefill-materialization)
 
 ## Verify

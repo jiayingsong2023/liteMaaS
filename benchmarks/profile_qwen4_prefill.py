@@ -93,6 +93,7 @@ def main() -> None:
             patches.enter_context(patch.object(root, "forward", profile_forward))
             wrap(hf, "causal_conv1d_forward", "gdn_conv")
             wrap(gdn, "packed_reference_prefill", "gdn_core")
+            wrap(gdn, "scan_prefill_chunks", "gdn_scan")
             wrap(gdn, "pack_reference_inputs", "gdn_pack")
             wrap(gdn, "pairwise_decay_masked", "gdn_pairwise_mask")
             wrap(torch.linalg, "solve_triangular", "gdn_triangular")

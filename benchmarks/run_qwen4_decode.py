@@ -83,7 +83,7 @@ def main() -> None:
     parser.add_argument("--fused-gdn-decode", action="store_true")
     parser.add_argument("--fused-gdn-prefill", action="store_true")
     parser.add_argument(
-        "--gdn-prefill-scan", choices=("reference", "paired-updates"),
+        "--gdn-prefill-scan", choices=("reference", "paired-updates", "paired-updates-graph"),
         default="reference",
     )
     parser.add_argument("--fused-q8-prefill-dequant", action="store_true")

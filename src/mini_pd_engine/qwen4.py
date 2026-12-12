@@ -31,7 +31,7 @@ QSAMode = Literal["indexed", "indexed-q8"]
 ResidentRouting = Literal["cpu", "gpu"]
 SegmentMode = Literal["eager", "graph"]
 ExpertActivation = Literal["bf16", "gate-up", "all"]
-GDNScanMode = Literal["reference", "paired-updates"]
+GDNScanMode = Literal["reference", "paired-updates", "paired-updates-graph"]
 
 
 class GGUFWeights:
@@ -430,6 +430,8 @@ def load_reference(
         raise ValueError("fused GDN Prefill requires fused GDN")
     if gdn_prefill_scan != "reference" and not fused_gdn_prefill:
         raise ValueError("experimental GDN scan modes require fused GDN Prefill")
+    if gdn_prefill_scan == "paired-updates-graph" and not torch.version.hip:
+        raise ValueError("GDN Prefill scan graph requires ROCm")
     if direct_qsa_index and qsa_decode is None:
         raise ValueError("direct QSA index requires indexed QSA Decode")
     if indexed_qsa_prefill and (qsa_decode is None or not torch.version.hip or device.type != "cuda"
@@ -525,12 +527,15 @@ def load_reference(
         )
     if fused_gdn:
         from .qwen4_gdn import SingleTokenGatedDeltaNet
+        from .qwen4_gdn_prefill import PairedPrefillScanGraph
 
+        prefill_scan_graph = PairedPrefillScanGraph() if gdn_prefill_scan == "paired-updates-graph" else None
         for layer in model.model.layers:
             if hasattr(layer, "linear_attn"):
                 layer.linear_attn = SingleTokenGatedDeltaNet(
                     layer.linear_attn, fused_convolution=fused_gdn_conv, join_projections=joined_quantized_projections,
                     fused_prefill=fused_gdn_prefill, prefill_scan_mode=gdn_prefill_scan,
+                    prefill_scan_graph=prefill_scan_graph,
                 )
     if qsa_decode:
         from .qwen4_qsa import SingleTokenQSA
@@ -734,7 +739,9 @@ def main() -> int:
     parser.add_argument("--q8-projections", choices=("gdn", "head", "all"))
     parser.add_argument("--fused-gdn-decode", action="store_true")
     parser.add_argument("--fused-gdn-prefill", action="store_true")
-    parser.add_argument("--gdn-prefill-scan", choices=("reference", "paired-updates"), default="reference")
+    parser.add_argument(
+        "--gdn-prefill-scan", choices=("reference", "paired-updates", "paired-updates-graph"), default="reference",
+    )
     parser.add_argument("--fused-q8-prefill-dequant", action="store_true")
     parser.add_argument("--qsa-decode", choices=("indexed", "indexed-q8"))
     parser.add_argument("--resident-expert-routing", choices=("cpu", "gpu"))

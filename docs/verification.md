@@ -600,7 +600,7 @@ The profiler used the same Radeon 8060S, Q4_K_M weights, prompt and options as t
 | MoE blocks | 19.114 s | Routed experts 18.120 s, including 1.825 s of weight unpacking |
 | Sparse attention (QSA) | 17.136 s | Indexed attention 11.147 s, indexer 4.178 s |
 
-GPU events enclose each stage on the stream and can include idle time between launches. The breakdowns are nested within the parent rows. Inside the GDN core, triangular solves took 1.794 s, input packing 0.594 s, and pairwise mask generation 0.023 s. The other 25.226 s include normalization, decay preparation, matrix products, the recurrent scan and output materialization. The scan and its preparation are the next profiling target. The earlier paired-read GEMM variants failed token parity, so a launch or elementwise optimization should preserve the existing read GEMMs and verify layer output and recurrent state before the model-level token comparison.
+GPU events enclose each stage on the stream and can include idle time between launches. The breakdowns are nested within the parent rows. Inside the GDN core, triangular solves took 1.794 s, input packing 0.594 s, and pairwise mask generation 0.023 s. The other 25.226 s include normalization, decay preparation, matrix products, the recurrent scan and output materialization.
 
 ```bash
 PYTHONPATH="$QWEN4_HF_OVERLAY" uv run --locked --offline python benchmarks/profile_qwen4_prefill.py \
@@ -608,6 +608,31 @@ PYTHONPATH="$QWEN4_HF_OVERLAY" uv run --locked --offline python benchmarks/profi
 ```
 
 [Per-chunk stream timings and generated IDs](../benchmarks/results/2026-12-12/qwen4-gdn-prefill-ab/profile-32768.json)
+
+#### GDN Prefill scan replay
+
+An additional warmed 32K profile measured 21.394 s inside the recurrent scan, out of 27.184 s in the GDN core. The scan span includes GPU execution and time between launches. A pointwise fusion preserved the tested bits but split the 4K timing comparisons three to three, with median TTFT of 11.259 s for paired updates and 11.262 s with the fusion.
+
+A 2,048-token synthetic scan probe with 32 heads and width 128 measured median device times of 34.088 ms for eager paired updates, 34.070 ms for the pointwise fusion, and 10.474 ms for graph replay including staging and output copies. The probe rotated order across 15 measured iterations, with bitwise equality on the checked FP32 outputs and final state.
+
+The opt-in `--gdn-prefill-scan paired-updates-graph` option captures the existing paired-update scan on ROCm. It shares one capture across GDN layers with the same padded shape and layout on the capture's calling stream. Inputs are copied with their original strides, and the output and final state have request-owned storage. Other shapes or streams use the eager scan. The capture stays resident in the model after warmup.
+
+| Context | Matched blocks | Eager median TTFT | Graph median TTFT | Paired TTFT reduction |
+|---|---:|---:|---:|---:|
+| 4K | 6 | 10.377 s | 8.272 s | 20.19% (14.89–22.35%) |
+| 32K | 3 | 79.930 s | 66.467 s | 17.23% (16.84–17.99%) |
+
+Graph replay was faster in all nine blocks and saved a paired median of 2.094 s at 4K and 13.893 s at 32K. All 18 measured requests and four warmups matched the historical Transformers GDN reference's 24 IDs on the fixed prompts. Graph requests replayed 60 scans at 4K and 480 at 32K. Decode medians were 19.96 → 20.09 tok/s at 4K and 19.75 → 19.69 tok/s at 32K.
+
+After capture, the Torch allocator reported 257 MiB more live allocations than before the graph warmup. This is a process allocator measurement. Both timed arms share the graph pool because they run on one loaded model.
+
+```bash
+PYTHONPATH="$QWEN4_HF_OVERLAY" uv run --locked --offline python benchmarks/run_qwen4_gdn_prefill_ab.py \
+  --model "$QWEN4_GGUF_FIRST_SHARD" --config "$QWEN4_CONFIG" \
+  --context 32768 --blocks 3 --compare-graph --output /tmp/qwen4-gdn-scan-32768.json
+```
+
+[Raw scan profiles and paired requests](../benchmarks/results/2026-12-12/qwen4-gdn-scan/)
 
 ### Qwen4 bitwise Q8 Prefill materialization
 

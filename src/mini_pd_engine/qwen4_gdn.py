@@ -1,12 +1,17 @@
 """Gated DeltaNet execution for cached batch-one inference."""
 
-from typing import Any
+from __future__ import annotations
+
+from typing import TYPE_CHECKING, Any
 
 import torch
 from torch import nn
 from torch.nn import functional as F
 import triton
 from triton import language as tl
+
+if TYPE_CHECKING:
+    from .qwen4_gdn_prefill import PairedPrefillScanGraph
 
 
 @triton.jit
@@ -104,12 +109,14 @@ class SingleTokenGatedDeltaNet(nn.Module):
     def __init__(
         self, reference: nn.Module, *, fused_convolution: bool = False, join_projections: bool = False,
         fused_prefill: bool = False, prefill_scan_mode: str = "reference",
+        prefill_scan_graph: PairedPrefillScanGraph | None = None,
     ) -> None:
         super().__init__()
         self.reference = reference
         self.fused_convolution = fused_convolution
         self.fused_prefill = fused_prefill
         self.prefill_scan_mode = prefill_scan_mode
+        self.prefill_scan_graph = prefill_scan_graph
         self.joined = None
         if join_projections:
             from .qwen4_q8 import Q8Projection, join_projections as join_q8
@@ -187,7 +194,7 @@ class SingleTokenGatedDeltaNet(nn.Module):
             (layer.key_dim, layer.key_dim, layer.value_dim), dim=-1,
         ))
         attended, fresh = packed_reference_prefill(
-            q, k, v, g, beta, state, scan_mode=self.prefill_scan_mode,
+            q, k, v, g, beta, state, scan_mode=self.prefill_scan_mode, scan_graph=self.prefill_scan_graph,
         )
         cache.update_recurrent_state(fresh, layer.layer_idx)
         normalized = layer.norm(attended.reshape(-1, 128), z.reshape(-1, 128))

@@ -398,10 +398,44 @@ def test_gdn_prefill_retains_state_across_chunks_and_decode() -> None:
         hidden = torch.randn((1, length, 128), device="cuda", dtype=torch.bfloat16)
         expected = reference(hidden, cache=control_cache)
         result = optimized(hidden, cache=actual_cache)
-        assert torch.equal(result, expected)
-        assert torch.equal(actual_cache.get_conv_state(0), control_cache.get_conv_state(0))
-        assert torch.equal(actual_cache.get_recurrent_state(0), control_cache.get_recurrent_state(0))
+        assert torch.equal(result.contiguous().view(torch.int16), expected.contiguous().view(torch.int16))
+        assert torch.equal(
+            actual_cache.get_conv_state(0).contiguous().view(torch.int16),
+            control_cache.get_conv_state(0).contiguous().view(torch.int16),
+        )
+        assert torch.equal(
+            actual_cache.get_recurrent_state(0).contiguous().view(torch.int32),
+            control_cache.get_recurrent_state(0).contiguous().view(torch.int32),
+        )
         assert actual_cache.get_seq_length(0) == control_cache.get_seq_length(0)
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="Triton requires a GPU")
+def test_gdn_prefill_scan_graph_preserves_state_and_falls_back_for_short_inputs() -> None:
+    if not torch.version.hip:
+        pytest.skip("requires ROCm graph capture")
+    from mini_pd_engine.qwen4_gdn_prefill import PairedPrefillScanGraph, packed_reference_prefill
+
+    torch.manual_seed(891)
+    graph = PairedPrefillScanGraph()
+    outputs = []
+    with torch.inference_mode():
+        for length in (2048, 2024, 65):
+            q = torch.randn((1, length, 2, 128), device="cuda", dtype=torch.bfloat16)
+            k = torch.randn_like(q)
+            v = torch.randn((1, length, 4, 128), device="cuda", dtype=torch.bfloat16)
+            decay = -torch.rand((1, length, 4), device="cuda")
+            beta = torch.rand(decay.shape, device="cuda", dtype=torch.bfloat16)
+            initial = outputs[-1][0][1] if outputs else None
+            expected = packed_reference_prefill(q, k, v, decay, beta, initial, scan_mode="paired-updates")
+            actual = packed_reference_prefill(
+                q, k, v, decay, beta, initial, scan_mode="paired-updates-graph", scan_graph=graph,
+            )
+            outputs.append((actual, expected))
+    assert graph.replays == 2
+    for actual, expected in outputs:
+        for got, want in zip(actual, expected):
+            assert torch.equal(got.contiguous().view(torch.uint8), want.contiguous().view(torch.uint8))
 
 
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="Triton requires a GPU")
