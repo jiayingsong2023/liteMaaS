@@ -158,33 +158,56 @@ class SingleTokenGatedDeltaNet(nn.Module):
         self, hidden_states: torch.Tensor, cache: Any = None, attention_mask: torch.Tensor | None = None,
         *, inplace_state: bool = False, **kwargs: Any,
     ) -> torch.Tensor:
-        from transformers.models.qwen4_moe.modeling_qwen4_moe import (
-            apply_mask_to_padding_states,
-            causal_conv1d_forward,
-        )
+        from transformers.models.qwen4_moe.modeling_qwen4_moe import apply_mask_to_padding_states
 
         layer = self.reference
         batch, length = hidden_states.shape[:2]
+        verify = inplace_state and length > 1
         if (self.training or torch.is_grad_enabled() or cache is None or batch != 1 or length < 1
                 or hidden_states.dtype != torch.bfloat16 or not hidden_states.is_cuda
                 or layer.head_k_dim != 128 or layer.head_v_dim != 128
                 or kwargs.get("cu_seq_lens_q") is not None
-                or (length > 1 and (not self.fused_prefill or attention_mask is not None))):
+                or (length > 1 and not verify and (not self.fused_prefill or attention_mask is not None))):
             return layer(hidden_states, cache=cache, attention_mask=attention_mask, **kwargs)
         state = cache.get_recurrent_state(layer.layer_idx, state_idx=0)
+        if verify and (state is None or not state.is_contiguous() or self.joined is None):
+            raise ValueError("verification requires contiguous in-place GDN state and joint Q8 projections")
         if (cache.is_recording_past(layer.layer_idx) or (state is not None and state.dtype != torch.float32)
                 or (length == 1 and state is None)):
             return layer(hidden_states, cache=cache, attention_mask=attention_mask, **kwargs)
-        if length > 1:
+        if length > 1 and not verify:
             return self._prefill(hidden_states, cache, state, **kwargs)
 
         x = apply_mask_to_padding_states(hidden_states, attention_mask)
         if self.joined is None:
             mixed, z = layer.in_proj_qkv(x), layer.in_proj_z(x)
         else:
-            mixed, z = self.joined(x, global_cache=inplace_state).split(
+            mixed, z = self.joined(x, global_cache=inplace_state, verify=verify).split(
                 (2 * layer.key_dim + layer.value_dim, layer.value_dim), dim=-1,
             )
+        # Project independent rows together. Conv and recurrence must see each
+        # preceding token's rounded outputs in order, including the PLE layer.
+        if verify:
+            normalized = torch.cat([
+                self._advance(row, qkv, gate, cache, state, True)
+                for row, qkv, gate in zip(x.split(1, 1), mixed.split(1, 1), z.split(1, 1), strict=True)
+            ], dim=1)
+            return layer.out_proj(normalized, global_cache=True, verify=True)
+        normalized = self._advance(x, mixed, z, cache, state, inplace_state, **kwargs)
+        if inplace_state:
+            from .qwen4_q8 import Q8Projection
+
+            if isinstance(layer.out_proj, Q8Projection):
+                return layer.out_proj(normalized, global_cache=True)
+        return layer.out_proj(normalized)
+
+    def _advance(
+        self, x: torch.Tensor, mixed: torch.Tensor, z: torch.Tensor, cache: Any,
+        state: torch.Tensor, inplace_state: bool, **kwargs: Any,
+    ) -> torch.Tensor:
+        from transformers.models.qwen4_moe.modeling_qwen4_moe import causal_conv1d_forward
+
+        layer = self.reference
         mixed = mixed.transpose(1, 2)
         width = x.shape[-1]
         if self.joined is not None and x.is_contiguous() and (width & (width - 1)) == 0:
@@ -215,12 +238,7 @@ class SingleTokenGatedDeltaNet(nn.Module):
             )
         else:
             normalized = norm(attended, z)
-        if inplace_state:
-            from .qwen4_q8 import Q8Projection
-
-            if isinstance(layer.out_proj, Q8Projection):
-                return layer.out_proj(normalized.reshape(1, 1, -1), global_cache=True)
-        return layer.out_proj(normalized.reshape(1, 1, -1))
+        return normalized.reshape(1, 1, -1)
 
     def _prefill(
         self, hidden: torch.Tensor, cache: Any, state: torch.Tensor | None, **kwargs: Any,

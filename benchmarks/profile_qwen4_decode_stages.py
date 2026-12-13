@@ -33,6 +33,7 @@ def profile_qsa_decode(
     in_index = False
     expert_projection: str | None = None
     index_outputs: list[torch.Tensor] = []
+    sparse_outputs: dict[tuple[int, int], torch.Tensor] = {}
     decode_position = first_position
     events: list[tuple[str, int, torch.cuda.Event, torch.cuda.Event]] = []
     result: dict[str, dict[str, int | float]] = {}
@@ -141,7 +142,7 @@ def profile_qsa_decode(
     def profile_sparse(*args: Any, **kwargs: Any) -> torch.Tensor:
         indices = sparse_select(*args, **kwargs)
         if selections is not None:
-            index_outputs.append(indices)
+            sparse_outputs[args[1], args[0].indexer.layer_idx] = indices
         return indices
 
     def timed_when(fn: Callable[..., Any], label: str, enabled: Callable[[], bool]) -> Callable[..., Any]:
@@ -226,5 +227,7 @@ def profile_qsa_decode(
         for label, values in samples.items()
     })
     if selections is not None:
+        # Block replay visits layers first. A retry overwrites rejected rows.
+        index_outputs.extend(sparse_outputs[key] for key in sorted(sparse_outputs))
         raw = torch.cat(index_outputs).cpu().numpy().tobytes() if index_outputs else b""
         selections.update(calls=len(index_outputs), sha256=sha256(raw).hexdigest())

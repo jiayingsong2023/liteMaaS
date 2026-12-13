@@ -66,10 +66,18 @@ def add_shared(routed: torch.Tensor, shared: torch.Tensor, gate: torch.Tensor) -
 
 def decode_mlp(mlp: nn.Module, hidden: torch.Tensor) -> torch.Tensor:
     """Use the ordered gate only within the optimized Decode graphs."""
-    x = hidden.view(1, -1)
-    shared = mlp.shared_expert(x)
-    _, scores, routes = mlp.gate(x)
-    routed = mlp.experts(x, routes, scores)
+    x = hidden.view(-1, hidden.shape[-1])
+    if x.shape[0] == 1:
+        shared = mlp.shared_expert(x)
+        _, scores, routes = mlp.gate(x)
+        routed = mlp.experts(x, routes, scores)
+    else:
+        shared = mlp.shared_expert(x, verify=True)
+        parts = []
+        for row in x.split(1):
+            _, scores, routes = mlp.gate(row)
+            parts.append(mlp.experts(row, routes, scores))
+        routed = torch.cat(parts)
     gate = shared_gate(x, mlp.shared_expert_gate.weight)
     return add_shared(routed, shared, gate).view_as(hidden)
 
@@ -116,8 +124,9 @@ class SparseQSAGraph:
 
     def __init__(
         self, layer: nn.Module, cached: Any, capacity: int, x: torch.Tensor, position: torch.Tensor,
-        rotary: tuple[torch.Tensor, torch.Tensor],
+        rotary: tuple[torch.Tensor, torch.Tensor], *, source: "SparseQSAGraph | None" = None,
     ) -> None:
+        self.tokens = position.numel()
         self.layer = layer
         self.indexer = layer.self_attn.reference.indexer
         self.ratio = self.indexer.compress_ratio
@@ -129,11 +138,14 @@ class SparseQSAGraph:
         # Fixed buffers retain addresses across requests. Only visible rows are read.
         # K/V [1, heads, capacity, dim], tail [1, ratio, key | cos | sin].
         keys = cached.keys
-        self.k = keys.new_empty((1, keys.shape[1], capacity, keys.shape[3]))
-        self.v = torch.empty_like(self.k)
-        self.tail = torch.empty_like(cached.compression_tails["indexer"])
-        self.pooled = keys.new_empty((1, capacity // self.ratio, self.dim), dtype=torch.float32)
-        self.indices = keys.new_full((1, 1, self.budget + self.ratio - 1), -1, dtype=torch.int32)
+        if source is None:
+            self.k = keys.new_empty((1, keys.shape[1], capacity, keys.shape[3]))
+            self.v = torch.empty_like(self.k)
+            self.tail = torch.empty_like(cached.compression_tails["indexer"])
+            self.pooled = keys.new_empty((1, capacity // self.ratio, self.dim), dtype=torch.float32)
+        else:
+            self.k, self.v, self.tail, self.pooled = source.k, source.v, source.tail, source.pooled
+        self.indices = keys.new_full((1, self.tokens, self.budget + self.ratio - 1), -1, dtype=torch.int32)
         self.front = torch.cuda.CUDAGraph()
         self.back = torch.cuda.CUDAGraph()
         current = torch.cuda.current_stream(x.device)
@@ -149,7 +161,8 @@ class SparseQSAGraph:
         with torch.cuda.graph(self.back, stream=stream):
             self.output = self._finish()
         current.wait_stream(stream)
-        self.seed(cached)
+        if source is None:
+            self.seed(cached)
 
     def seed(self, cached: Any) -> None:
         length = cached.keys.shape[2]
@@ -160,41 +173,61 @@ class SparseQSAGraph:
         self.pooled[:, :count].copy_(cached.compressed_states["indexer"][:, :count])
 
     def _prepare(self) -> None:
-        hidden, _, self.inject = self.layer.attn_hyper_connection(self.x)
+        verify = self.tokens > 1
+        mix = self.layer.attn_hyper_connection
+        hidden, _, self.inject = mix(self.x, verify=True) if verify else mix(self.x)
         attention = self.layer.self_attn.reference
-        q, k, v, self.gate = self.layer.self_attn.project(hidden)
-        self.q = normalize_rotate(q, attention.q_norm, self.rotary).transpose(1, 2)
-        k = normalize_rotate(k, attention.k_norm, self.rotary).transpose(1, 2)
+        q, k, v, self.gate = self.layer.self_attn.project(hidden, verify=verify)
+        self.q = self._rotate(q, attention.q_norm).transpose(1, 2)
+        k = self._rotate(k, attention.k_norm).transpose(1, 2)
         self.k.index_copy_(2, self.position, k)
         self.v.index_copy_(2, self.position, v)
-        projected = self.indexer.index_qk_proj(hidden)
+        project = self.indexer.index_qk_proj
+        projected = project(hidden) if not verify else torch.cat([project(row) for row in hidden.split(1, 1)], 1)
         q, key = projected.split((self.indexer.index_n_heads * self.dim, self.dim), dim=-1)
-        self.query = normalize_rotate(q.view(1, 1, -1, self.dim), self.indexer.q_layernorm, self.rotary).float()
+        self.query = self._rotate(q.view(1, self.tokens, -1, self.dim), self.indexer.q_layernorm).float()
         self.current = torch.cat((key, *self.rotary), dim=-1)
 
-    def select(self, length: int) -> torch.Tensor:
+    def _rotate(self, x: torch.Tensor, norm: nn.Module) -> torch.Tensor:
+        if self.tokens == 1:
+            return normalize_rotate(x, norm, self.rotary)
+        cos, sin = self.rotary
+        return torch.cat([
+            normalize_rotate(row, norm, (c, s))
+            for row, c, s in zip(x.split(1, 1), cos.split(1, 1), sin.split(1, 1), strict=True)
+        ], 1)
+
+    def select(self, length: int, offset: int = 0) -> torch.Tensor:
         count, tail = divmod(length, self.ratio)
         slot = (length - 1) % self.ratio
-        self.tail[:, slot:slot + 1].copy_(self.current)
+        self.tail[:, slot:slot + 1].copy_(self.current[:, offset:offset + 1])
         if not tail:
             pooled = pool_index_group(self.indexer, self.tail, self.rotary[0].shape[-1])
             self.pooled[:, count - 1:count].copy_(pooled)
         # Preserve the score matrix width and Top-k sentinel even for tied ranks.
-        scores = torch.matmul(self.query, self.pooled[:, :count].transpose(-1, -2).unsqueeze(1))
+        scores = torch.matmul(self.query[:, offset:offset + 1], self.pooled[:, :count].transpose(-1, -2).unsqueeze(1))
         groups = _rank_index_groups(scores, self.dim, tail, self.budget // self.ratio)
         return _expand_index_groups(groups, self.ratio, count, tail, fused=True)
 
     def _finish(self) -> torch.Tensor:
         attention = self.layer.self_attn.reference
-        out = indexed_attention(self.q, self.k, self.v, self.indices, attention.scaling, position=self.position)
-        hidden = attention.o_proj(out.flatten(2) * self.gate.reshape(1, 1, -1).sigmoid())
+        parts = [
+            indexed_attention(self.q[:, :, i:i + 1].contiguous(), self.k, self.v,
+                              self.indices[:, i:i + 1], attention.scaling, position=self.position[i:i + 1])
+            for i in range(self.tokens)
+        ]
+        out = parts[0] if self.tokens == 1 else torch.cat(parts, 1)
+        gated = out.flatten(2) * self.gate.reshape(1, self.tokens, -1).sigmoid()
+        hidden = attention.o_proj(gated) if self.tokens == 1 else attention.o_proj(gated, verify=True)
         hidden = inject_residual(hidden, self.x, self.inject)
-        hidden, residual, weights = self.layer.mlp_hyper_connection(hidden)
+        mix = self.layer.mlp_hyper_connection
+        hidden, residual, weights = mix(hidden, verify=True) if self.tokens > 1 else mix(hidden)
         return inject_residual(decode_mlp(self.layer.mlp, hidden), residual, weights)
 
     def replay(self, x: torch.Tensor, length: int) -> torch.Tensor:
         self.x.copy_(x)
         self.front.replay()
-        self.indices.copy_(self.select(length))
+        for i in range(self.tokens):
+            self.indices[:, i:i + 1].copy_(self.select(length + i, i))
         self.back.replay()
         return self.output

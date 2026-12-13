@@ -62,11 +62,15 @@ class Q8Projection(nn.Module):
         self.register_buffer("codes", codes, persistent=False)
         self.register_buffer("scales", scales, persistent=False)
 
-    def forward(self, hidden: torch.Tensor, *, global_cache: bool = False) -> torch.Tensor:
+    def forward(
+        self, hidden: torch.Tensor, *, global_cache: bool = False, verify: bool = False,
+    ) -> torch.Tensor:
         rows, width = self.codes.shape
         if hidden.ndim == 0 or hidden.shape[-1] != width:
             raise ValueError("Q8 projection input width does not match the weight")
-        if hidden.numel() == width and hidden.is_cuda and hidden.dtype == torch.bfloat16:
+        if verify and not self.integer_activations:
+            raise ValueError("verification requires integer Q8 projections")
+        if (verify or hidden.numel() == width) and hidden.is_cuda and hidden.dtype == torch.bfloat16:
             result = hidden.new_empty((*hidden.shape[:-1], rows))
             if self.integer_activations:
                 from .qwen4_int8 import integer_q8_projection
@@ -155,9 +159,9 @@ class JoinedSharedExpert(nn.Module):
         up = reference.up_proj
         self.joined = join_projections(gate, up)
 
-    def forward(self, x: torch.Tensor) -> torch.Tensor:
+    def forward(self, x: torch.Tensor, *, verify: bool = False) -> torch.Tensor:
         layer = self.reference
-        if x.shape != (1, self.joined.codes.shape[1]) or not x.is_cuda or x.dtype != torch.bfloat16:
+        if (not verify and x.shape != (1, self.joined.codes.shape[1])) or not x.is_cuda or x.dtype != torch.bfloat16:
             return layer(x)
-        gate, up = self.joined(x).chunk(2, dim=-1)
-        return layer.down_proj(layer.act_fn(gate) * up)
+        gate, up = self.joined(x, verify=verify).chunk(2, dim=-1)
+        return layer.down_proj(layer.act_fn(gate) * up, verify=verify)

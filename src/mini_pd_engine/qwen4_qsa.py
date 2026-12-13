@@ -401,16 +401,18 @@ class SingleTokenQSA(nn.Module):
         return layer.o_proj(output.flatten(2) * gate.reshape(1, 1, -1).sigmoid()), None
 
     def project(
-        self, hidden_states: torch.Tensor,
+        self, hidden_states: torch.Tensor, *, verify: bool = False,
     ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
         layer = self.reference
         length = hidden_states.shape[1]
         shape = (1, length, -1, layer.head_dim)
         if (self.shared_q8 and self.joined_kv is not None and self.joined_kv.integer_activations
-                and layer.q_proj.integer_activations and hidden_states.shape == (1, 1, 2048)):
+                and layer.q_proj.integer_activations and hidden_states.shape == (1, length if verify else 1, 2048)):
             from .qwen4_q8 import qsa_qkv_from_shared_quantization
 
             q, k, v = qsa_qkv_from_shared_quantization(hidden_states, layer.q_proj, self.joined_kv)
+        elif verify:
+            q, k, v = (proj(hidden_states, verify=True) for proj in (layer.q_proj, layer.k_proj, layer.v_proj))
         else:
             q, k, v = layer.q_proj(hidden_states), layer.k_proj(hidden_states), layer.v_proj(hidden_states)
         q, gate = q.reshape(1, length, -1, 2 * layer.head_dim).chunk(2, dim=-1)

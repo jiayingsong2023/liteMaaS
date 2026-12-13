@@ -356,6 +356,8 @@ On gfx1151, `--tune-expert-rows` specializes the integer MoE projections for the
 
 For sequential batch-one Qwen4-35B Decode on gfx1151, add `--sparse-qsa-graph` to the [long Decode configuration](docs/verification.md#qwen4-sparse-decode-graphs-on-gfx1151). This requires rocBLAS, graph segments, direct QSA indexing, host PLE and fused hyper-connections. Omit `--graph-decode-blocks` to avoid nested capture. Generation uses the new graphs if the first Decode step already requires sparse selection (at least 2,051 prompt tokens for this checkpoint). The runner reserves graph storage up to `--context-tokens`. The benchmark accepts `--compare-sparse-qsa-graph` for alternating A/B and ordered KV checks. Its optional `--reuse-prefill` only measures Decode.
 
+For greedy output with recurring spans, add `--verify-tokens 4` to the native [sparse Qwen4 configuration](docs/verification.md#qwen4-greedy-suffix-verification-on-gfx1151). The target model verifies three guesses from the output history. An accepted block delivers four tokens together. Without a match the runner advances one token. The benchmark uses `--compare-verify-tokens 4` to compare against scalar sparse graphs and check output IDs, full Decode logits and ordered QSA selections. This option increases the gap between streamed chunks on repetitive text.
+
 Use `--fused-q8-prefill-dequant` with Q8 projections to materialize the same BF16 weights in one kernel per row tile. It preserves the projection's existing GEMM sizes and works with the reference GDN and QSA Prefill paths. [Q8 Prefill parity measurements](docs/verification.md#qwen4-bitwise-q8-prefill-materialization)
 
 ## Verify

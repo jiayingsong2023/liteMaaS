@@ -885,6 +885,44 @@ For the 4K varied prompt, use `--prompt-tokens 3583 --context-tokens 4096 --prom
 
 [Raw Decode trials and checks](../benchmarks/results/2026-12-13/qwen4-sparse-graph/)
 
+### Qwen4 greedy suffix verification on gfx1151
+
+The batch-one 32K Decode target was **40 tok/s** on the Radeon 8060S, starting from sparse graphs at commit `9e4e02c`. The throughput improvement depends on repeated output. The fixed benchmark cycles through just four IDs. A second 32K prompt produced 220 distinct output IDs.
+
+| Prompt / output | Pairs | Scalar sparse | Verification enabled | Accepted / attempted blocks | P95 interval, scalar / enabled |
+|---|---:|---:|---:|---:|---:|
+| 32,256 repeated / 512 | 3 | 29.37 tok/s | **54.41 tok/s** | 125 / 125 per trial | 35.25 / 72.69 ms |
+| 3,583 varied / 512 | 1 | 30.36 tok/s | 54.95 tok/s | 121 / 121 | 34.50 / 70.26 ms |
+| 32,253 varied / 512 | 1 | 29.37 tok/s | 29.48 tok/s | 0 / 0 | 35.28 / 35.31 ms |
+
+The three 32K paired changes were +86.79%, +85.29% and +82.50%. The median paired gain was **85.29%**. The 4K output eventually repeated as well. On a miss, the scalar path continues to pay the cost of the suffix lookup. A rejected proposal also pays for the block and rollback. Keep the default scalar path for smoother streaming.
+
+**Method.** Each free-running trial generates 512 greedy tokens with EOS stopping disabled. Throughput uses the 511 intervals after the first token. The benchmark warms the graph paths, alternates their order and clones the same Prefill cache before each request. The measurements exclude model loading, Prefill and initial graph capture. Each group of four tokens becomes available together. Identical arrival timestamps give three zero intervals per accepted block and a longer gap before the next block. The P95 column uses the actual gaps. The mean cost per token on the primary workload fell from 34.05 to 18.38 ms.
+
+**Execution.** The proposer matches the last eight generated IDs within the preceding 256 positions, allowing overlapping matches. It suggests three IDs. The real target consumes the pending ID plus those three guesses. If the first three greedy predictions agree, the runner emits all four target predictions. If any prediction differs, it discards the whole block, retries from the same position and suppresses new proposals for eight scalar steps. The runner skips drafts containing a stop ID when EOS is enabled, and finishes short tails one token at a time.
+
+The Q8 and BF16 projections interleave token programs for each output row tile so that the GPU can reuse weight reads. Each program retains the single-vector reduction order. The tested kernels used 8–34 vector registers per thread without spilling. QSA ranking keeps the per-token score width and compression history. PLE convolutions and GDN recurrence advance in token order. The verifier shares the scalar graph's fixed state addresses and K/V buffers. Rollback restores the convolution and token history, recurrent state, counters and incomplete compression groups in place. A rejected K/V or pooled row is beyond the next visible prefix and is overwritten before reuse. Physical work counters include rejected work.
+
+**Accuracy checks.** Compare all timed outputs against the scalar control and the archived sparse-graph IDs. In separate runs, hash the committed QSA indices in token-major, layer-major order and all bytes of every Decode logit row. The extra audit uses the scalar sequence solely to construct test inputs. It deliberately changes one guess in each combination of three slots and four compression alignments, then supplies correct guesses to exercise verification on diverse tokens. None of those supplied guesses enter the timed trials. The audit checks the final committed sequence after retries. The archives retain output IDs, intervals, cache counters, selection digests and the prompt hash.
+
+A separate 32K process measured 29.55 tok/s for the control and 54.48 tok/s for verification on the repeated prompt and added full logit checks to the original three-pair ID and QSA comparison. The repeated 32K, varied 32K and 4K audits each rejected 12 deliberately wrong blocks and accepted the remaining 98. All 511 full-vocabulary logit rows, 512 output IDs and 5,110 ordered QSA selections matched their respective scalar controls. All timed arms also matched the archived output IDs and the phase counters from their paired controls. The native CLI also repeated a 2,052-token prompt twice with fresh Prefill. Both requests returned the same 40 IDs and accepted all six proposals. The locked suite passed 250 tests with four overlay-dependent skips. All 87 Qwen4 tests passed with the Transformers 5.27.0 overlay.
+
+The varied 32K generator never found a matching eight-token suffix. The 0.36% difference between its two arms is a single-pair observation without any block acceleration. This checkpoint exposes 40 GGUF blocks and contains no separate MTP or next-token prediction layer tensors. The verifier has no learned draft model.
+
+Use the [native flags and Transformers overlay](#qwen4-gdn-q8-decode-profiling-and-weight-reads) and run the following command.
+
+```bash
+PYTHONPATH="$QWEN4_OVERLAY" uv run --locked --offline python benchmarks/run_qwen4_decode.py "${native_flags[@]}" \
+  --tune-expert-rows --fuse-gdn-output-norm --indexed-qsa-prefill \
+  --prompt-tokens 32256 --context-tokens 32768 --rounds 3 \
+  --sparse-qsa-graph --compare-verify-tokens 4 --reuse-prefill \
+  --output /tmp/qwen4-verify-32768.json
+```
+
+For varied prompts, add `--prompt-seed 113` and set the prompt length to 32,253 or 3,583. Use one pair and a 4,096-token budget without `--indexed-qsa-prefill` for the shorter workload. In the native CLI use `--verify-tokens 4` with the same sparse Decode configuration. This feature is opt-in, requires host PLE and resident GPU expert routing, and applies to sequential greedy requests.
+
+[Paired trials and separate correctness checks](../benchmarks/results/2026-12-13/qwen4-suffix-verify/)
+
 ### Qwen4 bitwise Q8 Prefill materialization
 
 The fused kernel reads the existing Q8_0 codes and FP16 scales, multiplies in FP32, and stores each result in BF16. The Prefill path keeps the existing output-row partitions and runs the same `F.linear` calls. The single-token Q8 path keeps its existing dispatch. The new option also works with the reference GDN and attention implementations.

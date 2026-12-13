@@ -724,6 +724,11 @@ def test_fused_hyper_connection_preserves_branch_gates_and_prefill(gemv: bool) -
         actual = fused(hidden)
         assert actual[1] is hidden
         torch.testing.assert_close(actual, expected, atol=0.005, rtol=0.012)
+    if gemv:
+        block = torch.randn((1, 4, 512), device="cuda", dtype=torch.bfloat16)
+        rows = [fused(row) for row in block.split(1, 1)]
+        for i, part in enumerate(fused(block, verify=True)):
+            assert torch.equal(part, torch.cat([row[i] for row in rows], dim=1))
 
 
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="requires a visible GPU")

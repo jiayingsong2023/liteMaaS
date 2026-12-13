@@ -117,10 +117,15 @@ def integer_projection(
 
 @triton.jit
 def _q8_matvec(Weights, Factors, Codes, Scales, Output, K: tl.constexpr, N: tl.constexpr,
-               ROWS: tl.constexpr, TILE: tl.constexpr):
+               ROWS: tl.constexpr, TILE: tl.constexpr, TOKENS: tl.constexpr = 1):
     # Weights [output row][K/4 words], Factors [output row][K/32 scales].
     # CTA tiles ROWS outputs and TILE words across K.
-    row = tl.program_id(0) * ROWS + tl.arange(0, ROWS)
+    # Grid [row tile][token]. Adjacent programs share weight rows via cache.
+    token = tl.program_id(0) % TOKENS
+    Codes += token * (K // 4)
+    Scales += token * (K // 32)
+    Output += token * N
+    row = (tl.program_id(0) // TOKENS) * ROWS + tl.arange(0, ROWS)
     word = tl.arange(0, TILE)
     acc = tl.full((ROWS, TILE), 0.0, tl.float32)
     for start in range(0, K // 4, TILE):
@@ -140,10 +145,16 @@ def _q8_matvec(Weights, Factors, Codes, Scales, Output, K: tl.constexpr, N: tl.c
 @triton.jit
 def _q8_grouped_matvec(
     Weights, Factors, Codes, Scales, Output, K: tl.constexpr, N: tl.constexpr, WEIGHT_CACHE: tl.constexpr = "",
+    TOKENS: tl.constexpr = 1,
 ):
     # CTA [2 outputs][64 quant groups][8 dot4 words per group].
     # Scale each complete 32-value integer dot product once after reduction.
-    row = tl.program_id(0) * 2 + tl.arange(0, 2)
+    # Grid [row tile][token]. Adjacent programs share weight rows via cache.
+    token = tl.program_id(0) % TOKENS
+    Codes += token * (K // 4)
+    Scales += token * (K // 32)
+    Output += token * N
+    row = (tl.program_id(0) // TOKENS) * 2 + tl.arange(0, 2)
     group = tl.arange(0, 64)
     lanes = tl.arange(0, 8)
     acc = tl.full((2, 64), 0.0, tl.float32)
@@ -167,9 +178,11 @@ def _q8_grouped_matvec(
 
 def quantize_q8_projection_input(hidden: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
     width = hidden.shape[-1]
-    codes = torch.empty(width // 4, dtype=torch.uint32, device=hidden.device)
-    scales = torch.empty(width // 32, dtype=torch.float32, device=hidden.device)
-    _quantize32[(1, width // 32)](hidden, codes, scales, None, width, WITH_SUMS=False, num_warps=1)
+    tokens = hidden.numel() // width
+    codes = torch.empty(tokens * width // 4, dtype=torch.uint32, device=hidden.device)
+    scales = torch.empty(tokens * width // 32, dtype=torch.float32, device=hidden.device)
+    if tokens:
+        _quantize32[(tokens, width // 32)](hidden, codes, scales, None, width, WITH_SUMS=False, num_warps=1)
     return codes, scales
 
 
@@ -178,14 +191,17 @@ def integer_q8_projection_from_codes(
     *, group_weight_cache: str = "",
 ) -> None:
     rows, width = weights.shape
+    tokens = output.numel() // rows
+    if not tokens:
+        return
     packed = weights.view(torch.uint32)
     if (width == 2048 and rows >= 8192) or (width == 4096 and rows == 2048):
-        _q8_grouped_matvec[(triton.cdiv(rows, 2),)](
-            packed, factors, codes, scales, output, width, rows, group_weight_cache, num_warps=4,
+        _q8_grouped_matvec[(tokens * triton.cdiv(rows, 2),)](
+            packed, factors, codes, scales, output, width, rows, group_weight_cache, TOKENS=tokens, num_warps=4,
         )
     else:
-        _q8_matvec[(triton.cdiv(rows, 4),)](
-            packed, factors, codes, scales, output, width, rows, 4, min(64, width // 4), num_warps=4,
+        _q8_matvec[(tokens * triton.cdiv(rows, 4),)](
+            packed, factors, codes, scales, output, width, rows, 4, min(64, width // 4), TOKENS=tokens, num_warps=4,
         )
 
 
@@ -193,5 +209,7 @@ def integer_q8_projection(
     hidden: torch.Tensor, weights: torch.Tensor, factors: torch.Tensor, output: torch.Tensor,
     *, group_weight_cache: str = "",
 ) -> None:
+    if hidden.numel() == 0:
+        return
     codes, scales = quantize_q8_projection_input(hidden)
     integer_q8_projection_from_codes(codes, scales, weights, factors, output, group_weight_cache=group_weight_cache)

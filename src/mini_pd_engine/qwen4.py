@@ -394,6 +394,7 @@ class ReferenceModel:
     reserve_qsa_kv: bool = False
     optimize_qsa_index: bool = False
     sparse_segments: SegmentedDecode | None = None
+    supports_verification: bool = False
 
     def counters(self) -> dict[str, int]:
         prefill = self.prefill_experts
@@ -710,6 +711,11 @@ def load_reference(
     return ReferenceModel(
         model.eval(), weights, packed or experts, frozenset({eos}), experts if packed else None,
         qsa_decode, segments, short_segments, host_ple, reserve_qsa_kv, optimize_qsa_index, sparse_segments,
+        supports_verification=bool(
+            sparse_segments and q8_projections == "all" and qsa_decode == "indexed-q8" and q8_shared_experts
+            and integer_q8_projections and joined_quantized_projections and bf16_hyper_gemv and fused_gdn
+            and fused_gdn_conv and fuse_gdn_output_norm and resident_routing == "gpu" and expert_activation == "all"
+        ),
     )
 
 
@@ -727,12 +733,43 @@ def prefill_prompt(
     return result.logits, cache
 
 
+def draft_suffix(output: list[int], width: int, *, match: int = 8) -> list[int]:
+    """Propose from a previous matching suffix, allowing overlapping periods."""
+    if width < 2 or len(output) <= match:
+        return []
+    suffix = output[-match:]
+    for stop in range(len(output) - 1, max(match - 1, len(output) - 257), -1):
+        if output[stop - match:stop] == suffix:
+            period = output[stop:]
+            return [period[i % len(period)] for i in range(width - 1)]
+    return []
+
+
+def _verify_draft(
+    segments: SegmentedDecode, cache: Any, device: torch.device, history: list[int], inputs: list[int],
+) -> tuple[torch.Tensor, list[int]] | None:
+    """Commit a whole greedy block, or rewind to just before its first input."""
+    checkpoint = segments.checkpoint()
+    block = torch.tensor([inputs], dtype=torch.long, device=device)
+    logits = segments.verifier(len(inputs)).step(
+        block, cache, len(history), qsa_unpadded=True, ple_history=history + inputs,
+    )
+    predicted = logits.argmax(dim=-1)
+    verified = predicted[0].tolist()
+    if verified[:-1] == inputs[1:]:
+        history.extend(inputs)
+        return predicted[:, -1:], verified
+    for state, saved in checkpoint:
+        state.copy_(saved)
+    return None
+
+
 @torch.inference_mode()
 def generate(
     model: ReferenceModel, tokens: list[int], limit: int, *,
     ignore_eos: bool = False, phase_stats: bool = False,
     replay_ids: list[int] | None = None, context_tokens: int = _CONTEXT_LIMIT,
-    prefill_chunk_tokens: int | None = None,
+    prefill_chunk_tokens: int | None = None, verify_tokens: int = 0,
 ) -> dict[str, object]:
     vocab = model.model.config.vocab_size
     max_context = getattr(model.model.config, "max_position_embeddings", _CONTEXT_LIMIT)
@@ -773,7 +810,32 @@ def generate(
 
         reservation_args["qsa_index_workspace"] = QSAIndexWorkspace(len(tokens) + limit - 1)
     history = list(tokens) if model.host_ple else None
-    for step in range(limit):
+    if verify_tokens and (verify_tokens != 4 or not model.supports_verification or segments is None
+                          or segments is not model.sparse_segments or replay is not None or history is None):
+        raise ValueError("width-4 verification requires free-running sparse graphs, all integer Q8 projections, "
+                         "indexed-q8, shared and joined projections, BF16 hyper GEMV, fused GDN with convolution "
+                         "and output norm, resident GPU routing and integer gate/up and down activations")
+    attempted = accepted = retry_at = 0
+    while len(output) < limit:
+        step = len(output)
+        if verify_tokens and step >= retry_at and step + verify_tokens <= limit:
+            draft = draft_suffix(output, verify_tokens)
+            if draft and (ignore_eos or model.eos.isdisjoint(draft)):
+                assert segments is not None and history is not None
+                attempted += 1
+                match = _verify_draft(segments, cache, device, history, [output[-1], *draft])
+                if match is not None:
+                    # Each returned ID comes from the target, including the bonus token.
+                    ids, verified = match
+                    accepted += 1
+                    output.extend(verified)
+                    timestamps.extend([perf_counter_ns() - start] * len(verified))
+                    if not ignore_eos and verified[-1] in model.eos:
+                        finish = "stop"
+                        break
+                    continue
+                retry_at = step + 2 * verify_tokens
+        # A failed block commits nothing. Retry the same position on the scalar graph.
         if replay is not None and step:
             ids = replay[step - 1]
         if step == 0:
@@ -803,6 +865,8 @@ def generate(
             finish = "stop"
             break
     result = {"input_ids": tokens, "output_ids": output, "finish_reason": finish, "token_ns": timestamps}
+    if verify_tokens:
+        result["verification"] = {"width": verify_tokens, "attempted": attempted, "accepted": accepted}
     if replay_ids is not None:
         result["replay_ids"] = replay_ids
     if phase_stats:
@@ -855,6 +919,8 @@ def main() -> int:
     parser.add_argument("--integer-q8-projections", action="store_true")
     parser.add_argument("--gdn-q8-global-cache", action="store_true", help="Use the .cg hint for grouped GDN weights")
     parser.add_argument("--sparse-qsa-graph", action="store_true", help="Capture sparse Decode within the context budget")
+    parser.add_argument("--verify-tokens", choices=(4,), type=int, default=0,
+                        help="Verify three suffix guesses and emit up to four greedy tokens per block")
     parser.add_argument("--short-qsa-graph", action="store_true")
     parser.add_argument("--fused-gdn-conv", action="store_true")
     parser.add_argument("--direct-qsa-index", action="store_true")
@@ -902,7 +968,8 @@ def main() -> int:
                 torch.cuda.synchronize(device)
             load_ns = perf_counter_ns() - start
             results = [generate(model, tokens, args.max_new_tokens, ignore_eos=args.ignore_eos, phase_stats=True,
-                                context_tokens=args.context_tokens, prefill_chunk_tokens=args.prefill_chunk_tokens)
+                                context_tokens=args.context_tokens, prefill_chunk_tokens=args.prefill_chunk_tokens,
+                                verify_tokens=args.verify_tokens)
                        for _ in range(args.rounds)]
             print(json.dumps({
                 "device": str(device), "load_ns": load_ns, "trials": results, "blas_policy": blas_policy,

@@ -8,18 +8,22 @@ from triton import language as tl
 
 
 @triton.jit
-def _normalize(X, W, Norm, WIDTH: tl.constexpr, EPS: tl.constexpr):
-    # Residual [branch][hidden channel]. Each CTA normalizes one branch.
+def _normalize(X, W, Norm, WIDTH: tl.constexpr, BRANCHES: tl.constexpr, EPS: tl.constexpr):
+    # Residual [token][branch][hidden channel]. Each CTA normalizes one branch.
     idx = tl.program_id(0) * WIDTH + tl.arange(0, WIDTH)
     x = tl.load(X + idx).to(tl.float32)
-    w = tl.load(W + idx).to(tl.float32) + 1.0
+    w = tl.load(W + idx % (WIDTH * BRANCHES)).to(tl.float32) + 1.0
     rms = tl.sum(x * x, 0) / WIDTH
     tl.store(Norm + idx, (x * tl.rsqrt(rms + EPS)) * w)
 
 
 @triton.jit
 def _gates(Projected, Rank, Inject, WIDTH: tl.constexpr, BRANCHES: tl.constexpr, INJECT: tl.constexpr):
-    # Projected [rank values][optional residual gates]. One CTA handles the rank.
+    # Projected [token][rank values | optional residual gates]. One CTA per token.
+    token = tl.program_id(0)
+    Projected += token * (WIDTH + (BRANCHES if INJECT else 0))
+    Rank += token * WIDTH
+    Inject += token * BRANCHES
     col = tl.arange(0, WIDTH)
     dtype: tl.constexpr = Projected.dtype.element_ty
     value = (tl.load(Projected + col).to(tl.float32) / BRANCHES).to(dtype).to(tl.float32)
@@ -32,8 +36,12 @@ def _gates(Projected, Rank, Inject, WIDTH: tl.constexpr, BRANCHES: tl.constexpr,
 
 @triton.jit
 def _mix(Norm, Mix, Output, WIDTH: tl.constexpr, BRANCHES: tl.constexpr, TILE: tl.constexpr):
-    # CTA [all branches][a tile of channels]. Round weights and products as in Torch.
+    # CTA [one token][all branches][a tile of channels]. Round as in Torch.
     col = tl.program_id(0) * TILE + tl.arange(0, TILE)
+    token = tl.program_id(1)
+    Output += token * WIDTH
+    Norm += token * WIDTH * BRANCHES
+    Mix += token * WIDTH * BRANCHES
     index = tl.arange(0, BRANCHES)[:, None] * WIDTH + col[None, :]
     dtype: tl.constexpr = Norm.dtype.element_ty
     norm = tl.load(Norm + index).to(tl.float32)
@@ -43,12 +51,12 @@ def _mix(Norm, Mix, Output, WIDTH: tl.constexpr, BRANCHES: tl.constexpr, TILE: t
 
 
 @triton.jit
-def _inject(Block, Residual, Weights, Output, WIDTH: tl.constexpr, TILE: tl.constexpr):
-    # Output [residual branch][channel]. Each CTA updates a channel tile.
+def _inject(Block, Residual, Weights, Output, WIDTH: tl.constexpr, BRANCHES: tl.constexpr, TILE: tl.constexpr):
+    # Output [token][residual branch][channel]. Each CTA updates a channel tile.
     branch = tl.program_id(0)
     channel = tl.program_id(1) * TILE + tl.arange(0, TILE)
     offset = branch * WIDTH + channel
-    block = tl.load(Block + channel, channel < WIDTH, 0).to(tl.float32)
+    block = tl.load(Block + (branch // BRANCHES) * WIDTH + channel, channel < WIDTH, 0).to(tl.float32)
     weight = tl.load(Weights + branch).to(tl.float32)
     residual = tl.load(Residual + offset, channel < WIDTH, 0).to(tl.float32)
     injection = (block * weight).to(Output.dtype.element_ty).to(tl.float32)
@@ -58,16 +66,23 @@ def _inject(Block, Residual, Weights, Output, WIDTH: tl.constexpr, TILE: tl.cons
 def inject_residual(block: torch.Tensor, residual: torch.Tensor, weights: torch.Tensor) -> torch.Tensor:
     width, branches = block.shape[-1], weights.shape[-1]
     result = torch.empty_like(residual)
-    _inject[(branches, triton.cdiv(width, 256))](
-        block, residual, weights, result, width, 256, num_warps=4, enable_fp_fusion=False,
+    if not weights.numel():
+        return result
+    _inject[(weights.numel(), triton.cdiv(width, 256))](
+        block, residual, weights, result, width, branches, 256, num_warps=4, enable_fp_fusion=False,
     )
     return result
 
 
 @triton.jit
-def _bf16_gemv(W, X, Y, K: tl.constexpr, N: tl.constexpr, ROWS: tl.constexpr, TILE: tl.constexpr):
+def _bf16_gemv(W, X, Y, K: tl.constexpr, N: tl.constexpr, ROWS: tl.constexpr, TILE: tl.constexpr,
+               TOKENS: tl.constexpr = 1):
     # Dense [output row][input channel]. Each CTA reduces ROWS dot products across K.
-    row = tl.program_id(0) * ROWS + tl.arange(0, ROWS)
+    # Grid [row tile][token], identical reduction for each input vector.
+    token = tl.program_id(0) % TOKENS
+    X += token * K
+    Y += token * N
+    row = (tl.program_id(0) // TOKENS) * ROWS + tl.arange(0, ROWS)
     col = tl.arange(0, TILE)
     accum = tl.full((ROWS, TILE), 0.0, tl.float32)
     for start in range(0, K, TILE):
@@ -83,7 +98,11 @@ def bf16_hyper_projection(x: torch.Tensor, weight: torch.Tensor) -> torch.Tensor
     tile = 512 if width >= 1024 else min(width, 256)
     rows_per_cta = 2 if tile == 512 else 4
     output = x.new_empty((*x.shape[:-1], rows))
-    _bf16_gemv[(triton.cdiv(rows, rows_per_cta),)](weight, x, output, width, rows, rows_per_cta, tile, num_warps=4)
+    tokens = x.numel() // width
+    if tokens:
+        _bf16_gemv[(tokens * triton.cdiv(rows, rows_per_cta),)](
+            weight, x.contiguous(), output, width, rows, rows_per_cta, tile, tokens, num_warps=4,
+        )
     return output
 
 
@@ -112,30 +131,36 @@ class FusedHyperConnection(nn.Module):
                 inject.weight = nn.Parameter(merged[self.rank:], requires_grad=False)
         self.register_buffer("merged", merged, persistent=False)
 
-    def forward(self, x: torch.Tensor) -> torch.Tensor | tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+    def forward(
+        self, x: torch.Tensor, *, verify: bool = False,
+    ) -> torch.Tensor | tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
         layer = self.reference
-        if (x.shape != (1, 1, self.width * self.branches) or not x.is_cuda or x.dtype != torch.bfloat16
+        tokens = x.shape[1] if verify else 1
+        if (x.shape != (1, tokens, self.width * self.branches) or not x.is_cuda or x.dtype != torch.bfloat16
                 or self.width % 128 or self.width & (self.width - 1)
                 or self.rank & (self.rank - 1) or self.branches & (self.branches - 1)):
             return layer(x)
         norm = torch.empty_like(x)
-        _normalize[(self.branches,)](x, layer.hc_norm.weight, norm, self.width, layer.hc_norm.eps, num_warps=4)
+        _normalize[(tokens * self.branches,)](
+            x, layer.hc_norm.weight, norm, self.width, self.branches, layer.hc_norm.eps, num_warps=4,
+        )
         if self.joined is not None:
-            projection = self.joined(norm)
+            projection = self.joined(norm, verify=verify)
         elif self.merged is not None:
             projection = self._project(norm, self.merged)
         else:
             projection = self._linear(layer.input_mix_weight_down, norm)
-        rank = x.new_empty((1, 1, self.rank))
-        inject = x.new_empty((1, 1, self.branches))
-        _gates[(1,)](projection, rank, inject, self.rank, self.branches, layer.block_inject_weight is not None, num_warps=4)
+        rank = x.new_empty((1, tokens, self.rank))
+        inject = x.new_empty((1, tokens, self.branches))
+        _gates[(tokens,)](
+            projection, rank, inject, self.rank, self.branches, layer.block_inject_weight is not None, num_warps=4,
+        )
         mixed = self._linear(layer.input_mix_weight_up, rank)
-        output = x.new_empty((1, 1, self.width))
-        _mix[(self.width // 128,)](norm, mixed, output, self.width, self.branches, 128, num_warps=4)
+        output = x.new_empty((1, tokens, self.width))
+        _mix[(self.width // 128, tokens)](norm, mixed, output, self.width, self.branches, 128, num_warps=4)
         if layer.block_inject_weight is None:
             return output
         return output, x, inject
-
 
     def _project(self, x: torch.Tensor, weight: torch.Tensor) -> torch.Tensor:
         if self.bf16_gemv:
@@ -145,4 +170,4 @@ class FusedHyperConnection(nn.Module):
     def _linear(self, layer: nn.Module, x: torch.Tensor) -> torch.Tensor:
         if isinstance(layer, nn.Linear):
             return self._project(x, layer.weight)
-        return layer(x)
+        return layer(x, verify=x.shape[1] > 1)
