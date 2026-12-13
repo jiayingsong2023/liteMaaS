@@ -89,25 +89,24 @@ def profile_qsa_decode(
 
     def profile_projection(
         codes: torch.Tensor, scales: torch.Tensor, weights: torch.Tensor,
-        factors: torch.Tensor, output: torch.Tensor, *, group_weight_cache: str = "",
+        factors: torch.Tensor, output: torch.Tensor, *, group_weight_cache: str = "", wave: bool = False,
     ) -> None:
         if in_gdn:
             fn = q8_input if weights.shape[1] == 2048 else q8_output
         else:
             fn = projection
-        fn(codes, scales, weights, factors, output, group_weight_cache=group_weight_cache)
+        fn(codes, scales, weights, factors, output, group_weight_cache=group_weight_cache, wave=wave)
 
     expert_forward = qwen4_int8.integer_projection
     expert_forwards = {name: timed(expert_forward, f"moe_{name}") for name in ("gate_up", "down")}
 
-    def profile_expert(*args: Any, **kwargs: Any) -> None:
+    def profile_expert(*args: Any, **kwargs: Any) -> tuple[torch.Tensor, torch.Tensor]:
         nonlocal expert_projection
         if not eager:
-            expert_forward(*args, **kwargs)
-            return
+            return expert_forward(*args, **kwargs)
         expert_projection = "down" if kwargs.get("fused_swiglu") else "gate_up"
         try:
-            expert_forwards[expert_projection](*args, **kwargs)
+            return expert_forwards[expert_projection](*args, **kwargs)
         finally:
             expert_projection = None
 

@@ -177,6 +177,8 @@ def main() -> None:
     parser.add_argument("--compare-gdn-q8-cache", action="store_true", help="Compare the GDN weight cache hint in alternating pairs")
     parser.add_argument("--sparse-qsa-graph", action="store_true")
     parser.add_argument("--compare-sparse-qsa-graph", action="store_true")
+    parser.add_argument("--compare-scalar-kernels", action="store_true",
+                        help="Compare single-token sparse kernels with independent graphs and exact checks")
     parser.add_argument("--compare-verify-tokens", type=int, choices=(4,))
     parser.add_argument("--reuse-prefill", action="store_true", help="Clone one Prefill cache per Decode trial. TTFT is invalid.")
     parser.add_argument("--short-qsa-graph", action="store_true")
@@ -210,7 +212,9 @@ def main() -> None:
         parser.error("sparse graphs require the validated rocBLAS policy")
     if args.compare_verify_tokens and not args.sparse_qsa_graph:
         parser.error("verification requires --sparse-qsa-graph")
-    if args.reuse_prefill and not (args.compare_sparse_qsa_graph or args.compare_verify_tokens):
+    if args.compare_scalar_kernels and not (args.sparse_qsa_graph and args.integer_q8_projections):
+        parser.error("scalar kernel comparison requires sparse graphs and integer Q8 projections")
+    if args.reuse_prefill and not (args.compare_sparse_qsa_graph or args.compare_verify_tokens or args.compare_scalar_kernels):
         parser.error("Prefill reuse is for sparse graph comparisons only")
     if sparse and (args.llama_server or args.trace_decode or args.profile_eager_gdn_steps
                    or args.compare_projection_kernels or args.compare_gdn_q8_cache or args.compare_qsa_shared_q8
@@ -229,6 +233,7 @@ def main() -> None:
     comparisons = (
         args.compare_reserved_qsa_kv, args.compare_qsa_shared_q8, args.compare_gdn_q8_cache, args.compare_qsa_index,
         bool(args.compare_projection_kernels), args.compare_sparse_qsa_graph, bool(args.compare_verify_tokens),
+        args.compare_scalar_kernels,
     )
     comparison = any(comparisons)
     if sum(comparisons) > 1:
@@ -332,7 +337,30 @@ def main() -> None:
                 if not layers:
                     raise RuntimeError("no QSA layers support shared Q8 quantization")
 
+            scalar_control = None
+            scalar_projections = []
+            if args.compare_scalar_kernels:
+                from mini_pd_engine.qwen4_graph import SegmentedDecode
+                from mini_pd_engine.qwen4_q8 import Q8Projection
+
+                optimized_sparse = model.sparse_segments
+                scalar_control = SegmentedDecode(
+                    model.model, model.experts, optimized_sparse.spans, replay=True, fused_residuals=True,
+                    sparse_capacity=optimized_sparse.sparse_capacity,
+                )
+                scalar_projections = [m for m in model.model.modules() if isinstance(m, Q8Projection) and m.wave_decode]
+                if not scalar_projections:
+                    raise RuntimeError("no eligible single-token Q8 projections")
+
             def request(enabled: bool) -> dict[str, object]:
+                sparse_graphs = model.sparse_segments
+                if args.compare_sparse_qsa_graph and not enabled:
+                    sparse_graphs = None
+                if args.compare_scalar_kernels:
+                    for projection in scalar_projections:
+                        projection.wave_decode = enabled
+                    if not enabled:
+                        sparse_graphs = scalar_control
                 for layer in layers:
                     layer.shared_q8 = enabled
                 reserved = enabled if args.compare_reserved_qsa_kv else args.reserve_qsa_kv
@@ -346,7 +374,7 @@ def main() -> None:
                 optimized = enabled if args.compare_qsa_index else args.optimize_qsa_index
                 return generate(
                     replace(model, reserve_qsa_kv=reserved, segments=segments, optimize_qsa_index=optimized,
-                            sparse_segments=model.sparse_segments if enabled or not args.compare_sparse_qsa_graph else None),
+                            sparse_segments=sparse_graphs),
                     prompt, args.output_tokens,
                     verify_tokens=(args.compare_verify_tokens or 0) if enabled else 0,
                     ignore_eos=True, phase_stats=True, replay_ids=replay, context_tokens=args.context_tokens,
@@ -371,11 +399,15 @@ def main() -> None:
                     trial["tune_expert_rows"] = enabled if compare_rows else args.tune_expert_rows
                     trial["fuse_gdn_output_norm"] = enabled if compare_norm else args.fuse_gdn_output_norm
                     trial["sparse_qsa_graph"] = enabled if args.compare_sparse_qsa_graph else args.sparse_qsa_graph
+                    if args.compare_scalar_kernels:
+                        trial["scalar_kernels"] = enabled
                     trial["block"] = block + 1
                     trials.append(trial)
                     if comparison:
                         print(f"block {block + 1} candidate={enabled}: {trial['decode_tok_s']:.2f} tok/s", flush=True)
-        if args.profile_qsa_steps or args.compare_qsa_index or args.compare_sparse_qsa_graph or args.compare_verify_tokens:
+        compare_selections = (args.compare_qsa_index or args.compare_sparse_qsa_graph
+                              or args.compare_verify_tokens or args.compare_scalar_kernels)
+        if args.profile_qsa_steps or compare_selections:
             from profile_qwen4_decode_stages import profile_qsa_decode
 
             # Keep the forced drafts completely separate from timed and free-running trials.
@@ -384,12 +416,12 @@ def main() -> None:
                 end = len(prompt) + args.output_tokens - 1
                 eager_from = end - args.profile_eager_gdn_steps if args.profile_eager_gdn_steps else None
                 selections: dict[str, str | int] | None = (
-                    {} if args.compare_qsa_index or args.compare_sparse_qsa_graph or args.compare_verify_tokens else None
+                    {} if compare_selections else None
                 )
                 with profile_qsa_decode(
                     end - args.profile_qsa_steps, eager_from=eager_from, index_details=args.profile_qsa_index_details,
                     selections=selections,
-                ) as timings, capture_logits(bool(args.compare_verify_tokens)) as logits_digest:
+                ) as timings, capture_logits(bool(args.compare_verify_tokens or args.compare_scalar_kernels)) as logits_digest:
                     with ExitStack() as instrumentation:
                         if audit:
                             propose = audit_drafts(trials[0]["output_ids"])
@@ -458,6 +490,8 @@ def main() -> None:
         "compare_sparse_qsa_graph": args.compare_sparse_qsa_graph,
         "reuse_prefill": args.reuse_prefill,
         "compare_verify_tokens": args.compare_verify_tokens,
+        "compare_scalar_kernels": args.compare_scalar_kernels,
+        "scalar_control_layers": scalar_control.sparse_replays if scalar_control is not None else 0,
         "sparse_qsa_layer_replays": model.sparse_segments.sparse_replays if model.sparse_segments else 0,
         "sparse_segment_replays": model.sparse_segments.replays if model.sparse_segments else 0,
         "short_qsa_graph": args.short_qsa_graph,
@@ -479,7 +513,7 @@ def main() -> None:
             raise SystemExit("Decode comparison changed the free-running output sequence")
     if profiles and any(profile["output_ids"] != trials[0]["output_ids"] for profile in profiles):
         raise SystemExit("Decode profiling changed the output sequence")
-    if args.compare_qsa_index or args.compare_sparse_qsa_graph or args.compare_verify_tokens:
+    if compare_selections:
         baseline, candidate = (profile["qsa_selection"] for profile in profiles[:2])
         if args.compare_verify_tokens:
             expected_steps = args.output_tokens - 1
@@ -492,7 +526,12 @@ def main() -> None:
             if args.output_tokens >= 124 and (audit_stats["attempted"] - audit_stats["accepted"] != 12
                                               or not audit_stats["accepted"]):
                 raise SystemExit("verification did not exercise every rollback and acceptance case")
-        if args.compare_sparse_qsa_graph:
+        if args.compare_scalar_kernels:
+            digest = profiles[0]["decode_logits"]
+            if (digest["rows"] != args.output_tokens - 1 or profiles[1]["decode_logits"] != digest
+                    or not scalar_control.sparse_replays or not model.sparse_segments.sparse_replays):
+                raise SystemExit("scalar comparison requires two graph arms and identical full Decode logits")
+        if args.compare_sparse_qsa_graph or args.compare_scalar_kernels:
             expected_calls = len(model.sparse_segments.sparse) * (args.output_tokens - 1)
             if baseline["calls"] != expected_calls or any(t["phases"] != trials[0]["phases"] for t in trials):
                 raise SystemExit("sparse graph comparison changed the number of selections or phase counters")

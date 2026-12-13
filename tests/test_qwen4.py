@@ -839,3 +839,90 @@ def test_host_ple_hash_preserves_signed_remainder_and_eos() -> None:
             expected.extend(int(mixed.remainder(sizes[i])) + offsets[i]
                             for i in range(2 * (position - 1), 2 * position))
         assert ple_row_ids(history, eos, multipliers, sizes, offsets) == expected
+
+
+@pytest.mark.skipif(not torch.cuda.is_available() or not torch.version.hip, reason="requires ROCm")
+@pytest.mark.parametrize(("rows", "width"), [(8192, 256), (2048, 512), (512, 2048), (1024, 2048),
+                                             (260, 8192), (256, 8192)])
+def test_wave_projection_matches_ordered_fp32_and_torch(rows: int, width: int) -> None:
+    from mini_pd_engine.qwen4_int8 import integer_q8_projection
+
+    if torch.cuda.get_device_properties(0).gcnArchName.split(":")[0] != "gfx1151":
+        pytest.skip("requires gfx1151 wave reduction order")
+    rng = torch.Generator(device="cuda").manual_seed(139 + rows)
+    codes = torch.randint(-128, 128, (rows, width), generator=rng, device="cuda", dtype=torch.int8)
+    factors = torch.randn((rows, width // 32), generator=rng, device="cuda", dtype=torch.float16) / 128
+    for tokens in (0, 1, 4):
+        x = torch.randn((tokens, width), generator=rng, device="cuda", dtype=torch.bfloat16)
+        x[..., :32] = 0
+        expected = torch.empty((tokens, rows), device="cuda", dtype=torch.float32)
+        actual = torch.empty_like(expected)
+        integer_q8_projection(x, codes, factors, expected)
+        integer_q8_projection(x, codes, factors, actual, wave=True)
+        assert torch.equal(actual.view(torch.int32), expected.view(torch.int32))
+        if tokens == 1:
+            groups = x.float().reshape(-1, 32)
+            maximum = groups.abs().amax(-1, keepdim=True)
+            divisor = torch.where(maximum > 0, maximum, 1)
+            quant = (groups.abs() * 127 / divisor + 0.5).floor() * groups.sign()
+            dense = codes.float().reshape(rows, -1, 32) * factors.float().unsqueeze(-1)
+            reference = dense.flatten(1) @ (quant * (maximum / 127)).flatten()
+            torch.testing.assert_close(actual[0], reference, atol=0.0002, rtol=0.00004)
+
+
+@pytest.mark.skipif(not torch.cuda.is_available() or not torch.version.hip, reason="requires ROCm")
+@torch.inference_mode()
+def test_resident_mlp_reuses_q8_activations_and_preserves_order() -> None:
+    from mini_pd_engine.qwen4_q4k import packed_expert_forward, resident_routing
+    from mini_pd_engine.qwen4_q8 import JoinedSharedExpert, Q8Projection
+    from mini_pd_engine.qwen4_sparse_graph import decode_mlp
+
+    if torch.cuda.get_device_properties(0).gcnArchName.split(":")[0] != "gfx1151":
+        pytest.skip("requires gfx1151")
+    rng = torch.Generator(device="cuda").manual_seed(375)
+    packed = torch.randint(0, 256, (8, 1024 * 8 + 2048 * 2, 144), generator=rng, device="cuda", dtype=torch.uint8)
+    factors = packed[..., :4].view(torch.float16)
+    factors.copy_(torch.rand(factors.shape, generator=rng, device="cuda") / 8192)
+
+    def projection(rows: int, width: int) -> Q8Projection:
+        codes = torch.randint(-127, 128, (rows, width), generator=rng, device="cuda", dtype=torch.int8)
+        scales = torch.rand((rows, width // 32), generator=rng, device="cuda", dtype=torch.float16) / 1024
+        proj = Q8Projection(codes, scales)
+        proj.integer_activations = True
+        return proj
+
+    ref = nn.Module()
+    ref.gate_proj = projection(512, 2048)
+    ref.up_proj = projection(512, 2048)
+    ref.down_proj = projection(2048, 512)
+    ref.act_fn = torch.nn.functional.silu
+    shared = JoinedSharedExpert(ref)
+    shared.joined.wave_decode = True
+    weights = torch.randn((1, 2048), generator=rng, device="cuda", dtype=torch.bfloat16) / 64
+    slab = packed.flatten(1)
+    experts = SimpleNamespace(
+        layer=0, activation_bits="all", device_routing=True, tune_rows=True,
+        packed=SimpleNamespace(resident_experts=8, slab=slab, hits=0), down=SimpleNamespace(shape=(8, 2048, 512)),
+    )
+    for i in range(10):
+        x = torch.randn((1, 2048), generator=rng, device="cuda", dtype=torch.bfloat16)
+        if not i:
+            x.zero_()
+        scores = torch.rand((1, 8), generator=rng, device="cuda").bfloat16()
+        routes = torch.randperm(8, generator=rng, device="cuda").view(1, 8)
+        mlp = SimpleNamespace(
+            gate=lambda _: (None, scores, routes), experts=experts, shared_expert=shared,
+            shared_expert_gate=SimpleNamespace(weight=weights),
+        )
+        routed = packed_expert_forward(
+            x, slab, resident_routing(routes, 0), scores, 512, activation_bits="all", tune_rows=True,
+        )
+        gate = torch.zeros(1)
+        # A sequential FP32 FMA reference, including the final BF16 cast.
+        for product in (x.cpu().float() * weights.cpu().float()).flatten():
+            gate.add_(product)
+        shared_ref = ref.down_proj(ref.act_fn(ref.gate_proj(x)) * ref.up_proj(x))
+        expected = routed + shared_ref * gate.cuda().bfloat16().sigmoid()
+        actual = decode_mlp(mlp, x.view(1, 1, 2048))
+        assert torch.equal(actual.view(1, -1).view(torch.int16), expected.view(torch.int16))
+    assert experts.packed.hits == 80

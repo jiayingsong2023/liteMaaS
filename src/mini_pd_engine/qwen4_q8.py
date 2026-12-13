@@ -57,6 +57,7 @@ class Q8Projection(nn.Module):
         super().__init__()
         self.prefill_rows = prefill_rows
         self.integer_activations = False
+        self.wave_decode = False
         self.group_weight_cache = ""
         self.fused_prefill_dequant = False
         self.register_buffer("codes", codes, persistent=False)
@@ -77,7 +78,7 @@ class Q8Projection(nn.Module):
 
                 integer_q8_projection(
                     hidden.contiguous(), self.codes, self.scales, result,
-                    group_weight_cache=".cg" if global_cache else self.group_weight_cache,
+                    group_weight_cache=".cg" if global_cache else self.group_weight_cache, wave=self.wave_decode,
                 )
                 return result
             tile_rows, tile_cols = 4, min(256, width)
@@ -143,8 +144,8 @@ def qsa_qkv_from_shared_quantization(
     codes, scales = quantize_q8_projection_input(hidden.contiguous())
     q = hidden.new_empty((*hidden.shape[:-1], query.codes.shape[0]))
     kv = hidden.new_empty((*hidden.shape[:-1], key_value.codes.shape[0]))
-    integer_q8_projection_from_codes(codes, scales, query.codes, query.scales, q)
-    integer_q8_projection_from_codes(codes, scales, key_value.codes, key_value.scales, kv)
+    integer_q8_projection_from_codes(codes, scales, query.codes, query.scales, q, wave=query.wave_decode)
+    integer_q8_projection_from_codes(codes, scales, key_value.codes, key_value.scales, kv, wave=key_value.wave_decode)
     k, v = kv.chunk(2, dim=-1)
     return q, k, v
 

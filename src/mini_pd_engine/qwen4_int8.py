@@ -95,7 +95,8 @@ def _integer_matvec(
 def integer_projection(
     hidden: torch.Tensor, slab: torch.Tensor, routing: torch.Tensor, output: torch.Tensor,
     *, offset: int = 0, shared: bool = True, fused_swiglu: bool = False, tune_rows: bool = False,
-) -> None:
+) -> tuple[torch.Tensor, torch.Tensor]:
+    """Return the activation codes and scales so a Q8 expert can reuse them."""
     experts = hidden.numel() // hidden.shape[-1]
     width = hidden.shape[-1] // 2 if fused_swiglu else hidden.shape[-1]
     routes, rows = output.shape
@@ -113,6 +114,7 @@ def integer_projection(
         routing, codes, scales, sums, output, slab.shape[1], offset, width, rows, tile_rows, pairs, shared,
         FULL_ROWS=full_rows, num_warps=4,
     )
+    return codes, scales
 
 
 @triton.jit
@@ -140,6 +142,39 @@ def _q8_matvec(Weights, Factors, Codes, Scales, Output, K: tl.constexpr, N: tl.c
         )
         acc += dot * factor.to(tl.float32) * scale[None, :]
     tl.store(Output + row, tl.sum(acc, 1), row < N)
+
+
+@triton.jit
+def _q8_wave_row(
+    Weights, Factors, Codes, Scales, Output, row, K: tl.constexpr, CACHE: tl.constexpr,
+):
+    # gfx1151: one 32-lane wave per output row, two signed dot4 words per lane.
+    # W [row][K/256 tiles][64 words]   F [row][K/256 tiles][8 scales]
+    # X      [K/256 tiles][64 words]   S      [K/256 tiles][8 scales]
+    word = tl.arange(0, 64)
+    acc = tl.full((64,), 0.0, tl.float32)
+    for start in range(0, K // 4, 64):
+        j = start + word
+        weight = tl.load(Weights + row * (K // 4) + j, cache_modifier=CACHE)
+        code = tl.load(Codes + j)
+        factor = tl.load(Factors + row * (K // 32) + j // 8).to(tl.float32)
+        scale = tl.load(Scales + j // 8)
+        dot = tl.inline_asm_elementwise(
+            "v_dot4_i32_iu8 $0, $1, $2, 0 neg_lo:[1,1,0]", "=v,v,v",
+            [weight, code], dtype=tl.int32, is_pure=True, pack=1,
+        )
+        acc = tl.fma(dot.to(tl.float32) * factor, scale, acc)
+    # Match the 4x64 kernel's FP32 tree (XOR 32,4,2,1,16,8). Fold the
+    # halves first, then map the wave's XOR 8,4,2,1,16 to 4,2,1,16,8.
+    pairs = tl.sum(tl.reshape(acc, (2, 32)), 0)
+    lane = tl.arange(0, 32)
+    permuted = tl.gather(pairs, ((lane >> 1) & 7) + (lane & 1) * 16 + (lane >> 4) * 8, axis=0)
+    tl.store(Output + row, tl.sum(permuted, 0))
+
+
+@triton.jit
+def _q8_wave_matvec(Weights, Factors, Codes, Scales, Output, K: tl.constexpr, CACHE: tl.constexpr):
+    _q8_wave_row(Weights, Factors, Codes, Scales, Output, tl.program_id(0), K, CACHE)
 
 
 @triton.jit
@@ -188,7 +223,7 @@ def quantize_q8_projection_input(hidden: torch.Tensor) -> tuple[torch.Tensor, to
 
 def integer_q8_projection_from_codes(
     codes: torch.Tensor, scales: torch.Tensor, weights: torch.Tensor, factors: torch.Tensor, output: torch.Tensor,
-    *, group_weight_cache: str = "",
+    *, group_weight_cache: str = "", wave: bool = False,
 ) -> None:
     rows, width = weights.shape
     tokens = output.numel() // rows
@@ -199,6 +234,9 @@ def integer_q8_projection_from_codes(
         _q8_grouped_matvec[(tokens * triton.cdiv(rows, 2),)](
             packed, factors, codes, scales, output, width, rows, group_weight_cache, TOKENS=tokens, num_warps=4,
         )
+    elif wave and tokens == 1 and width in (256, 512, 2048, 8192):
+        hint = ".cg" if width in (256, 8192) or (width == 2048 and rows >= 1024) else ""
+        _q8_wave_matvec[(rows,)](packed, factors, codes, scales, output, width, hint, num_warps=1)
     else:
         _q8_matvec[(tokens * triton.cdiv(rows, 4),)](
             packed, factors, codes, scales, output, width, rows, 4, min(64, width // 4), TOKENS=tokens, num_warps=4,
@@ -207,9 +245,11 @@ def integer_q8_projection_from_codes(
 
 def integer_q8_projection(
     hidden: torch.Tensor, weights: torch.Tensor, factors: torch.Tensor, output: torch.Tensor,
-    *, group_weight_cache: str = "",
+    *, group_weight_cache: str = "", wave: bool = False,
 ) -> None:
     if hidden.numel() == 0:
         return
     codes, scales = quantize_q8_projection_input(hidden)
-    integer_q8_projection_from_codes(codes, scales, weights, factors, output, group_weight_cache=group_weight_cache)
+    integer_q8_projection_from_codes(
+        codes, scales, weights, factors, output, group_weight_cache=group_weight_cache, wave=wave,
+    )

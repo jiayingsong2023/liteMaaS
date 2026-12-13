@@ -9,6 +9,8 @@ from triton import language as tl
 from triton.language.extra import libdevice
 
 from .qwen4_hyper import inject_residual
+from .qwen4_int8 import _q8_wave_row, _quantize32, integer_projection, integer_q8_projection_from_codes
+from .qwen4_q4k import _combine, resident_routing
 from .qwen4_qsa import _expand_index_groups, _rank_index_groups, indexed_attention, pool_index_group
 
 
@@ -64,10 +66,60 @@ def add_shared(routed: torch.Tensor, shared: torch.Tensor, gate: torch.Tensor) -
     return output
 
 
+@triton.jit
+def _shared_projection(X, GateWeight, Gate, Weights, Factors, Codes, Scales, Proj):
+    # Grid [ordered gate | 512 gate rows | 512 up rows].
+    # One wave per CTA. The scalar gate overlaps independent Q8 dot products.
+    if tl.program_id(0) == 0:
+        _shared_gate(X, GateWeight, Gate, 2048, 8)
+        return
+    _q8_wave_row(Weights, Factors, Codes, Scales, Proj, tl.program_id(0) - 1, 2048, ".cg")
+
+
+def _resident_mlp(mlp: nn.Module, x: torch.Tensor) -> torch.Tensor:
+    """One 2048-wide row, eight resident Q4_K routes and one Q8 shared expert."""
+    _, scores, routes = mlp.gate(x)
+    experts = mlp.experts
+    packed = experts.packed
+    packed.hits += routes.numel()
+    routing = resident_routing(routes, experts.layer * packed.resident_experts)
+    gate_up = x.new_empty((routes.numel(), 1024))
+    codes, scales = integer_projection(x, packed.slab, routing, gate_up, tune_rows=experts.tune_rows)
+    routed = x.new_empty((routes.numel(), 2048))
+    integer_projection(
+        gate_up, packed.slab, routing, routed, offset=1024 * (2048 // 256 * 144),
+        shared=False, fused_swiglu=True, tune_rows=experts.tune_rows,
+    )
+
+    joined = mlp.shared_expert.joined
+    down = mlp.shared_expert.reference.down_proj
+    gate = x.new_empty((1, 1))
+    projected = x.new_empty((1, 1024))
+    _shared_projection[(1025,)](
+        x.view(torch.uint64), mlp.shared_expert_gate.weight.view(torch.uint64), gate,
+        joined.codes.view(torch.uint32), joined.scales, codes, scales, projected, num_warps=1,
+    )
+    # All readers have consumed the 2048-wide row. Reuse its storage for the
+    # 512-wide SwiGLU input, retaining both intermediate BF16 roundings.
+    _quantize32[(1, 16)](projected, codes, scales, None, 512, WITH_SUMS=False, SWIGLU=True, num_warps=1)
+    shared = torch.empty_like(x)
+    integer_q8_projection_from_codes(codes, scales, down.codes, down.scales, shared, wave=True)
+    out = torch.empty_like(x)
+    _combine[(8,)](
+        routed, routing, scores, out, 2048, routes.numel(), 256, shared, gate, num_warps=4, enable_fp_fusion=False,
+    )
+    return out
+
+
 def decode_mlp(mlp: nn.Module, hidden: torch.Tensor) -> torch.Tensor:
     """Use the ordered gate only within the optimized Decode graphs."""
     x = hidden.view(-1, hidden.shape[-1])
     if x.shape[0] == 1:
+        joined = getattr(mlp.shared_expert, "joined", None)
+        if (joined is not None and joined.wave_decode and joined.codes.shape == (1024, 2048)
+                and mlp.experts.activation_bits == "all" and mlp.experts.device_routing
+                and mlp.experts.down.shape[-1] == 512):
+            return _resident_mlp(mlp, x).view_as(hidden)
         shared = mlp.shared_expert(x)
         _, scores, routes = mlp.gate(x)
         routed = mlp.experts(x, routes, scores)

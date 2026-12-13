@@ -885,6 +885,37 @@ For the 4K varied prompt, use `--prompt-tokens 3583 --context-tokens 4096 --prom
 
 [Raw Decode trials and checks](../benchmarks/results/2026-12-13/qwen4-sparse-graph/)
 
+### Qwen4 single-token Decode on varied output
+
+The main workload uses seed 113, a 32,253-token prompt and 512 greedy output tokens on a single Radeon 8060S. The 512 outputs contain 220 distinct IDs. Both arms process exactly one pending token per step. Suffix proposals, MTP, replay IDs and EOS stopping are disabled. All 511 intervals after the first token count toward throughput. This measures warmed Decode and excludes Prefill and graph capture.
+
+| Prompt / output | Pairs | Scalar control | New kernels | Median paired gain | P95 interval, control / new |
+|---|---:|---:|---:|---:|---:|
+| 32,253 / 512 | 3 | 30.07 tok/s | 31.75 tok/s | +5.46% | 34.79 / 32.71 ms |
+| 3,583 / 512 | 1 | 30.78 tok/s | 32.60 tok/s | +5.91% | 33.86 / 31.96 ms |
+
+**What changed.** In the small Q8 projections the old four-row kernel converted between weight and scale layouts inside the accumulation loop. The new gfx1151 path assigns a 32-lane wave to each output row. It keeps the original FP32 multiply and fused multiply-add order. A final lane permutation reproduces the old reduction tree. The grouped projections for GDN and the language model head retain their existing kernels.
+
+For the resident MoE path, the Q4_K gate/up projection returns its activation codes and scales for the Q8 shared expert. The ordered scalar gate runs alongside the shared projection. The shared expert reuses the input buffers for its 512-channel SwiGLU quantization. The final routed sum includes the shared contribution with its original BF16 roundings. The fused gate used 49 vector registers per thread with eight-way loop unrolling. A trial with sixteen-way unrolling used 66 and was dropped.
+
+**Accuracy and remaining cost.** The three paired 32K gains were 5.26%, 6.27% and 5.46%. Each timed sequence matched the 512 archived IDs from commit `3f47fb3`. The separate checks matched both the control and the archived SHA-256 digests of 511 full-vocabulary logit rows and 5,110 ordered QSA selections. Packed bytes read and expert cache hits and misses matched in both arms. The locked suite passed 257 tests with four overlay-dependent skips. All 94 Qwen4 tests passed with the Transformers overlay.
+
+The 32K result still needs a reduction from 31.49 to 25.00 ms per token to reach 40 tok/s. The median of the last 24 profiled steps fell from 33.04 to 31.12 ms. Recurrent graph segments fell from 18.92 to 17.70 ms and sparse layers from 10.32 to 9.73 ms. These segments include hyper-connections and MoE. Ranking and history updates accounted for 1.40 ms within the sparse layers. Individual stage medians need not sum to the median step time. These diagnostic HIP events are separate from the throughput trials.
+
+**Reproduction.** Start with the [native flags and Transformers overlay](#qwen4-gdn-q8-decode-profiling-and-weight-reads). Use the same model and all three GGUF shards.
+
+```bash
+PYTHONPATH="$QWEN4_OVERLAY" uv run --locked --offline python benchmarks/run_qwen4_decode.py "${native_flags[@]}" \
+  --tune-expert-rows --fuse-gdn-output-norm --indexed-qsa-prefill \
+  --prompt-tokens 32253 --context-tokens 32768 --prompt-seed 113 --rounds 3 \
+  --sparse-qsa-graph --compare-scalar-kernels --reuse-prefill --profile-qsa-steps 24 \
+  --output /tmp/qwen4-scalar-32768.json
+```
+
+Both arms clone the same Prefill state and capture independent graphs. After one warmup per arm, the starting arm alternates. The profiling requests run separately after all timed trials. The 4K check uses 3,583 input tokens, a 4,096-token capacity and one pair, omitting `--indexed-qsa-prefill` and `--profile-qsa-steps`. The archived reports store one prompt hash in place of the repeated input arrays.
+
+[Raw single-token measurements](../benchmarks/results/2026-12-13/qwen4-scalar-kernels/)
+
 ### Qwen4 greedy suffix verification on gfx1151
 
 The batch-one 32K Decode target was **40 tok/s** on the Radeon 8060S, starting from sparse graphs at commit `9e4e02c`. The throughput improvement depends on repeated output. The fixed benchmark cycles through just four IDs. A second 32K prompt produced 220 distinct output IDs.

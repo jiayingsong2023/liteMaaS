@@ -672,6 +672,10 @@ def load_reference(
     sparse_segments = None
     if sparse_qsa_capacity:
         assert packed is not None
+        if integer_q8_projections:
+            for projection in model.modules():
+                if isinstance(projection, Q8Projection):
+                    projection.wave_decode = True
         if any(layer.ple is not None and hasattr(layer, "self_attn") for layer in model.model.layers):
             raise ValueError("sparse QSA graphs require separate PLE and QSA layers")
         sparse_segments = SegmentedDecode(

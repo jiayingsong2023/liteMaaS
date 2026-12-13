@@ -4,6 +4,7 @@ import torch
 from torch.nn import functional as F
 import triton
 from triton import language as tl
+from triton.language.extra import libdevice
 
 
 @triton.jit
@@ -43,7 +44,10 @@ def _matvec(
 
 
 @triton.jit
-def _combine(Values, Routing, Scores, Output, WIDTH: tl.constexpr, ROUTES: tl.constexpr, TILE: tl.constexpr):
+def _combine(
+    Values, Routing, Scores, Output, WIDTH: tl.constexpr, ROUTES: tl.constexpr, TILE: tl.constexpr,
+    Shared=None, Gate=None,
+):
     # Tile over output columns. Expert rows are ordered by expert ID as in the reference.
     col = tl.program_id(0) * TILE + tl.arange(0, TILE)
     dtype: tl.constexpr = Values.dtype.element_ty
@@ -54,6 +58,12 @@ def _combine(Values, Routing, Scores, Output, WIDTH: tl.constexpr, ROUTES: tl.co
         value = tl.load(Values + expert * WIDTH + col, col < WIDTH, 0).to(tl.float32)
         weighted = (value * score).to(dtype).to(tl.float32)
         result = (result + weighted).to(dtype).to(tl.float32)
+    if Shared is not None:
+        # One BF16 shared output row, with one scalar gate for all tiles.
+        z = tl.load(Gate).to(tl.float32)
+        gate = tl.div_rn(1.0, 1.0 + libdevice.exp(-z)).to(dtype).to(tl.float32)
+        weighted = (tl.load(Shared + col, col < WIDTH, 0).to(tl.float32) * gate).to(dtype)
+        result += weighted.to(tl.float32)
     tl.store(Output + col, result, col < WIDTH)
 
 
