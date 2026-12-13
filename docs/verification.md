@@ -1031,6 +1031,42 @@ uv run --locked --offline python benchmarks/run_qwen4_decode.py "${native[@]}" \
 
 The archived [llama.cpp](../benchmarks/results/2026-12-13/qwen4-matched-32768/llama.json), [native](../benchmarks/results/2026-12-13/qwen4-matched-32768/native.json) and [history comparison](../benchmarks/results/2026-12-13/qwen4-matched-32768/replay.json) reports keep memory extrema and sample counts. The native reports replace repeated input arrays with a shared SHA-256 digest. The llama.cpp report retains the input IDs for replay.
 
+### Paired resident expert Prefill
+
+The native engine loads the same Q4_K_M shards on one Radeon 8060S. The control uses the [matched 32K configuration](#matched-32k-llamacpp-and-native-decode) at `6cc619e`. The candidate unpacks two routed experts together and uses the existing fused Q8 dequantization option for Prefill. Both arms use the pinned rocBLAS policy, batch one, greedy generation, seed 113, 2,048-token chunks and 512 outputs. All timed requests start with empty sequence caches. One instrumented warmup per arm precedes alternating timed pairs. Speculation and forced histories are disabled.
+
+| Prompt / output | Pairs | First token, control / new | Median paired reduction | Whole request, control / new | Decode tok/s, control / new |
+|---|---:|---:|---:|---:|---:|
+| 32,253 / 512 | 3 | 78.03 / 62.26 s | 20.35% | 92.86 / 77.72 s | 34.06 / 33.13 |
+| 3,583 / 512 | 1 | 8.49 / 6.43 s | 24.27% | 23.21 / 21.02 s | 34.70 / 35.03 |
+
+With AC power throughout the formal comparison, the three 32K time-to-first-token reductions were 20.35%, 19.85% and 20.42%. The median first token arrived 15.77 s earlier. Another 12.26 s would be needed to reach 50 s. This A/B measures both changes together. The 4K pair is a regression check. At 32K, Decode throughput was lower in all three candidate requests, with a 2.72% drop in the median despite the unchanged Decode implementation. The median total request time still fell by 15.14 s.
+
+**Expert order and memory.** One expert has 3,145,728 weights. Its expanded BF16 matrix occupies 6 MiB. The new path expands at most 12 MiB in each batch, down from 48 MiB. Both versions use the same resident packed slab. Those sizes describe only the dense weights in one batch.
+
+The paired path leaves the number of input rows for each matrix product unchanged. It concatenates the two projected row ranges for one SwiGLU activation. Once the projections have consumed their inputs, each down projection can overwrite those private rows. Inverting the stable router sort gives the rows for each token in expert ID order. A Triton kernel reads the eight contributions and explicitly rounds both the weighted value and every running sum to BF16. The kernel used 23 VGPRs per thread and no scratch space. The reference implementation handles other route counts, incompatible layouts and chunks over 2,048 tokens.
+
+**Correctness gate.** The warmups hash the complete first-token logits and the Prefill cache before Decode can modify it. They also hash physical QSA indices used by indexed Prefill, all 511 subsequent full-vocabulary logit rows and 5,110 ordered Decode QSA selections. Each timed request must reproduce all 512 greedy output IDs and phase counters from the audit. The checks run before interpreting timing results. These are regression checks against the native engine. They do not establish answer quality on natural-language prompts.
+
+Both 32K warmups matched on all 132 cached tensors, 160 indexed Prefill calls, the first-token logits and the full Decode checks. The output IDs and Decode logit and selection hashes in each context also matched the corresponding [previous measurements](../benchmarks/results/2026-12-13/qwen4-traffic/).
+
+**Isolated checks.** Nine layers used their actual routed inputs from the first 2,048 tokens on AC power. The median of the per-layer time reductions was 51.56% for the paired path compared with the eight-expert reference. All four alternatives in the sweep produced identical BF16 outputs. The locked suite passed 281 tests with four skips. All 118 Qwen4 tests passed with the Transformers overlay. The layer timings cover only routed experts.
+
+In the instrumented candidate, cumulative stream intervals were 18.69 s in QSA, 16.78 s in MoE, 16.57 s in GDN and 7.55 s in hyper-connections. Inside QSA, indexed attention took 10.59 s and the indexer 6.60 s. The initial control profile ran on battery and is retained only for diagnosis. Use the uninstrumented AC pairs above for speed comparisons.
+
+**Reproduction.** Set the [native flags and Transformers overlay](#qwen4-gdn-q8-decode-profiling-and-weight-reads). The `--compare-prefill` option keeps all Decode paths fixed. Including `--fused-q8-prefill-dequant` enables the Q8 change in the candidate only. Omit it to isolate expert scheduling.
+
+```bash
+PYTHONPATH="$QWEN4_OVERLAY" uv run --locked --offline python benchmarks/run_qwen4_decode.py "${native_flags[@]}" \
+  --tune-expert-rows --fuse-gdn-output-norm --sparse-qsa-graph --indexed-qsa-prefill \
+  --prompt-tokens 32253 --context-tokens 32768 --prompt-seed 113 --rounds 3 \
+  --compare-prefill --fused-q8-prefill-dequant --output /tmp/qwen4-paired-32768.json
+```
+
+For the shorter regression, set `--prompt-tokens 3583 --context-tokens 4096 --rounds 1` and omit `--indexed-qsa-prefill`. The archived trials retain token timestamps, IDs, phase counts, audit results and memory extrema. They replace repeated prompt IDs with the SHA-256 of the compact JSON array.
+
+[Paired Prefill measurements and audit hashes](../benchmarks/results/2026-12-13/qwen4-paired-prefill/)
+
 ### Qwen4 greedy suffix verification on gfx1151
 
 The batch-one 32K Decode target was **40 tok/s** on the Radeon 8060S, starting from sparse graphs at commit `9e4e02c`. The throughput improvement depends on repeated output. The fixed benchmark cycles through just four IDs. A second 32K prompt produced 220 distinct output IDs.

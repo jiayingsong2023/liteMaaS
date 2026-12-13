@@ -335,6 +335,7 @@ class DiskExperts(nn.Module):
         self.device_routing = device_routing
         self.activation_bits = activation_bits
         self.packed_prefill = packed_prefill
+        self.pair_experts = False
         self.tune_rows = tune_rows
 
     def forward(
@@ -361,7 +362,7 @@ class DiskExperts(nn.Module):
             self.packed.hits += top_k_index.numel()
             return packed_expert_prefill(
                 hidden_states, top_k_index, top_k_weights, self.packed.slab,
-                self.layer * self.packed.resident_experts, self.down.shape[-1],
+                self.layer * self.packed.resident_experts, self.down.shape[-1], pair_experts=self.pair_experts,
             )
         output = torch.zeros_like(hidden_states)
         for expert in top_k_index.unique().tolist():
@@ -541,6 +542,8 @@ def load_reference(
             resident_experts=cfg.num_experts if resident_routing else 0,
         )
 
+    pair_experts = bool(packed_expert_prefill and torch.version.hip and device.type == "cuda"
+                        and torch.cuda.get_device_properties(device).gcnArchName.split(":")[0] == "gfx1151")
     for layer, module in enumerate(model.model.layers):
         prefix = f"model.layers.{layer}.mlp.experts."
         gate, down = (plan.parameters[prefix + name] for name in ("gate_up_proj", "down_proj"))
@@ -550,6 +553,7 @@ def load_reference(
             layer, weights, experts, gate, down, packed, device_routing=resident_routing == "gpu", activation_bits=expert_activation,
             packed_prefill=packed_expert_prefill, tune_rows=tune_expert_rows,
         )
+        module.mlp.experts.pair_experts = pair_experts
     name, _, _ = ple_weight.rpartition(".")
     parent, _, attr = name.rpartition(".")
     setattr(model.get_submodule(parent), attr, DiskEmbedding(weights, plan.ple_tensor.name))

@@ -63,6 +63,43 @@ def capture_logits(enabled: bool) -> Iterator[dict[str, int | str]]:
     result.update(rows=len(rows), sha256=digest.hexdigest())
 
 
+@contextmanager
+def capture_prefill() -> Iterator[dict[str, Any]]:
+    """Hash Prefill outputs before Decode mutates the cache, outside timed requests."""
+    from check_qwen4_prefill_bits import cache_tensors
+    from mini_pd_engine import qwen4, qwen4_qsa
+
+    result: dict[str, Any] = {}
+    prefill = qwen4.prefill_prompt
+    attention = qwen4_qsa.indexed_prefill_attention
+    index_hash = sha256()
+    calls = 0
+
+    def raw(tensor: torch.Tensor) -> bytes:
+        return tensor.reshape(-1).view(torch.uint8).cpu().numpy().tobytes()
+
+    def record_indices(
+        query: torch.Tensor, key: torch.Tensor, value: torch.Tensor, indices: torch.Tensor, *args: Any, **kwargs: Any,
+    ) -> torch.Tensor:
+        nonlocal calls
+        calls += 1
+        index_hash.update(raw(indices))
+        return attention(query, key, value, indices, *args, **kwargs)
+
+    def record(*args: Any, **kwargs: Any) -> tuple[torch.Tensor, Any]:
+        logits, cache = prefill(*args, **kwargs)
+        result["first_logits"] = sha256(raw(logits)).hexdigest()
+        result["cache"] = {
+            key: (str(t.dtype), list(t.shape), sha256(raw(t)).hexdigest())
+            for key, t in cache_tensors(cache).items()
+        }
+        result["prefill_qsa"] = {"calls": calls, "sha256": index_hash.hexdigest()}
+        return logits, cache
+
+    with patch.object(qwen4, "prefill_prompt", record), patch.object(qwen4_qsa, "indexed_prefill_attention", record_indices):
+        yield result
+
+
 def audit_drafts(expected: list[int]) -> Callable[[list[int], int], list[int]]:
     """Correctness only. Inject a mismatch in each slot and at each group alignment."""
     def propose(output: list[int], width: int) -> list[int]:
@@ -192,6 +229,8 @@ def main() -> None:
     parser.add_argument("--compare-scalar-kernels", nargs="?", choices=("wave", "state", "traffic", "all"), const="all",
                         help="Compare wave Q8/MoE, GDN/QSA state, attention output and residual fusion, or all three")
     parser.add_argument("--compare-verify-tokens", type=int, choices=(4,))
+    parser.add_argument("--compare-prefill", action="store_true",
+                        help="Compare fresh eight-expert and paired Prefill, checking logits, cache and ordered QSA")
     parser.add_argument("--reuse-prefill", action="store_true", help="Clone one Prefill cache per Decode trial. TTFT is invalid.")
     parser.add_argument("--short-qsa-graph", action="store_true")
     parser.add_argument("--fused-gdn-conv", action="store_true")
@@ -230,6 +269,11 @@ def main() -> None:
         parser.error("verification requires --sparse-qsa-graph")
     if args.compare_scalar_kernels and not (args.sparse_qsa_graph and args.integer_q8_projections):
         parser.error("scalar kernel comparison requires sparse graphs and integer Q8 projections")
+    if args.compare_prefill and (
+        not args.sparse_qsa_graph or not args.packed_expert_prefill or args.reuse_prefill
+        or args.profile_qsa_steps or args.prefill_chunk_tokens is None or not 2 <= args.prefill_chunk_tokens <= 2048
+    ):
+        parser.error("Prefill comparison requires fresh packed sparse requests with 2..2048-token chunks")
     if args.compare_llama_history and (not args.sparse_qsa_graph or args.profile_qsa_steps):
         parser.error("history comparison requires native sparse graphs without stage profiling")
     if args.reuse_prefill and not (args.compare_sparse_qsa_graph or args.compare_verify_tokens
@@ -252,7 +296,7 @@ def main() -> None:
     comparisons = (
         args.compare_reserved_qsa_kv, args.compare_qsa_shared_q8, args.compare_gdn_q8_cache, args.compare_qsa_index,
         bool(args.compare_projection_kernels), args.compare_sparse_qsa_graph, bool(args.compare_verify_tokens),
-        bool(args.compare_scalar_kernels), bool(args.compare_llama_history),
+        bool(args.compare_scalar_kernels), bool(args.compare_llama_history), args.compare_prefill,
     )
     comparison = any(comparisons)
     if args.profile_projection_traffic and (
@@ -400,7 +444,21 @@ def main() -> None:
                 if mode != "state" and not scalar_projections:
                     raise RuntimeError("no eligible single-token Q8 projections")
 
+            prefill_audits: list[dict[str, Any]] = []
+            if args.compare_prefill:
+                from mini_pd_engine.qwen4_q8 import Q8Projection
+
+                paired_modules = [m for m in model.model.modules() if isinstance(m, DiskExperts) and m.pair_experts]
+                dequant_modules = [m for m in model.model.modules() if isinstance(m, Q8Projection) and m.fused_prefill_dequant]
+                if not paired_modules:
+                    raise RuntimeError("paired Prefill requires gfx1151 with packed GPU experts")
+
             def request(enabled: bool) -> dict[str, object]:
+                if args.compare_prefill:
+                    for expert in paired_modules:
+                        expert.pair_experts = enabled
+                    for projection in dequant_modules:
+                        projection.fused_prefill_dequant = enabled
                 sparse_graphs = model.sparse_segments
                 if args.compare_sparse_qsa_graph and not enabled:
                     sparse_graphs = None
@@ -430,9 +488,32 @@ def main() -> None:
                     prefill_chunk_tokens=args.prefill_chunk_tokens,
                 )
 
-            for _ in range(args.warmup_rounds):
+            for warmup in range(args.warmup_rounds):
                 for enabled in modes:
-                    request(enabled)
+                    if not args.compare_prefill or warmup:
+                        request(enabled)
+                        continue
+                    from profile_qwen4_decode_stages import profile_qsa_decode
+
+                    ordered: dict[str, str | int] = {}
+                    with capture_prefill() as audit, capture_logits(True) as logits, profile_qsa_decode(
+                        len(prompt) + args.output_tokens, selections=ordered,
+                    ):
+                        warm = request(enabled)
+                    audit.update(output_ids=warm["output_ids"], phases=warm["phases"],
+                                 decode_logits=logits, decode_qsa=ordered)
+                    steps = args.output_tokens - 1
+                    if (not audit["cache"] or logits["rows"] != steps or not ordered["calls"]
+                            or ordered["calls"] != steps * len(model.sparse_segments.sparse)
+                            or (args.indexed_qsa_prefill and not audit["prefill_qsa"]["calls"])):
+                        raise RuntimeError("incomplete Prefill or Decode audit")
+                    if enabled:
+                        changed = [key for key in audit if audit[key] != prefill_audits[0][key]]
+                        if changed:
+                            raise RuntimeError(f"Prefill comparison changed {changed}")
+                    prefill_audits.append(audit)
+                    print(f"audited candidate={enabled} first={audit['first_logits']} cache={len(audit['cache'])}",
+                          flush=True)
             for block in range(args.rounds):
                 for enabled in modes if block % 2 == 0 else modes[::-1]:
                     trial = request(enabled)
@@ -450,6 +531,12 @@ def main() -> None:
                     trial["sparse_qsa_graph"] = enabled if args.compare_sparse_qsa_graph else args.sparse_qsa_graph
                     if args.compare_scalar_kernels:
                         trial["scalar_kernels"] = enabled
+                    if args.compare_prefill:
+                        trial["pair_experts"] = enabled
+                        trial["fused_q8_prefill_dequant"] = enabled and args.fused_q8_prefill_dequant
+                        if any(trial[key] != prefill_audits[0][key] for key in ("output_ids", "phases")):
+                            raise RuntimeError("timed Prefill request changed tokens or phase counts")
+                        print(f"block {block + 1} candidate={enabled} TTFT={timestamps[0] / 1e9:.3f}s", flush=True)
                     if history is not None:
                         trial["llama_history"] = enabled
                     trial["block"] = block + 1
@@ -557,6 +644,8 @@ def main() -> None:
         "trials": trials,
         "memory": memory,
     }
+    if args.compare_prefill:
+        report["prefill_audits"] = prefill_audits
     args.output.write_text(json.dumps(report, indent=2) + "\n")
     if history is not None:
         # The histories can diverge. Each arm must still reproduce its own predictions.
