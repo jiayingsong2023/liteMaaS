@@ -1114,6 +1114,57 @@ For the shorter regression, set `--prompt-tokens 3583 --context-tokens 4096 --ro
 
 [QSA Prefill timings, stage profiles and audit hashes](../benchmarks/results/2026-12-13/qwen4-qsa-prefill/)
 
+### QSA Prefill vectorized KV splits
+
+The comparison uses the [previous optimized indexer and channel-first merge](#qsa-prefill-with-shared-index-keys-and-channel-first-merging) in both arms. The control uses 32-channel steps. The candidate changes the KV loads, split scheduling and temporary storage together. The same Qwen4-35B-A3B Q4_K_M model runs on a single Radeon 8060S with pinned rocBLAS, seed 113, batch one, fresh caches and 512 greedy outputs. Speculation is disabled.
+
+| Prompt / output | Pairs | First token, control / new | Median paired reduction | Whole request, control / new | Decode tok/s, control / new |
+|---|---:|---:|---:|---:|---:|
+| 32,253 / 512 | 3 | 54.86 / 50.04 s | 8.37% | 70.26 / 65.39 s | 33.17 / 33.29 |
+| 3,583 / 512 | 1 | 6.04 / 5.70 s | 5.61% | 21.13 / 20.87 s | 33.85 / 33.69 |
+
+The three 32K pairs ran in control/candidate, candidate/control and control/candidate order. First-token latency fell by 7.80%, 8.78% and 8.37%. The difference between the two medians was 4.82 s (8.78%). The three candidate times were 49.832, 50.042 and 50.383 s. One trial met the 50 s target. The median remained 42 ms above it. The 4K pair is a regression check.
+
+Both audited warmups at each context reproduced the corresponding [previous native audit](../benchmarks/results/2026-12-13/qwen4-qsa-prefill/). This covers the full first-token logits, 132 cached tensors, 160 ordered Prefill selections at 32K or 20 at 4K, 511 full-vocabulary Decode logit rows, 5,110 ordered Decode selections, phase counters and 512 output IDs. All eight timed requests reproduced their audited tokens and counters. The checks establish regression parity on these synthetic prompts.
+
+**Kernel layout.** For aligned BF16 inputs and 2,051 ordered int32 positions, the optimized kernel receives head strides in units of 16 elements. Triton can emit 128-bit vector loads without specializing on the increasing cache length. The three grid dimensions are query, split and KV head. Each workgroup still reads 64 selected token positions, bounds-checks every physical index and preserves the original FP32 softmax and high/low BF16 probability products. It processes 64 channels per iteration with one pipeline stage. The previous kernel handles incompatible strides, offsets, shapes and index types.
+
+The temporary FP32 row holds 256 values, the log2 mass and three unused floats. The merge reads four floats per lane across 64 channels, keeping the original 16 lanes along the channel axis. Up to 512 queries reuse this buffer within each 2,048-token Prefill chunk. Peak split workspace for a full chunk fell from 1,060.125 MiB to 268.125 MiB. This is the size of the partials alone. Persistent KV capacity is unchanged.
+
+**Isolated GPU checks.** The first QSA layer supplied six sets of actual queries, keys, values and ordered indices from the 32K input. Each duration below is the median of three five-sample GPU-event medians for split plus merge. All initialized FP32 partials, including log2 masses, and all final BF16 results matched the original kernel bit for bit at all six positions.
+
+| Visible tokens | Queries | Original 32 channels | Optimized 64 channels | Lower register use, 16 channels |
+|---:|---:|---:|---:|---:|
+| 2,048 | 2,048 | 42.03 ms | 19.77 ms | 33.96 ms |
+| 16,384 | 2,048 | 53.13 ms | 23.80 ms | 40.00 ms |
+| 32,253 | 1,533 | 41.62 ms | 18.74 ms | 30.57 ms |
+
+The original, optimized and lower-parallelism split kernels used 216, 158 and 124 VGPRs per thread, respectively, with zero spills. All three exceed the 64-register target. The optimized split's compiled assembly contained 24 vector `global_load_b128` instructions and no `global_load_u16` instructions. The original contained 100 `global_load_u16` instructions. Static instruction counts do not measure memory bandwidth.
+
+**Separate 32K profiles.** After a 3,581-token warmup, GPU events measured the following cumulative stream intervals. They include possible host-side gaps. The end-to-end pairs above use uninstrumented requests.
+
+| Stage | Control | Optimized |
+|---|---:|---:|
+| Indexed KV reads and split attention | 7.03 s | 2.35 s |
+| Merge | 0.91 s | 0.87 s |
+| Indexer | 1.93 s | 1.91 s |
+| QSA overall | 11.43 s | 6.70 s |
+
+Split attention took 66.5% less time and QSA overall took 41.4% less. The candidate used 620 launches with a `(512, 33, 2)` grid and ten with a `(509, 33, 2)` grid, covering all 32,253 queries at all ten QSA layers. Its MoE and GDN intervals were 16.89 and 16.73 s. The locked suite passed 287 tests with five skips. All 125 Qwen4 tests passed under the Transformers overlay. Tests include misalignment fallback, fully masked splits, out-of-bounds indices, workspace reuse, FP32 partials and comparison with PyTorch SDPA.
+
+**Reproduction.** Use the [native flags](#qwen4-gdn-q8-decode-profiling-and-weight-reads) with the same Transformers overlay. The previous `--compare-prefill qsa` comparison retains the original 32-channel split in both arms.
+
+```bash
+PYTHONPATH="$QWEN4_OVERLAY" uv run --locked --offline python benchmarks/run_qwen4_decode.py "${native_flags[@]}" \
+  --tune-expert-rows --fuse-gdn-output-norm --sparse-qsa-graph --indexed-qsa-prefill \
+  --prompt-tokens 32253 --context-tokens 32768 --prompt-seed 113 --rounds 3 \
+  --compare-prefill split --fused-q8-prefill-dequant --output /tmp/qwen4-kv-split-32768.json
+```
+
+For the shorter check, use `--prompt-tokens 3583 --context-tokens 4096 --rounds 1`. The standalone `benchmarks/profile_qwen4_prefill.py` profiler also accepts `--qsa-split-channels 16`, `32` or `64` for its repeated prompt.
+
+[KV split timings, stage profiles, layer sweep and correctness hashes](../benchmarks/results/2026-12-13/qwen4-kv-split/)
+
 ### Qwen4 greedy suffix verification on gfx1151
 
 The batch-one 32K Decode target was **40 tok/s** on the Radeon 8060S, starting from sparse graphs at commit `9e4e02c`. The throughput improvement depends on repeated output. The fixed benchmark cycles through just four IDs. A second 32K prompt produced 220 distinct output IDs.

@@ -50,7 +50,7 @@ def _decode_split(
 @triton.jit
 def _merge_splits(
     PARTIAL, OUTPUT, splits, SPLIT_TILE: tl.constexpr, DIM: tl.constexpr, CHANNELS: tl.constexpr,
-    CHANNEL_FIRST: tl.constexpr = False,
+    CHANNEL_FIRST: tl.constexpr = False, ROW_EXTRA: tl.constexpr = 1,
 ):
     # Partial: [query head][split][DIM normalized channels, log2 softmax mass]
     # CTA (query head, channel group): [split tile] x [CHANNELS]
@@ -60,7 +60,7 @@ def _merge_splits(
     group = tl.program_id(0) if CHANNEL_FIRST else tl.program_id(1)
     split = tl.arange(0, SPLIT_TILE)
     channel = group * CHANNELS + tl.arange(0, CHANNELS)
-    row = PARTIAL + (head * splits + split) * (DIM + 1)
+    row = PARTIAL + (head * splits + split) * (DIM + ROW_EXTRA)
     mass = tl.load(row + DIM, split < splits, -float("inf"))
     maximum = tl.max(mass, axis=0)
     shift = tl.where(maximum == -float("inf"), 0.0, maximum)

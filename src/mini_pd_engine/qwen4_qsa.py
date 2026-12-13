@@ -91,20 +91,28 @@ def _prefill_indexed_split(
     QTS: tl.constexpr, KTS: tl.constexpr, VTS: tl.constexpr,
     HEADS: tl.constexpr, GROUP: tl.constexpr, KV_HEADS: tl.constexpr, DIM: tl.constexpr,
     SELECTED: tl.constexpr, SPLITS: tl.constexpr, TILE: tl.constexpr, SCALE2: tl.constexpr,
+    VECTOR: tl.constexpr, STEP: tl.constexpr, ROW_EXTRA: tl.constexpr,
 ):
     # CTA [heads sharing one KV head][one tile of the query's selected KV rows].
     # Q [head][query][channel], K/V [KV head][physical token][channel].
-    query = tl.program_id(0) // KV_HEADS
-    kv_head = tl.program_id(0) % KV_HEADS
+    # Vector grid [query, split, KV head] keeps neighboring CTAs on the same K/V.
+    # Head strides in 16-element units expose alignment without specializing on length.
+    if VECTOR:
+        query = tl.program_id(0)
+        kv_head = tl.program_id(2)
+        qhs, khs, vhs = qhs * 16, khs * 16, vhs * 16
+    else:
+        query = tl.program_id(0) // KV_HEADS
+        kv_head = tl.program_id(0) % KV_HEADS
     split = tl.program_id(1)
     lanes = tl.arange(0, 16)
     head = kv_head * GROUP + lanes
-    channel = tl.arange(0, 32)
+    channel = tl.arange(0, STEP)
     logical = split * TILE + tl.arange(0, TILE)
     physical = tl.load(Indices + query * SELECTED + logical, logical < SELECTED, -1)
     live = (physical >= 0) & (physical < LENGTH)
     score = tl.full((16, TILE), 0.0, tl.float32)
-    for start in tl.range(0, DIM, 32, loop_unroll_factor=1):
+    for start in tl.range(0, DIM, STEP, loop_unroll_factor=1):
         dim = start + channel
         q = tl.load(Q + head[:, None] * qhs + query * QTS + dim[None, :], lanes[:, None] < GROUP, 0)
         k = tl.load(K + kv_head * khs + physical[:, None] * KTS + dim[None, :], live[:, None], 0)
@@ -118,8 +126,8 @@ def _prefill_indexed_split(
     high = probs.to(tl.bfloat16)
     low = (probs - high.to(tl.float32)).to(tl.bfloat16)
     denom = tl.where(mass > 0, mass, 1.0)
-    row = ((query * HEADS + head) * SPLITS + split) * (DIM + 1)
-    for start in tl.range(0, DIM, 32, loop_unroll_factor=1):
+    row = ((query * HEADS + head) * SPLITS + split) * (DIM + ROW_EXTRA)
+    for start in tl.range(0, DIM, STEP, loop_unroll_factor=1):
         dim = start + channel
         v = tl.load(V + kv_head * vhs + physical[:, None] * VTS + dim[None, :], live[:, None], 0)
         value = tl.dot(low, v, tl.dot(high, v)) / denom[:, None]
@@ -129,9 +137,9 @@ def _prefill_indexed_split(
 
 def indexed_prefill_attention(
     query: torch.Tensor, key: torch.Tensor, value: torch.Tensor, indices: torch.Tensor, scale: float,
-    *, tile: int = 64, channel_first: bool = True,
+    *, tile: int = 64, channel_first: bool = True, split_channels: int = 64,
 ) -> torch.Tensor:
-    """Compute grouped masked attention using the indexer's physical KV rows."""
+    """Read selected KV rows. Use 32 channels for the original kernel, 16 for lower register use."""
     _, heads, length, width = query.shape
     kv_heads = key.shape[1]
     selected = indices.shape[-1]
@@ -140,29 +148,44 @@ def indexed_prefill_attention(
             or any(t.shape[0] != 1 or t.stride(-1) != 1 or t.dtype != torch.bfloat16 for t in (query, key, value))
             or key.shape != value.shape or key.shape[-1] != width or tile not in (16, 64)):
         raise ValueError("expected batch-one BF16 grouped QSA prefill with physical KV indices")
+    if split_channels not in (16, 32, 64):
+        raise ValueError("QSA split channels must be 16, 32 or 64")
     splits = triton.cdiv(selected, tile)
-    # Bound workspace and the merge kernel's 32-bit offsets even for unchunked inputs.
-    row_elements = heads * splits * (width + 1)
-    query_tile = min(length, 2048, (2**31 - 1) // row_elements)
+    vector = (
+        split_channels != 32 and channel_first and tile == 64 and selected == 2051
+        and heads == 16 and kv_heads == 2 and key.shape[2] <= 32768
+        and indices.dtype == torch.int32
+        and all(t.stride(1) % 16 == t.stride(2) % 16 == 0 and t.storage_offset() % 8 == 0
+                for t in (query, key, value))
+    )
+    # Partial [query][head][split][256 floats | log2 mass | 3 optional pad floats].
+    # 64 channels / 4 floats per lane keeps the same 16 lanes along channels
+    # as the original scalar merge. This preserves the split reduction tree.
+    extra = 4 if vector else 1
+    unit = 16 if vector else 1
+    row_elements = heads * splits * (width + extra)
+    query_tile = min(length, 512 if vector else 2048, (2**31 - 1) // row_elements)
     if query_tile == 0:
         raise ValueError("QSA Prefill split workspace exceeds the supported offset range")
-    partial = torch.empty((query_tile, heads, splits, width + 1), device=query.device, dtype=torch.float32)
+    partial = torch.empty((query_tile, heads, splits, width + extra), device=query.device, dtype=torch.float32)
     output = query.new_empty((1, length, heads, width))
-    channels = 16
+    channels = 64 if vector else 16
     for start in range(0, length, query_tile):
         end = min(start + query_tile, length)
         queries = end - start
-        _prefill_indexed_split[(queries * kv_heads, splits)](
+        split_grid = (queries, splits, kv_heads) if vector else (queries * kv_heads, splits)
+        _prefill_indexed_split[split_grid](
             query[:, :, start:end], key, value, indices[:, start:end].contiguous(), partial, key.shape[2],
-            query.stride(1), key.stride(1), value.stride(1),
+            query.stride(1) // unit, key.stride(1) // unit, value.stride(1) // unit,
             query.stride(2), key.stride(2), value.stride(2), heads, heads // kv_heads, kv_heads,
-            width, selected, splits, tile, scale * log2(e), num_warps=8 if tile == 16 else 4,
+            width, selected, splits, tile, scale * log2(e), vector, split_channels if vector else 32, extra,
+            num_warps=8 if tile == 16 else 4, num_stages=1 if vector else 2,
         )
         # The secondary grid dimension is limited to 65535 on some devices.
         contiguous = channel_first and queries * heads <= 65535
         grid = (width // channels, queries * heads) if contiguous else (queries * heads, width // channels)
         _merge_splits[grid](
-            partial, output[:, start:end], splits, triton.next_power_of_2(splits), width, channels, contiguous,
+            partial, output[:, start:end], splits, triton.next_power_of_2(splits), width, channels, contiguous, extra,
             num_warps=4,
         )
     return output
@@ -377,6 +400,7 @@ class SingleTokenQSA(nn.Module):
         # With inherited BLAS, hipBLASLt can accumulate flattened GEMM and
         # broadcast BMM differently. Only the pinned rocBLAS runner opts in.
         self.optimize_prefill = indexed_prefill and optimize_prefill
+        self.prefill_split_channels = 64
         self.shared_q8 = shared_q8
         self.joined_kv = None
         if shared_q8:
@@ -436,7 +460,10 @@ class SingleTokenQSA(nn.Module):
                     hidden_states=hidden_states, position_embeddings=position_embeddings,
                     attention_mask=attention_mask, cache=cache, **kwargs,
                 )
-            output = indexed_prefill_attention(q, k, v, selection, layer.scaling, channel_first=self.optimize_prefill)
+            output = indexed_prefill_attention(
+                q, k, v, selection, layer.scaling, channel_first=self.optimize_prefill,
+                split_channels=self.prefill_split_channels,
+            )
             return layer.o_proj(output.flatten(2) * gate.reshape(1, length, -1).sigmoid()), None
 
         count = k.shape[-2]

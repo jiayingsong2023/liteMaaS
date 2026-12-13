@@ -35,6 +35,64 @@ def test_indexed_qsa_prefill_matches_sdpa_across_split_tiles(context: int, budge
     torch.testing.assert_close(actual, expected, atol=0.002, rtol=0.018)
 
 
+@pytest.mark.skipif(not torch.cuda.is_available() or not torch.version.hip, reason="requires ROCm")
+@pytest.mark.parametrize("layout", ["aligned", "offset", "odd-stride"])
+@torch.inference_mode()
+def test_prefill_split_bits_and_workspace(layout: str, monkeypatch: pytest.MonkeyPatch) -> None:
+    from typing import Any
+
+    from mini_pd_engine.qwen4_qsa import _prefill_indexed_split, indexed_prefill_attention
+
+    if torch.cuda.get_device_properties(0).gcnArchName.split(":")[0] != "gfx1151":
+        pytest.skip("requires gfx1151")
+    rng = torch.Generator(device="cuda").manual_seed(74)
+    length = 513 if layout == "aligned" else 5
+    context = 32768
+
+    def rand(*shape: int) -> torch.Tensor:
+        return torch.randn(shape, device="cuda", dtype=torch.bfloat16, generator=rng)
+
+    query = rand(1, length, 16, 256).transpose(1, 2)
+    if layout == "offset":
+        query = rand(1, query.numel() + 1)[:, 1:].view_as(query)
+    elif layout == "odd-stride":
+        query = rand(1, 16, length, 257)[..., :256]
+    key = rand(1, 2, context, 256)
+    value = rand(1, context, 2, 256).transpose(1, 2)
+    indices = torch.randint(context, (1, length, 2051), device="cuda", dtype=torch.int32, generator=rng)
+    indices[:, 0] = -1
+    indices[:, 1, 64:] = context
+    indices[:, -1, -3:] = context - 1
+
+    # Capture only initialized columns and active queries before the next
+    # launch reuses the workspace. Compare even the FP32 log2 masses by bits.
+    launch = _prefill_indexed_split.run
+    partials: list[torch.Tensor] = []
+    grids: list[tuple[int, ...]] = []
+
+    def capture(*args: Any, **kwargs: Any) -> Any:
+        result = launch(*args, **kwargs)
+        grid = kwargs["grid"]
+        grids.append(grid)
+        rows = grid[0] if len(grid) == 3 else grid[0] // 2
+        partials.append(args[4][:rows, ..., :257].view(torch.int32).clone())
+        return result
+
+    monkeypatch.setattr(_prefill_indexed_split, "run", capture)
+    inputs = (query, key, value, indices, 0.0625)
+    baseline = indexed_prefill_attention(*inputs, split_channels=32)
+    reference = partials.pop()
+    for channels in (64, 16):
+        grids.clear()
+        partials.clear()
+        output = indexed_prefill_attention(*inputs, split_channels=channels)
+        assert grids == ([(512, 33, 2), (1, 33, 2)] if layout == "aligned" else [(length * 2, 33)])
+        assert torch.equal(torch.cat(partials), reference)
+        assert torch.equal(output.view(torch.int16), baseline.view(torch.int16))
+    with pytest.raises(ValueError, match="split channels"):
+        indexed_prefill_attention(*inputs, split_channels=128)
+
+
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="Triton requires a GPU")
 @pytest.mark.parametrize(("length", "mode"), [(13, "dense"), (2051, "dense"), (2052, "sparse"),
                                               (4096, "sparse"), (128, "masked"), (128, "empty")])

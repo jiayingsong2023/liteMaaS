@@ -229,8 +229,8 @@ def main() -> None:
     parser.add_argument("--compare-scalar-kernels", nargs="?", choices=("wave", "state", "traffic", "all"), const="all",
                         help="Compare wave Q8/MoE, GDN/QSA state, attention output and residual fusion, or all three")
     parser.add_argument("--compare-verify-tokens", type=int, choices=(4,))
-    parser.add_argument("--compare-prefill", nargs="?", const="experts", choices=("experts", "qsa"),
-                        help="Compare expert batching or indexed QSA with fresh Prefill and bitwise audits")
+    parser.add_argument("--compare-prefill", nargs="?", const="experts", choices=("experts", "qsa", "split"),
+                        help="Compare experts, QSA indexing/merge, or KV splits with fresh Prefill and bitwise audits")
     parser.add_argument("--reuse-prefill", action="store_true", help="Clone one Prefill cache per Decode trial. TTFT is invalid.")
     parser.add_argument("--short-qsa-graph", action="store_true")
     parser.add_argument("--fused-gdn-conv", action="store_true")
@@ -269,7 +269,7 @@ def main() -> None:
         parser.error("verification requires --sparse-qsa-graph")
     if args.compare_scalar_kernels and not (args.sparse_qsa_graph and args.integer_q8_projections):
         parser.error("scalar kernel comparison requires sparse graphs and integer Q8 projections")
-    if args.compare_prefill == "qsa" and not args.indexed_qsa_prefill:
+    if args.compare_prefill in ("qsa", "split") and not args.indexed_qsa_prefill:
         parser.error("QSA Prefill comparison requires --indexed-qsa-prefill")
     if args.compare_prefill and (
         not args.sparse_qsa_graph or not args.packed_expert_prefill or args.reuse_prefill
@@ -452,7 +452,7 @@ def main() -> None:
                 from mini_pd_engine.qwen4_qsa import SingleTokenQSA
 
                 qsa_modules = [m for m in model.model.modules() if isinstance(m, SingleTokenQSA) and m.indexed_prefill]
-                if args.compare_prefill == "qsa" and (
+                if args.compare_prefill in ("qsa", "split") and (
                     not qsa_modules or not all(m.optimize_prefill for m in qsa_modules)
                 ):
                     raise RuntimeError("no indexed QSA Prefill modules")
@@ -464,7 +464,10 @@ def main() -> None:
             def request(enabled: bool) -> dict[str, object]:
                 if args.compare_prefill:
                     for module in qsa_modules:
-                        module.optimize_prefill = args.compare_prefill == "qsa" and enabled
+                        module.optimize_prefill = (
+                            args.compare_prefill == "split" or (args.compare_prefill == "qsa" and enabled)
+                        )
+                        module.prefill_split_channels = 64 if args.compare_prefill == "split" and enabled else 32
                 if args.compare_prefill == "experts":
                     for expert in paired_modules:
                         expert.pair_experts = enabled
@@ -543,8 +546,9 @@ def main() -> None:
                     if args.compare_scalar_kernels:
                         trial["scalar_kernels"] = enabled
                     if args.compare_prefill:
-                        trial["optimized_qsa_prefill"] = args.compare_prefill == "qsa" and enabled
-                        trial["pair_experts"] = args.compare_prefill == "qsa" or enabled
+                        trial["optimized_qsa_prefill"] = bool(qsa_modules and qsa_modules[0].optimize_prefill)
+                        trial["qsa_split_channels"] = qsa_modules[0].prefill_split_channels if qsa_modules else None
+                        trial["pair_experts"] = args.compare_prefill != "experts" or enabled
                         trial["fused_q8_prefill_dequant"] = trial["pair_experts"] and args.fused_q8_prefill_dequant
                         if any(trial[key] != prefill_audits[0][key] for key in ("output_ids", "phases")):
                             raise RuntimeError("timed Prefill request changed tokens or phase counts")

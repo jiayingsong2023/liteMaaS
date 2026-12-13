@@ -24,7 +24,10 @@ def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--model", type=Path, required=True)
     parser.add_argument("--config", type=Path, required=True)
-    parser.add_argument("--qsa-control", action="store_true", help="Use broadcast scoring and head-first merge")
+    mode = parser.add_mutually_exclusive_group()
+    mode.add_argument("--qsa-control", action="store_true", help="Use broadcast scoring and head-first merge")
+    mode.add_argument("--qsa-split-channels", type=int, choices=(16, 32, 64), default=64,
+                      help="Use the low-register, original, or vectorized split with the optimized indexer")
     parser.add_argument("--output", type=Path, required=True)
     args = parser.parse_args()
     if not torch.version.hip or not torch.cuda.is_available():
@@ -64,10 +67,11 @@ def main() -> None:
             gdn_prefill_scan="paired-updates", blas_policy=blas_policy,
         )
 
-        if args.qsa_control:
-            for module in model.model.modules():
-                if isinstance(module, qsa.SingleTokenQSA):
-                    module.optimize_prefill = False
+        split_channels = 32 if args.qsa_control else args.qsa_split_channels
+        for module in model.model.modules():
+            if isinstance(module, qsa.SingleTokenQSA):
+                module.optimize_prefill = not args.qsa_control
+                module.prefill_split_channels = split_channels
 
         def request() -> dict[str, object]:
             return generate(
@@ -138,7 +142,7 @@ def main() -> None:
     report = {
         "model": args.model.name, "device": torch.cuda.get_device_name(device), "torch": str(torch.__version__),
         "blas_policy": blas_policy, "context_tokens": context, "prompt_pattern": pattern, "prompt_tokens": length,
-        "optimized_qsa_prefill": not args.qsa_control,
+        "optimized_qsa_prefill": not args.qsa_control, "qsa_split_channels": split_channels,
         "prefill_chunk_tokens": CHUNK_TOKENS, "scan": "paired-updates", "indexed_qsa_prefill": True,
         "requests": {},
         "chunks": timing,
