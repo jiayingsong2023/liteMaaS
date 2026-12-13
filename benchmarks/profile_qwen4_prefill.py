@@ -15,7 +15,7 @@ from transformers.models.qwen4_moe import modeling_qwen4_moe as hf
 
 from mini_pd_engine import qwen4_gdn_prefill as gdn, qwen4_prefill as moe, qwen4_qsa as qsa
 from mini_pd_engine.gguf import open_qwen4_gguf
-from mini_pd_engine.qwen4 import generate, load_reference
+from mini_pd_engine.qwen4 import configure_qwen4_blas, generate, load_reference
 from run_qwen4_comparison import PROMPTS
 from run_qwen4_gdn_prefill_ab import CHUNK_TOKENS, OUTPUT_TOKENS
 
@@ -24,11 +24,13 @@ def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--model", type=Path, required=True)
     parser.add_argument("--config", type=Path, required=True)
+    parser.add_argument("--qsa-control", action="store_true", help="Use broadcast scoring and head-first merge")
     parser.add_argument("--output", type=Path, required=True)
     args = parser.parse_args()
     if not torch.version.hip or not torch.cuda.is_available():
         parser.error("the profile requires HIP Torch and a visible GPU")
     device = torch.device("cuda", 0)
+    blas_policy = configure_qwen4_blas(device)
     context = 32768
     length = context - OUTPUT_TOKENS
     pattern = PROMPTS[-1]
@@ -59,8 +61,13 @@ def main() -> None:
             integer_q8_projections=True, fused_gdn_conv=True, direct_qsa_index=True,
             joined_quantized_projections=True, host_ple=True, bf16_hyper_gemv=True,
             packed_expert_prefill=True, indexed_qsa_prefill=True, fused_gdn_prefill=True,
-            gdn_prefill_scan="paired-updates",
+            gdn_prefill_scan="paired-updates", blas_policy=blas_policy,
         )
+
+        if args.qsa_control:
+            for module in model.model.modules():
+                if isinstance(module, qsa.SingleTokenQSA):
+                    module.optimize_prefill = False
 
         def request() -> dict[str, object]:
             return generate(
@@ -99,6 +106,12 @@ def main() -> None:
             wrap(torch.linalg, "solve_triangular", "gdn_triangular")
             wrap(moe, "unpack_experts", "expert_unpack")
             wrap(qsa, "indexed_prefill_attention", "qsa_kv_attention")
+            wrap(qsa, "prefill_indices", "qsa_indexer")
+            wrap(qsa, "_prefill_index_scores", "qsa_index_scores")
+            wrap(hf, "select_compression_indices", "qsa_select")
+            wrap(hf, "select_topk_indices", "qsa_topk")
+            wrap(qsa._prefill_indexed_split, "run", "qsa_split")
+            wrap(qsa._merge_splits, "run", "qsa_merge")
             for layer in root.model.layers:
                 wrap(layer.mlp, "forward", "moe")
                 wrap(layer.mlp.experts, "forward", "routed_experts")
@@ -124,7 +137,8 @@ def main() -> None:
     }
     report = {
         "model": args.model.name, "device": torch.cuda.get_device_name(device), "torch": str(torch.__version__),
-        "context_tokens": context, "prompt_pattern": pattern, "prompt_tokens": length,
+        "blas_policy": blas_policy, "context_tokens": context, "prompt_pattern": pattern, "prompt_tokens": length,
+        "optimized_qsa_prefill": not args.qsa_control,
         "prefill_chunk_tokens": CHUNK_TOKENS, "scan": "paired-updates", "indexed_qsa_prefill": True,
         "requests": {},
         "chunks": timing,

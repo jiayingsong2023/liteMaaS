@@ -27,6 +27,8 @@ def test_indexed_qsa_prefill_matches_sdpa_across_split_tiles(context: int, budge
     indices[..., -1] = key.shape[2]
     scale = 256 ** -0.5
     actual = indexed_prefill_attention(query, key, value, indices, scale, tile=tile)
+    baseline = indexed_prefill_attention(query, key, value, indices, scale, tile=tile, channel_first=False)
+    assert torch.equal(actual.view(torch.int16), baseline.view(torch.int16))
     expected = scaled_dot_product_attention(
         query, key.repeat_interleave(8, dim=1), value.repeat_interleave(8, dim=1), mask, scale=scale,
     ).transpose(1, 2)
@@ -416,3 +418,94 @@ def test_ordered_head_variance_matches_torch_before_and_after_rotation(heads: in
         control = normalize_rotate(row, norm, rotary)
         optimized = normalize_rotate(row, norm, rotary, ordered_rms=True)
         assert torch.equal(optimized.view(torch.int16), control.view(torch.int16))
+
+
+def test_indexed_prefill_rejects_empty_prompt() -> None:
+    from mini_pd_engine.qwen4_qsa import indexed_prefill_attention
+
+    q = torch.empty(1, 16, 0, 256, dtype=torch.bfloat16)
+    kv = torch.empty(1, 2, 0, 256, dtype=torch.bfloat16)
+    with pytest.raises(ValueError, match="QSA prefill"):
+        indexed_prefill_attention(q, kv, kv, torch.empty(1, 0, 2051, dtype=torch.int32), 0.0625)
+
+
+def _check_prefill_scores(length: int, groups: int) -> None:
+    from mini_pd_engine.qwen4_qsa import _prefill_index_scores
+
+    rng = torch.Generator(device="cuda").manual_seed(113)
+    q = torch.randn((1, length, 4, 128), generator=rng, device="cuda", dtype=torch.bfloat16)
+    pooled = torch.randn((1, groups, 128), generator=rng, device="cuda", dtype=torch.bfloat16)
+    scores = torch.matmul(q.float(), pooled.transpose(-1, -2).float().unsqueeze(1))
+    expected = scores.relu().sum(dim=-2) / 128 ** 0.5
+    assert torch.equal(_prefill_index_scores(q, pooled).view(torch.int32), expected.view(torch.int32))
+
+
+def _check_prefill_groups(ties: bool) -> None:
+    from types import SimpleNamespace
+
+    from transformers.cache_utils import Cache, DynamicCompressedLayer
+    from transformers.models.qwen4_moe import modeling_qwen4_moe as qwen4
+
+    from mini_pd_engine.qwen4_qsa import prefill_indices
+
+    config = SimpleNamespace(
+        indexer_n_heads=4, indexer_kv_heads=1, indexer_head_dim=128, indexer_budget=2048,
+        indexer_compress_ratio=4, hidden_size=64, rms_norm_eps=1e-6,
+    )
+    indexer = qwen4.Qwen4MoeTextQSAIndexer(config, 0).to(device="cuda", dtype=torch.bfloat16).eval()
+    reference, fast = (Cache(layers=[DynamicCompressedLayer()]) for _ in range(2))
+    rng = torch.Generator(device="cuda").manual_seed(113)
+    hidden = torch.randn((1, 2063, 64), generator=rng, device="cuda", dtype=torch.bfloat16)
+    if ties:
+        hidden.zero_()
+    angle = torch.randn((1, 2063, 32), generator=rng, device="cuda").repeat(1, 1, 2)
+    counts = torch.arange(2064, device="cuda").unsqueeze(0)
+    start = 0
+    for end in (2047, 2052, 2054, 2063):
+        x = hidden[:, start:end]
+        phase = angle[:, start:end]
+        position = phase.cos().bfloat16(), phase.sin().bfloat16()
+        mask = counts[:, :end + 1]
+        expected = indexer(x, position, mask, cache=reference)
+        actual = prefill_indices(indexer, x, position, mask, fast)
+        assert actual.dtype == expected.dtype == torch.int32
+        assert torch.equal(actual, expected)
+        assert torch.equal(fast.get_compression_tail(0).view(torch.int16),
+                           reference.get_compression_tail(0).view(torch.int16))
+        assert torch.equal(fast.layers[0].compressed_states["indexer"].view(torch.int16),
+                           reference.layers[0].compressed_states["indexer"].view(torch.int16))
+        start = end
+
+
+@torch.inference_mode()
+def _pinned_prefill_checks(rank: int, check_groups: bool) -> None:
+    from mini_pd_engine.qwen4 import configure_qwen4_blas
+
+    configure_qwen4_blas(torch.device("cuda", rank))
+    torch.manual_seed(113)
+    if check_groups:
+        for ties in (False, True):
+            _check_prefill_groups(ties)
+    else:
+        for shape in ((0, 0), (2, 1), (7, 513), (1533, 8064), (2048, 8192)):
+            _check_prefill_scores(*shape)
+
+
+@pytest.mark.skipif(not torch.cuda.is_available() or not torch.version.hip, reason="requires ROCm")
+@pytest.mark.parametrize("check_groups", [False, True], ids=["scores", "ordered-groups-and-cache"])
+def test_pinned_prefill_index_bits(check_groups: bool) -> None:
+    if torch.cuda.get_device_properties(0).gcnArchName.split(":")[0] != "gfx1151":
+        pytest.skip("requires gfx1151")
+    if check_groups:
+        pytest.importorskip("transformers.models.qwen4_moe.modeling_qwen4_moe")
+    # Set the rocBLAS policy before the first GEMM without changing other tests' handles.
+    torch.multiprocessing.spawn(_pinned_prefill_checks, args=(check_groups,), nprocs=1)
+
+
+def test_qsa_prefill_defaults_to_reference_indexer_without_pinned_blas() -> None:
+    from mini_pd_engine.qwen4_qsa import SingleTokenQSA
+
+    layer = torch.nn.Module()
+    assert not SingleTokenQSA(layer, indexed_prefill=True).optimize_prefill
+    assert not SingleTokenQSA(layer, optimize_prefill=True).optimize_prefill
+    assert SingleTokenQSA(layer, indexed_prefill=True, optimize_prefill=True).optimize_prefill

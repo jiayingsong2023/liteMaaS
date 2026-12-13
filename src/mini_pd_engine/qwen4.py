@@ -441,7 +441,9 @@ def load_reference(
     tune_expert_rows: bool = False,
     fuse_gdn_output_norm: bool = False,
     sparse_qsa_capacity: int = 0,
+    blas_policy: BLASPolicy = "inherit",
 ) -> ReferenceModel:
+    """Load weights. Pass the startup result of configure_qwen4_blas for pinned Prefill."""
     try:
         from transformers import Qwen4MoeForCausalLM, Qwen4MoeTextConfig
         from transformers.models.qwen4_moe.modeling_qwen4_moe import Qwen4MoeTextRotaryEmbedding
@@ -613,7 +615,7 @@ def load_reference(
             if hasattr(layer, "self_attn"):
                 layer.self_attn = SingleTokenQSA(
                     layer.self_attn, direct_index=direct_qsa_index, indexed_prefill=indexed_qsa_prefill,
-                    shared_q8=qsa_shared_q8,
+                    shared_q8=qsa_shared_q8, optimize_prefill=blas_policy == "rocblas",
                 )
     for qualified, values in plan.ple_buffers.items():
         parent, _, name = qualified.rpartition(".")
@@ -961,6 +963,7 @@ def main() -> int:
                 direct_qsa_index=args.direct_qsa_index, joined_quantized_projections=args.joined_quantized_projections,
                 host_ple=args.host_ple, bf16_hyper_gemv=args.bf16_hyper_gemv,
                 packed_expert_prefill=args.packed_expert_prefill, indexed_qsa_prefill=args.indexed_qsa_prefill,
+                blas_policy=blas_policy,
                 fused_gdn_prefill=args.fused_gdn_prefill,
                 fused_q8_prefill_dequant=args.fused_q8_prefill_dequant,
                 gdn_prefill_scan=args.gdn_prefill_scan,

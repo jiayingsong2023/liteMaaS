@@ -129,7 +129,7 @@ def _prefill_indexed_split(
 
 def indexed_prefill_attention(
     query: torch.Tensor, key: torch.Tensor, value: torch.Tensor, indices: torch.Tensor, scale: float,
-    *, tile: int = 64,
+    *, tile: int = 64, channel_first: bool = True,
 ) -> torch.Tensor:
     """Compute grouped masked attention using the indexer's physical KV rows."""
     _, heads, length, width = query.shape
@@ -158,10 +158,55 @@ def indexed_prefill_attention(
             query.stride(2), key.stride(2), value.stride(2), heads, heads // kv_heads, kv_heads,
             width, selected, splits, tile, scale * log2(e), num_warps=8 if tile == 16 else 4,
         )
-        _merge_splits[(queries * heads, width // channels)](
-            partial, output[:, start:end], splits, triton.next_power_of_2(splits), width, channels, num_warps=4,
+        # The secondary grid dimension is limited to 65535 on some devices.
+        contiguous = channel_first and queries * heads <= 65535
+        grid = (width // channels, queries * heads) if contiguous else (queries * heads, width // channels)
+        _merge_splits[grid](
+            partial, output[:, start:end], splits, triton.next_power_of_2(splits), width, channels, contiguous,
+            num_warps=4,
         )
     return output
+
+
+def _prefill_index_scores(query: torch.Tensor, pooled: torch.Tensor) -> torch.Tensor:
+    """Share one FP32 key matrix across all queries of a batch-one Prefill."""
+    # [1,T,H,D] -> [T*H,D] @ [D,groups] -> [1,T,H,groups].
+    # Keep the original head reduction and the full width (including the tail)
+    # so tied Top-k candidates see the same scores in the same positions.
+    scores = torch.mm(query.flatten(0, 2).float(), pooled[0].float().T)
+    return scores.view(*query.shape[:3], pooled.shape[1]).relu().sum(dim=-2) / query.shape[-1] ** 0.5
+
+
+def prefill_indices(
+    indexer: nn.Module, hidden: torch.Tensor, rotary: tuple[torch.Tensor, torch.Tensor],
+    mask: torch.Tensor, cache: Any, **kwargs: Any,
+) -> torch.Tensor:
+    """Score one unpadded sequence using the reference compression and selection rules."""
+    from transformers.models.qwen4_moe.modeling_qwen4_moe import (
+        apply_rotary_pos_emb, prepare_compression_groups, select_compression_indices,
+    )
+
+    length = hidden.shape[1]
+    dim, ratio = indexer.index_head_dim, indexer.compress_ratio
+    cos, sin = rotary
+    rope = cos.shape[-1]
+    q, k = indexer.index_qk_proj(hidden).split((indexer.index_n_heads * dim, dim), dim=-1)
+    q = indexer.q_layernorm(q.reshape(1, length, -1, dim))
+    q = apply_rotary_pos_emb(q, cos=cos, sin=sin, unsqueeze_dim=2)
+    states = torch.cat((k, cos.expand(1, -1, -1), sin.expand(1, -1, -1)), dim=-1)
+    groups, tail = prepare_compression_groups(
+        states, mask, group_size=ratio, tail=cache.get_compression_tail(indexer.layer_idx), **kwargs,
+    )
+    keys, cos_group, sin_group = groups.split((dim, rope, rope), dim=-1)
+    pooled = indexer.k_layernorm(keys.float().mean(dim=2).to(k.dtype))
+    pooled = apply_rotary_pos_emb(
+        pooled.unsqueeze(2), cos=cos_group[:, :, 0], sin=sin_group[:, :, 0], unsqueeze_dim=2,
+    ).squeeze(2)
+    pooled = cache.update_compressed_states(
+        pooled, indexer.layer_idx, mask, length, group_size=ratio, tail=tail, groups=groups,
+    )
+    scores = _prefill_index_scores(q, pooled)
+    return select_compression_indices(scores, mask, indexer.token_budget, group_size=ratio, **kwargs)
 
 
 def maintain_index_history(
@@ -323,11 +368,15 @@ class SingleTokenQSA(nn.Module):
 
     def __init__(
         self, reference: nn.Module, *, direct_index: bool = False, indexed_prefill: bool = False, shared_q8: bool = False,
+        optimize_prefill: bool = False,
     ) -> None:
         super().__init__()
         self.reference = reference
         self.direct_index = direct_index
         self.indexed_prefill = indexed_prefill
+        # With inherited BLAS, hipBLASLt can accumulate flattened GEMM and
+        # broadcast BMM differently. Only the pinned rocBLAS runner opts in.
+        self.optimize_prefill = indexed_prefill and optimize_prefill
         self.shared_q8 = shared_q8
         self.joined_kv = None
         if shared_q8:
@@ -376,11 +425,18 @@ class SingleTokenQSA(nn.Module):
         reserved = qsa_decode_kv.append(layer.layer_idx, cached, k, v) if qsa_decode_kv is not None and length == 1 else None
         k, v = reserved if reserved is not None else cache.update(k, v, layer.layer_idx, kwargs=kwargs)
         if prefill:
-            selection = layer.indexer(
-                hidden_states=hidden_states, position_embeddings=position_embeddings,
-                attention_mask=attention_mask, cache=cache, **kwargs,
-            )
-            output = indexed_prefill_attention(q, k, v, selection, layer.scaling)
+            indexer = layer.indexer
+            if (self.optimize_prefill and length <= 2048 and k.shape[-2] <= 32768
+                    and (indexer.index_kv_heads, indexer.index_n_heads, indexer.index_head_dim) == (1, 4, 128)):
+                selection = prefill_indices(
+                    indexer, hidden_states, position_embeddings, attention_mask, cache, **kwargs,
+                )
+            else:
+                selection = indexer(
+                    hidden_states=hidden_states, position_embeddings=position_embeddings,
+                    attention_mask=attention_mask, cache=cache, **kwargs,
+                )
+            output = indexed_prefill_attention(q, k, v, selection, layer.scaling, channel_first=self.optimize_prefill)
             return layer.o_proj(output.flatten(2) * gate.reshape(1, length, -1).sigmoid()), None
 
         count = k.shape[-2]

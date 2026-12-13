@@ -48,12 +48,18 @@ def _decode_split(
 
 
 @triton.jit
-def _merge_splits(PARTIAL, OUTPUT, splits, SPLIT_TILE: tl.constexpr, DIM: tl.constexpr, CHANNELS: tl.constexpr):
+def _merge_splits(
+    PARTIAL, OUTPUT, splits, SPLIT_TILE: tl.constexpr, DIM: tl.constexpr, CHANNELS: tl.constexpr,
+    CHANNEL_FIRST: tl.constexpr = False,
+):
     # Partial: [query head][split][DIM normalized channels, log2 softmax mass]
     # CTA (query head, channel group): [split tile] x [CHANNELS]
-    head = tl.program_id(0)
+    # Prefill grid [channel group, query head] keeps adjacent CTAs on the
+    # same split rows. Only the launch order changes, never the reduction tree.
+    head = tl.program_id(1) if CHANNEL_FIRST else tl.program_id(0)
+    group = tl.program_id(0) if CHANNEL_FIRST else tl.program_id(1)
     split = tl.arange(0, SPLIT_TILE)
-    channel = tl.program_id(1) * CHANNELS + tl.arange(0, CHANNELS)
+    channel = group * CHANNELS + tl.arange(0, CHANNELS)
     row = PARTIAL + (head * splits + split) * (DIM + 1)
     mass = tl.load(row + DIM, split < splits, -float("inf"))
     maximum = tl.max(mass, axis=0)

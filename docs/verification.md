@@ -1067,6 +1067,53 @@ For the shorter regression, set `--prompt-tokens 3583 --context-tokens 4096 --ro
 
 [Paired Prefill measurements and audit hashes](../benchmarks/results/2026-12-13/qwen4-paired-prefill/)
 
+### QSA Prefill with shared index keys and channel-first merging
+
+On gfx1151 the indexed Prefill path now scores a chunk with one FP32 matrix product. Each query head uses the same compressed keys. Flattening the token and head dimensions gives a `[tokens × 4, 128]` matrix. The product is reshaped before the original ReLU, head sum and scaling. The reference code still prepares compression groups, updates the cache and selects physical indices. The unfinished group remains in the candidate tensor so that tied scores retain their Top-k ordering.
+
+The native CLI selects this indexer for unpadded batch-one BF16 requests with `--indexed-qsa-prefill`, pinned rocBLAS, four 128-channel index heads, one index KV head, 2–2,048 queries and up to 32,768 cached tokens including the current chunk. In a fresh process with inherited BLAS, flattening changed FP32 scores and some selected positions. The inherited policy therefore keeps the reference indexer. Applications calling `load_reference` directly should pass the result of `configure_qwen4_blas` called at process startup. The loader defaults to the inherited policy.
+
+For the merge, adjacent workgroups now read neighboring 16-channel slices from the same query head. The split width, scratch layout, reduction tree and high and low BF16 probability products are unchanged. Decode retains its original grid. In isolated tests, changing warp count or padding the partial rows changed some BF16 outputs, so both changes were excluded.
+
+**Measured on one Radeon 8060S.** The native Qwen4-35B-A3B Q4_K_M workload uses seed 113, fresh sequence caches, 2,048-token chunks, batch one and greedy decoding without speculation. The 32K order was control/candidate, candidate/control, control/candidate.
+
+| Prompt / output | Pairs | First token, control / new | Median paired reduction | Whole request, control / new | Decode tok/s, control / new |
+|---|---:|---:|---:|---:|---:|
+| 32,253 / 512 | 3 | 62.25 / 54.88 s | 11.41% | 77.68 / 70.21 s | 33.10 / 33.33 |
+| 3,583 / 512 | 1 | 6.45 / 6.15 s | 4.61% | 21.54 / 21.30 s | 33.87 / 33.73 |
+
+The three paired reductions at 32K were 11.41%, 11.84% and 9.83%. The difference between the two median first-token times was 7.37 s (11.84%). The optimized median is still 4.88 s above 50 s. Median Decode P95 per token was 31.36 ms before and 31.28 ms after. The 4K pair is a shorter regression check.
+
+**Correctness.** Each arm starts with one audited request. The audits compare all first-token logits, all 132 Prefill cache tensors, the physical QSA indices in order, all 511 subsequent full-vocabulary logit rows, 5,110 ordered Decode selections, phase counters and all 512 greedy output IDs. The 32K run covers 160 indexed Prefill calls, the 4K run covers 20. Each timed request uses a fresh cache and must match the audited IDs and phase counts. The 32K audit also matched the archived paired-expert audit. The shorter run uses indexed Prefill on both sides, unlike the previous 4K expert comparison. These tests check reproducibility against native inference on synthetic inputs.
+
+**Separate 32K profiles.** A 3,581-token warmup precedes each instrumented Prefill. GPU stream events include gaps while the host prepares work. The nested stage intervals below are diagnostic. The table above uses fresh requests without these events.
+
+| Cumulative interval | Control | Optimized |
+|---|---:|---:|
+| QSA overall | 18.71 s | 11.57 s |
+| Indexer | 6.49 s | 1.91 s |
+| Indexed KV reads and split attention | 7.01 s | 7.12 s |
+| Split merge | 3.65 s | 0.96 s |
+
+The QSA interval decreased by 38.2%. In the optimized path, scoring took 1.03 s and selection took 0.66 s within the indexer. Split attention remains the largest QSA cost. The merge used 36 VGPRs per thread with zero spills. The existing 64-row split kernel used 216 VGPRs with zero spills, above the 64-register target. Its 16-row alternative changes the reduction order and requires its own accuracy check before use.
+
+The stage profiler in `benchmarks/profile_qwen4_prefill.py` exposes the same QSA stage boundaries on its own repeated prompt. Use `--qsa-control` to profile the original grid and broadcast scoring.
+
+**Regression tests.** The locked suite passed 284 tests with five skips. Under the Qwen4 Transformers overlay, all 122 Qwen4 tests passed. The tests run the FP32 score comparison in a fresh process with pinned rocBLAS and cover empty inputs, 8,192 groups, tied scores, partial groups across chunks, cache contents and both merge grids.
+
+**Reproduction.** Use the [native flags and Transformers overlay](#qwen4-gdn-q8-decode-profiling-and-weight-reads). The `qsa` comparison keeps paired experts and Q8 Prefill dequantization fixed. Bare `--compare-prefill` still runs the previous expert comparison with both QSA changes disabled.
+
+```bash
+PYTHONPATH="$QWEN4_OVERLAY" uv run --locked --offline python benchmarks/run_qwen4_decode.py "${native_flags[@]}" \
+  --tune-expert-rows --fuse-gdn-output-norm --sparse-qsa-graph --indexed-qsa-prefill \
+  --prompt-tokens 32253 --context-tokens 32768 --prompt-seed 113 --rounds 3 \
+  --compare-prefill qsa --fused-q8-prefill-dequant --output /tmp/qwen4-qsa-32768.json
+```
+
+For the shorter regression, set `--prompt-tokens 3583 --context-tokens 4096 --rounds 1`. Both runs use the same prompt hashing and memory sample compaction as the preceding expert comparison.
+
+[QSA Prefill timings, stage profiles and audit hashes](../benchmarks/results/2026-12-13/qwen4-qsa-prefill/)
+
 ### Qwen4 greedy suffix verification on gfx1151
 
 The batch-one 32K Decode target was **40 tok/s** on the Radeon 8060S, starting from sparse graphs at commit `9e4e02c`. The throughput improvement depends on repeated output. The fixed benchmark cycles through just four IDs. A second 32K prompt produced 220 distinct output IDs.
