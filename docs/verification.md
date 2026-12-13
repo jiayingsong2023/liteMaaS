@@ -908,13 +908,37 @@ The 32K result still needs a reduction from 31.49 to 25.00 ms per token to reach
 PYTHONPATH="$QWEN4_OVERLAY" uv run --locked --offline python benchmarks/run_qwen4_decode.py "${native_flags[@]}" \
   --tune-expert-rows --fuse-gdn-output-norm --indexed-qsa-prefill \
   --prompt-tokens 32253 --context-tokens 32768 --prompt-seed 113 --rounds 3 \
-  --sparse-qsa-graph --compare-scalar-kernels --reuse-prefill --profile-qsa-steps 24 \
+  --sparse-qsa-graph --compare-scalar-kernels wave --reuse-prefill --profile-qsa-steps 24 \
   --output /tmp/qwen4-scalar-32768.json
 ```
 
 Both arms clone the same Prefill state and capture independent graphs. After one warmup per arm, the starting arm alternates. The profiling requests run separately after all timed trials. The 4K check uses 3,583 input tokens, a 4,096-token capacity and one pair, omitting `--indexed-qsa-prefill` and `--profile-qsa-steps`. The archived reports store one prompt hash in place of the repeated input arrays.
 
 [Raw single-token measurements](../benchmarks/results/2026-12-13/qwen4-scalar-kernels/)
+
+### Single-token GDN traversal and QSA normalization
+
+The second round uses the same model and seed as the [single-token tests](#qwen4-single-token-decode-on-varied-output). The main 32K case contains 220 distinct IDs among 512 generated tokens. The 4K case contains 14 and checks a different cache length. Every trial uses batch one, a single pending token, a cloned Prefill state and 511 timed Decode intervals.
+
+| Changes under test | Prompt length | Pairs | Control tok/s | Candidate tok/s | Median paired gain | P95 interval in ms, control / new |
+|---|---:|---:|---:|---:|---:|---:|
+| GDN and QSA | 32,253 | 3 | 31.71 | 32.52 | +2.63% | 33.03 / 32.24 |
+| GDN and QSA | 3,583 | 1 | 32.77 | 33.12 | +1.06% | 32.10 / 31.67 |
+| Both rounds | 32,253 | 2 | 30.43 | 32.53 | +6.93% | 34.75 / 32.10 |
+
+The GDN and QSA comparison uses commit `2b78157` as the control. The combined comparison also disables the Q8 and MoE optimizations in its control, reproducing the scalar path of `3f47fb3`. Both comparisons alternate arm order. The combined result is measured directly without adding the percentages from separate runs.
+
+At 32.53 tok/s, the combined version took 30.74 ms per token. Reaching 40 tok/s requires saving another 5.74 ms per token. In the separate 24-step profile the recurrent segments, including MoE and hyper-connections, took a median 17.81 ms. Sparse layers took 9.61 ms, including 1.48 ms for ranking and history maintenance. These stage medians come from the state comparison only.
+
+**GDN.** The state uses contiguous value columns. Assigning adjacent workgroups to consecutive columns in the same head improved locality without changing the 128 by 8 reduction tile. In an isolated probe across 30 layers, the recurrent step took 0.90 ms versus 1.42 ms. Larger tiles changed FP32 state values and were discarded.
+
+**QSA.** For the three gfx1151 Decode layouts, each wave computes a head's mean square and adds epsilon. The kernel matches the HIP Torch accumulation order for 16 query heads of width 256, two key heads of width 256 and four index heads of width 128. The query projection includes a gate in its row stride. Keep Torch's reciprocal square root, since substituting Triton's intrinsic changed FP32 results in the isolated comparison. The generic reduction remains available for other shapes.
+
+**Checks.** All timed outputs matched the 512 original archived IDs. Each separate check matched the archived digests of 511 full logit rows and 5,110 ordered QSA selections. Packed read and expert hit/miss counters matched. The locked suite passed 260 tests with four skips. All 97 Qwen4 tests passed with the Transformers overlay.
+
+Reproduce with the [single-token benchmark command](#qwen4-single-token-decode-on-varied-output). Change `--compare-scalar-kernels wave` to `--compare-scalar-kernels state` for the GDN and QSA pair. Use `--compare-scalar-kernels all --rounds 2` without `--profile-qsa-steps` for the combined test. The state comparison retains three pairs at 32K and one pair at 4K. The 4K command uses 3,583 input tokens and omits indexed Prefill and the stage profiler.
+
+[Raw state and combined measurements](../benchmarks/results/2026-12-13/qwen4-state-kernels/)
 
 ### Qwen4 greedy suffix verification on gfx1151
 

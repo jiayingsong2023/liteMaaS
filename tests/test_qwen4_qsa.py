@@ -386,3 +386,33 @@ def test_sparse_shared_expert_addition_matches_torch() -> None:
     actual = add_shared(routed, shared, gate)
     assert torch.equal(actual.view(torch.int16), expected.view(torch.int16))
     assert add_shared(routed[:0], shared[:0], gate[:0]).shape == (0, 2048)
+
+
+@pytest.mark.skipif(not torch.cuda.is_available() or not torch.version.hip, reason="requires ROCm")
+@pytest.mark.parametrize(("heads", "width", "stride"), [(16, 256, 512), (2, 256, 256), (4, 128, 128)])
+def test_ordered_head_variance_matches_torch_before_and_after_rotation(heads: int, width: int, stride: int) -> None:
+    from types import SimpleNamespace
+
+    from mini_pd_engine.qwen4_sparse_graph import _head_variance, normalize_rotate
+
+    if torch.cuda.get_device_properties(0).gcnArchName.split(":")[0] != "gfx1151":
+        pytest.skip("requires gfx1151 reduction layout")
+    rng = torch.Generator(device="cuda").manual_seed(132)
+    norm = SimpleNamespace(weight=torch.randn(width, device="cuda", generator=rng).bfloat16(), eps=1e-6)
+    x = torch.randn((128, 1, 1, heads, stride), device="cuda", generator=rng)
+    x *= (torch.randn(x.shape, device="cuda", generator=rng) * 3).exp()
+    x[0].zero_()
+    x = x.bfloat16()[..., :width]
+    # Compute the reference one token at a time so Torch retains its Decode reduction tree.
+    reference = torch.stack([row.float().square().mean(-1) + norm.eps for row in x])
+    actual = torch.empty_like(reference)
+    _head_variance[(len(x) * heads,)](
+        x, actual, stride, width, heads, norm.eps, num_warps=1, enable_fp_fusion=False,
+    )
+    assert torch.equal(actual.view(torch.int32), reference.view(torch.int32))
+    angle = torch.randn((1, 1, 64), device="cuda", generator=rng)
+    rotary = angle.cos().bfloat16(), angle.sin().bfloat16()
+    for row in x[:16]:
+        control = normalize_rotate(row, norm, rotary)
+        optimized = normalize_rotate(row, norm, rotary, ordered_rms=True)
+        assert torch.equal(optimized.view(torch.int16), control.view(torch.int16))

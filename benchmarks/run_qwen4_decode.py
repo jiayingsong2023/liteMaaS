@@ -177,8 +177,8 @@ def main() -> None:
     parser.add_argument("--compare-gdn-q8-cache", action="store_true", help="Compare the GDN weight cache hint in alternating pairs")
     parser.add_argument("--sparse-qsa-graph", action="store_true")
     parser.add_argument("--compare-sparse-qsa-graph", action="store_true")
-    parser.add_argument("--compare-scalar-kernels", action="store_true",
-                        help="Compare single-token sparse kernels with independent graphs and exact checks")
+    parser.add_argument("--compare-scalar-kernels", nargs="?", choices=("wave", "state", "all"), const="all",
+                        help="Compare wave Q8/MoE, GDN/QSA state kernels, or both with independent sparse graphs")
     parser.add_argument("--compare-verify-tokens", type=int, choices=(4,))
     parser.add_argument("--reuse-prefill", action="store_true", help="Clone one Prefill cache per Decode trial. TTFT is invalid.")
     parser.add_argument("--short-qsa-graph", action="store_true")
@@ -233,7 +233,7 @@ def main() -> None:
     comparisons = (
         args.compare_reserved_qsa_kv, args.compare_qsa_shared_q8, args.compare_gdn_q8_cache, args.compare_qsa_index,
         bool(args.compare_projection_kernels), args.compare_sparse_qsa_graph, bool(args.compare_verify_tokens),
-        args.compare_scalar_kernels,
+        bool(args.compare_scalar_kernels),
     )
     comparison = any(comparisons)
     if sum(comparisons) > 1:
@@ -348,9 +348,12 @@ def main() -> None:
                     model.model, model.experts, optimized_sparse.spans, replay=True, fused_residuals=True,
                     sparse_capacity=optimized_sparse.sparse_capacity,
                 )
-                scalar_projections = [m for m in model.model.modules() if isinstance(m, Q8Projection) and m.wave_decode]
-                if not scalar_projections:
-                    raise RuntimeError("no eligible single-token Q8 projections")
+                scalar_control.optimize_state = False
+                optimized_sparse.optimize_state = args.compare_scalar_kernels != "wave"
+                if args.compare_scalar_kernels != "state":
+                    scalar_projections = [m for m in model.model.modules() if isinstance(m, Q8Projection) and m.wave_decode]
+                    if not scalar_projections:
+                        raise RuntimeError("no eligible single-token Q8 projections")
 
             def request(enabled: bool) -> dict[str, object]:
                 sparse_graphs = model.sparse_segments

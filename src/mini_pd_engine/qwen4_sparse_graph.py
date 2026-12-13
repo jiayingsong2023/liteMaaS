@@ -135,6 +135,34 @@ def decode_mlp(mlp: nn.Module, hidden: torch.Tensor) -> torch.Tensor:
 
 
 @triton.jit
+def _head_variance(X, Output, STRIDE: tl.constexpr, WIDTH: tl.constexpr, HEADS: tl.constexpr, EPS: tl.constexpr):
+    # X [head][32 lanes x 4 BF16 channels | optional 128 channels | optional gate].
+    # One wave per head. Match the Torch HIP mean kernel's four-value vectors.
+    head = tl.program_id(0)
+    lane = tl.arange(0, 32)
+    base = head * STRIDE + lane * 4
+    left = tl.full((32,), 0.0, tl.float32)
+    right = tl.full((32,), 0.0, tl.float32)
+    for i in tl.static_range(4):
+        x = tl.load(X + base + i).to(tl.float32)
+        square = x * x
+        if WIDTH == 256:
+            y = tl.load(X + base + 128 + i).to(tl.float32)
+            if HEADS == 2:
+                # K uses two independent waves before the final reduction.
+                right += y * y
+            else:
+                # Q combines the two vectors elementwise first.
+                square += y * y
+        left += square
+    # Torch combines lane pairs in order 1,2,4,8,16. Reverse the low four
+    # lane bits to compensate for Triton's 8,4,2,1,16 wave reduction.
+    order = (lane & 16) | ((lane & 1) << 3) | ((lane & 2) << 1) | ((lane & 4) >> 1) | ((lane & 8) >> 3)
+    total = tl.sum(tl.gather(left + right, order, axis=0), 0)
+    tl.store(Output + head, total / WIDTH + EPS)
+
+
+@triton.jit
 def _normalize_rotate(X, W, C, S, Inv, Out, STRIDE: tl.constexpr, WIDTH: tl.constexpr, ROT: tl.constexpr):
     # X [head][width | optional gate]. Each CTA normalizes a head and
     # rotates paired channels [0..ROT/2 | ROT/2..ROT] with BF16 products.
@@ -154,7 +182,7 @@ def _normalize_rotate(X, W, C, S, Inv, Out, STRIDE: tl.constexpr, WIDTH: tl.cons
 
 
 def normalize_rotate(
-    x: torch.Tensor, norm: nn.Module, rotary: tuple[torch.Tensor, torch.Tensor],
+    x: torch.Tensor, norm: nn.Module, rotary: tuple[torch.Tensor, torch.Tensor], *, ordered_rms: bool = False,
 ) -> torch.Tensor:
     """Keep Torch's reduction tree and inverse RMS, then fuse the pointwise work."""
     if (x.shape[:2] != (1, 1) or x.ndim != 4 or x.stride(-1) != 1 or x.shape[-1] not in (128, 256)
@@ -162,7 +190,15 @@ def normalize_rotate(
             or x.dtype != torch.bfloat16 or any(t.shape != (1, 1, 64) or t.stride(-1) != 1
                                                 or t.dtype != x.dtype for t in rotary)):
         raise ValueError("expected single-token BF16 QSA heads and 64 rotary channels")
-    inv = torch.rsqrt(x.float().pow(2).mean(-1, keepdim=True) + norm.eps)
+    heads, width = x.shape[-2:]
+    if ordered_rms and (heads, width) in ((4, 128), (16, 256), (2, 256)):
+        variance = x.new_empty(heads, dtype=torch.float32)
+        _head_variance[(heads,)](
+            x, variance, x.stride(-2), width, heads, norm.eps, num_warps=1, enable_fp_fusion=False,
+        )
+    else:
+        variance = x.float().pow(2).mean(-1, keepdim=True) + norm.eps
+    inv = torch.rsqrt(variance)
     y = torch.empty_like(x, memory_format=torch.contiguous_format)
     _normalize_rotate[(x.shape[-2],)](
         x, norm.weight, *rotary, inv, y, x.stride(-2), x.shape[-1], rotary[0].shape[-1],
@@ -177,8 +213,10 @@ class SparseQSAGraph:
     def __init__(
         self, layer: nn.Module, cached: Any, capacity: int, x: torch.Tensor, position: torch.Tensor,
         rotary: tuple[torch.Tensor, torch.Tensor], *, source: "SparseQSAGraph | None" = None,
+        ordered_rms: bool = False,
     ) -> None:
         self.tokens = position.numel()
+        self.ordered_rms = ordered_rms
         self.layer = layer
         self.indexer = layer.self_attn.reference.indexer
         self.ratio = self.indexer.compress_ratio
@@ -242,7 +280,7 @@ class SparseQSAGraph:
 
     def _rotate(self, x: torch.Tensor, norm: nn.Module) -> torch.Tensor:
         if self.tokens == 1:
-            return normalize_rotate(x, norm, self.rotary)
+            return normalize_rotate(x, norm, self.rotary, ordered_rms=self.ordered_rms)
         cos, sin = self.rotary
         return torch.cat([
             normalize_rotate(row, norm, (c, s))

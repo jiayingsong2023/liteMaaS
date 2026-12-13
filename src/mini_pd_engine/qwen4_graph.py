@@ -152,6 +152,7 @@ class SegmentedDecode:
         self.replay = replay
         self.short = short
         self.sparse_capacity = sparse_capacity
+        self.optimize_state = True
         self.source: dict[int, SparseQSAGraph] | None = None
         self._verifier: SegmentedDecode | None = None
         self.sparse: dict[int, SparseQSAGraph] = {}
@@ -175,6 +176,7 @@ class SegmentedDecode:
                 sparse_capacity=self.sparse_capacity,
             )
             verifier.source = self.sparse
+            verifier.optimize_state = self.optimize_state
             self._verifier = verifier
         return self._verifier
 
@@ -239,7 +241,9 @@ class SegmentedDecode:
         mix = layer.attn_hyper_connection
         hidden, residual, weights = mix(x, verify=True) if verify else mix(x)
         if hasattr(layer, "linear_attn"):
-            hidden = layer.linear_attn(hidden, cache=cache, inplace_state=bool(self.sparse_capacity))
+            hidden = layer.linear_attn(
+                hidden, cache=cache, inplace_state=bool(self.sparse_capacity), adjacent=self.optimize_state,
+            )
         else:
             hidden, _ = layer.self_attn(hidden, cache=cache, position_embeddings=rotary, **kwargs)
         hidden = inject_residual(hidden, residual, weights)
@@ -321,6 +325,7 @@ class SegmentedDecode:
                             body.layers[index], cache.layers[index], self.sparse_capacity, x,
                             self.sparse_position, self.sparse_rotary,
                             source=self.source[index] if self.source is not None else None,
+                            ordered_rms=self.optimize_state,
                         )
                     finally:
                         self.experts.hits = hits

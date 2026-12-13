@@ -18,12 +18,16 @@ if TYPE_CHECKING:
 @triton.jit
 def _recurrent(
     Q, K, V, G, Beta, State, NewState, Out, GROUP: tl.constexpr, DIM: tl.constexpr, TILE: tl.constexpr,
+    ADJACENT: tl.constexpr,
 ):
     # State [value head][key row][value column], contiguous value columns.
     # A CTA processes one head and TILE value columns across all key rows.
-    head = tl.program_id(0)
+    # In sparse Decode, adjacent CTAs visit adjacent column tiles of the same
+    # head. Preserve the 128x8 tile and reduction order within each CTA.
+    head = tl.program_id(1) if ADJACENT else tl.program_id(0)
+    column_tile = tl.program_id(0) if ADJACENT else tl.program_id(1)
     lane_k = tl.arange(0, DIM)
-    lane_v = tl.program_id(1) * TILE + tl.arange(0, TILE)
+    lane_v = column_tile * TILE + tl.arange(0, TILE)
     qk_offset = head // GROUP * DIM + lane_k
     q = tl.load(Q + qk_offset).to(tl.float32)
     k = tl.load(K + qk_offset).to(tl.float32)
@@ -90,7 +94,7 @@ def decode_gates(
 
 def recurrent_step(
     query: torch.Tensor, key: torch.Tensor, value: torch.Tensor,
-    g: torch.Tensor, beta: torch.Tensor, state: torch.Tensor, *, inplace: bool = False,
+    g: torch.Tensor, beta: torch.Tensor, state: torch.Tensor, *, inplace: bool = False, adjacent: bool = True,
 ) -> tuple[torch.Tensor, torch.Tensor]:
     heads, dim = value.shape[-2:]
     group = heads // key.shape[-2]
@@ -99,9 +103,11 @@ def recurrent_step(
     fresh = state if inplace and state.is_contiguous() else torch.empty_like(state, memory_format=torch.contiguous_format)
     output = torch.empty_like(value, memory_format=torch.contiguous_format)
     tile = 8
-    _recurrent[(heads, dim // tile)](
+    adjacent = adjacent and inplace
+    grid = (dim // tile, heads) if adjacent else (heads, dim // tile)
+    _recurrent[grid](
         query.contiguous(), key.contiguous(), value.contiguous(), g.contiguous(), beta.contiguous(),
-        state.contiguous(), fresh, output, group, dim, tile, num_warps=4, enable_fp_fusion=False,
+        state.contiguous(), fresh, output, group, dim, tile, adjacent, num_warps=4, enable_fp_fusion=False,
     )
     return output, fresh
 
@@ -156,7 +162,7 @@ class SingleTokenGatedDeltaNet(nn.Module):
 
     def forward(
         self, hidden_states: torch.Tensor, cache: Any = None, attention_mask: torch.Tensor | None = None,
-        *, inplace_state: bool = False, **kwargs: Any,
+        *, inplace_state: bool = False, adjacent: bool = True, **kwargs: Any,
     ) -> torch.Tensor:
         from transformers.models.qwen4_moe.modeling_qwen4_moe import apply_mask_to_padding_states
 
@@ -189,11 +195,11 @@ class SingleTokenGatedDeltaNet(nn.Module):
         # preceding token's rounded outputs in order, including the PLE layer.
         if verify:
             normalized = torch.cat([
-                self._advance(row, qkv, gate, cache, state, True)
+                self._advance(row, qkv, gate, cache, state, True, adjacent)
                 for row, qkv, gate in zip(x.split(1, 1), mixed.split(1, 1), z.split(1, 1), strict=True)
             ], dim=1)
             return layer.out_proj(normalized, global_cache=True, verify=True)
-        normalized = self._advance(x, mixed, z, cache, state, inplace_state, **kwargs)
+        normalized = self._advance(x, mixed, z, cache, state, inplace_state, adjacent, **kwargs)
         if inplace_state:
             from .qwen4_q8 import Q8Projection
 
@@ -203,7 +209,7 @@ class SingleTokenGatedDeltaNet(nn.Module):
 
     def _advance(
         self, x: torch.Tensor, mixed: torch.Tensor, z: torch.Tensor, cache: Any,
-        state: torch.Tensor, inplace_state: bool, **kwargs: Any,
+        state: torch.Tensor, inplace_state: bool, adjacent: bool, **kwargs: Any,
     ) -> torch.Tensor:
         from transformers.models.qwen4_moe.modeling_qwen4_moe import causal_conv1d_forward
 
@@ -225,7 +231,7 @@ class SingleTokenGatedDeltaNet(nn.Module):
         q, k, v = mixed.transpose(1, 2).split((layer.key_dim, layer.key_dim, layer.value_dim), dim=-1)
         attended, fresh = recurrent_step(
             q.view(1, 1, -1, 128), k.view(1, 1, -1, 128), v.view(1, 1, -1, 128), g, beta, state,
-            inplace=inplace_state,
+            inplace=inplace_state, adjacent=adjacent,
         )
         cache.update_recurrent_state(fresh, layer.layer_idx)
         attended, z = attended.reshape(-1, 128), z.reshape(-1, 128)
