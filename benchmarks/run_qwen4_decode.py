@@ -23,6 +23,18 @@ from mini_pd_engine.qwen4_gdn import SingleTokenGatedDeltaNet
 from run_qwen4_comparison import PROMPTS, get_llama, sample_memory
 
 
+def llama_history(report: Path, prompt: list[int], output_tokens: int) -> list[int]:
+    """Read the input IDs for the Decode steps of a stable llama.cpp run."""
+    rows = json.loads(report.read_text())["rows"]
+    if not rows or any(row["input_ids"] != prompt for row in rows):
+        raise ValueError("llama.cpp trials must use the same prompt as the native runner")
+    ids = rows[0]["output_ids"]
+    if (len(ids) != output_tokens or any(type(token) is not int or token < 0 for token in ids)
+            or any(row["output_ids"] != ids for row in rows)):
+        raise ValueError("expected stable llama.cpp outputs of the requested length")
+    return ids[:-1]
+
+
 @contextmanager
 def capture_logits(enabled: bool) -> Iterator[dict[str, int | str]]:
     """Digest the final target logits for every committed Decode position, outside timing."""
@@ -197,6 +209,8 @@ def main() -> None:
     parser.add_argument("--rounds", type=int, default=2)
     parser.add_argument("--warmup-rounds", type=int, default=0)
     parser.add_argument("--replay-ids", help="Comma-separated input IDs for the Decode steps")
+    parser.add_argument("--compare-llama-history", type=Path,
+                        help="Pair native greedy Decode with teacher forcing from a llama.cpp benchmark JSON")
     parser.add_argument("--trace-decode", type=Path)
     parser.add_argument("--profile-projection-traffic", action="store_true",
                         help="Run only isolated attention and resident MoE sweeps with synthetic activations")
@@ -216,7 +230,10 @@ def main() -> None:
         parser.error("verification requires --sparse-qsa-graph")
     if args.compare_scalar_kernels and not (args.sparse_qsa_graph and args.integer_q8_projections):
         parser.error("scalar kernel comparison requires sparse graphs and integer Q8 projections")
-    if args.reuse_prefill and not (args.compare_sparse_qsa_graph or args.compare_verify_tokens or args.compare_scalar_kernels):
+    if args.compare_llama_history and (not args.sparse_qsa_graph or args.profile_qsa_steps):
+        parser.error("history comparison requires native sparse graphs without stage profiling")
+    if args.reuse_prefill and not (args.compare_sparse_qsa_graph or args.compare_verify_tokens
+                                  or args.compare_scalar_kernels or args.compare_llama_history):
         parser.error("Prefill reuse is for sparse graph comparisons only")
     if sparse and (args.llama_server or args.trace_decode or args.profile_eager_gdn_steps
                    or args.compare_projection_kernels or args.compare_gdn_q8_cache or args.compare_qsa_shared_q8
@@ -235,7 +252,7 @@ def main() -> None:
     comparisons = (
         args.compare_reserved_qsa_kv, args.compare_qsa_shared_q8, args.compare_gdn_q8_cache, args.compare_qsa_index,
         bool(args.compare_projection_kernels), args.compare_sparse_qsa_graph, bool(args.compare_verify_tokens),
-        bool(args.compare_scalar_kernels),
+        bool(args.compare_scalar_kernels), bool(args.compare_llama_history),
     )
     comparison = any(comparisons)
     if args.profile_projection_traffic and (
@@ -268,6 +285,7 @@ def main() -> None:
         rng = torch.Generator().manual_seed(args.prompt_seed)
         prompt = torch.randint(100, 23000, (args.prompt_tokens,), generator=rng).tolist()
     replay = [int(token) for token in args.replay_ids.split(",")] if args.replay_ids is not None else None
+    history = llama_history(args.compare_llama_history, prompt, args.output_tokens) if args.compare_llama_history else None
     args.output.parent.mkdir(parents=True, exist_ok=True)
     if args.llama_server:
         if args.prefill_chunk_tokens is not None:
@@ -407,7 +425,8 @@ def main() -> None:
                             sparse_segments=sparse_graphs),
                     prompt, args.output_tokens,
                     verify_tokens=(args.compare_verify_tokens or 0) if enabled else 0,
-                    ignore_eos=True, phase_stats=True, replay_ids=replay, context_tokens=args.context_tokens,
+                    ignore_eos=True, phase_stats=True, replay_ids=history if enabled and history is not None else replay,
+                    context_tokens=args.context_tokens,
                     prefill_chunk_tokens=args.prefill_chunk_tokens,
                 )
 
@@ -431,6 +450,8 @@ def main() -> None:
                     trial["sparse_qsa_graph"] = enabled if args.compare_sparse_qsa_graph else args.sparse_qsa_graph
                     if args.compare_scalar_kernels:
                         trial["scalar_kernels"] = enabled
+                    if history is not None:
+                        trial["llama_history"] = enabled
                     trial["block"] = block + 1
                     trials.append(trial)
                     if comparison:
@@ -537,7 +558,15 @@ def main() -> None:
         "memory": memory,
     }
     args.output.write_text(json.dumps(report, indent=2) + "\n")
-    if comparison:
+    if history is not None:
+        # The histories can diverge. Each arm must still reproduce its own predictions.
+        for enabled in modes:
+            arm = [trial for trial in trials if trial["llama_history"] == enabled]
+            if (len(arm) != args.rounds or len(arm[0]["output_ids"]) != args.output_tokens
+                    or any(t.get("replay_ids") != (history if enabled else None)
+                           or t["output_ids"] != arm[0]["output_ids"] for t in arm)):
+                raise SystemExit("inconsistent Decode history or predictions within a history arm")
+    elif comparison:
         expected = trials[0]["output_ids"]
         if len(expected) != args.output_tokens or any(trial["output_ids"] != expected for trial in trials):
             raise SystemExit("Decode comparison changed the free-running output sequence")

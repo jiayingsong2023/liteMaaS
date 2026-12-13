@@ -987,6 +987,50 @@ The 4K check uses 3,583 prompt tokens, a 4,096-token context and one pair. Omit 
 
 [Raw traffic measurements and Decode checks](../benchmarks/results/2026-12-13/qwen4-traffic/)
 
+### Matched 32K llama.cpp and native Decode
+
+On a single Radeon 8060S, llama.cpp b12973 (Vulkan) and the native engine at `a2a3e61` (ROCm) used the same three Qwen4-35B-A3B Q4_K_M shards. Each runner processed the same 32,253 input IDs from seed 113 and generated 512 greedy tokens, ignoring EOS. The context capacity was 32,768. Both ran batch one without speculative decoding, MTP or cross-request prompt reuse. They ran sequentially, llama.cpp first. Each had one full warmup followed by three measured requests with fresh Prefill. The numbers below are medians, excluding model load.
+
+| Metric | llama.cpp | Native |
+|---|---:|---:|
+| Decode throughput | 39.00 tok/s | 33.03 tok/s |
+| Decode rate range | 38.91–39.25 tok/s | 32.96–33.64 tok/s |
+| Mean time per Decode interval | 25.64 ms | 30.28 ms |
+| Prompt evaluation / native first token | 43.98 s | 78.45 s |
+| Remaining 511 outputs | 13.10 s | 15.47 s |
+| Complete request | 57.10 s | 93.93 s |
+| Peak device memory | 22.96 GiB | 27.53 GiB |
+
+Native reached 84.7% of llama.cpp Decode throughput. Of the 36.84 s difference in median request times, approximately 34.48 s occurred before Decode. With a prompt this long, reducing Prefill time has a larger effect on total latency than closing the 2.37 s Decode gap.
+
+Decode uses the 511 intervals after the first output. For llama.cpp we verified `511000 / predicted_ms` against the server's reported rate. The server's prompt evaluation time approximates time to first token. The non-streaming client cannot report time of first arrival or per-token P95. Native time starts after preparing input IDs and includes the first GPU argmax and token transfer. The request totals use local HTTP wall time for llama.cpp and elapsed time through the last host-visible token for native. The peak device memory samples cover the whole device during model load, warmup and timed trials, sampled every 50 ms.
+
+**Generated histories.** The input was a synthetic sequence of vocabulary IDs. Both engines reproduced their own sequence in all three requests. Both selected ID 13 first. At position two llama.cpp selected 197 while native selected 987. llama.cpp repeated the four-token pattern `13 197 197 320` throughout. Native emitted 220 distinct IDs and matched the [previous native run](#single-token-attention-output-and-moe-residual-fusion) at all 512 positions. Different generated histories can change expert routing and attention. This experiment cannot establish which predictions are more accurate or how the gap transfers to natural text.
+
+**History control.** A separate native comparison alternated greedy generation and replay of the first 511 llama.cpp outputs as the next input at each step. Both arms still computed every layer, the full vocabulary, argmax and the host token copy. The replay arm supplied the corresponding history to PLE. The two arms cloned one common Prefill state for each request, so only Decode is meaningful. This controls the input history but does not force matching hidden states, selected experts or kernel implementations.
+
+Across three pairs, native greedy Decode reached 33.01 tok/s and native replay reached 33.31 tok/s. The paired changes were -0.05%, +0.94% and +2.31%. The replay rate was 85.4% of llama.cpp's free-running rate. These paired measurements exclude Prefill and cannot be used for end-to-end latency.
+
+With the llama.cpp history, native agreed with 510 of 512 predictions in every trial. The two exceptions were position 2 (llama.cpp ID 197, native 987) and position 4 (320, 510). This agreement reflects a highly repetitive sequence and should not be interpreted as task accuracy.
+
+**Reproduction.** Set the [native flags and overlay](#qwen4-gdn-q8-decode-profiling-and-weight-reads) and point `LLAMA_SERVER` to the Vulkan b12973 executable with its shared libraries on the loader path.
+
+```bash
+export PYTHONPATH="$QWEN4_OVERLAY"
+workload=(--prompt-tokens 32253 --context-tokens 32768 --prompt-seed 113 --rounds 3)
+uv run --locked --offline python benchmarks/run_qwen4_decode.py "${workload[@]}" \
+  --model "$QWEN4_GGUF_FIRST_SHARD" --vram-file "$VRAM_FILE" --llama-server "$LLAMA_SERVER" \
+  --port 18796 --output-tokens 512 --warmup-rounds 1 --output /tmp/qwen4-llama.json
+native=("${native_flags[@]}" "${workload[@]}" --indexed-qsa-prefill --sparse-qsa-graph \
+  --tune-expert-rows --fuse-gdn-output-norm)
+uv run --locked --offline python benchmarks/run_qwen4_decode.py "${native[@]}" \
+  --output /tmp/qwen4-native.json
+uv run --locked --offline python benchmarks/run_qwen4_decode.py "${native[@]}" \
+  --compare-llama-history /tmp/qwen4-llama.json --reuse-prefill --output /tmp/qwen4-replay.json
+```
+
+The archived [llama.cpp](../benchmarks/results/2026-12-13/qwen4-matched-32768/llama.json), [native](../benchmarks/results/2026-12-13/qwen4-matched-32768/native.json) and [history comparison](../benchmarks/results/2026-12-13/qwen4-matched-32768/replay.json) reports keep memory extrema and sample counts. The native reports replace repeated input arrays with a shared SHA-256 digest. The llama.cpp report retains the input IDs for replay.
+
 ### Qwen4 greedy suffix verification on gfx1151
 
 The batch-one 32K Decode target was **40 tok/s** on the Radeon 8060S, starting from sparse graphs at commit `9e4e02c`. The throughput improvement depends on repeated output. The fixed benchmark cycles through just four IDs. A second 32K prompt produced 220 distinct output IDs.

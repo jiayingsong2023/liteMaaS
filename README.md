@@ -312,6 +312,8 @@ For the 4 GiB on-demand path, add `--q8-shared-experts --graph-decode-blocks`. T
 
 The Decode benchmark accepts `--llama-server "$LLAMA_SERVER"` to run the same prompt, output budget and warmup against llama.cpp. [Resident routing and Decode results](docs/verification.md#qwen4-resident-routing-and-decode-blocks)
 
+For a separate Decode check, pass `--compare-llama-history /tmp/qwen4-llama.json` to the native sparse graph runner. It verifies the stored prompt and output stability, then alternates greedy generation with replay of llama.cpp's token history. Use `--reuse-prefill` only for this Decode comparison. [Matched 32K benchmark](docs/verification.md#matched-32k-llamacpp-and-native-decode)
+
 For continuous Gated DeltaNet segments, use `--decode-segments graph` with `--resident-expert-routing gpu --fused-gdn-decode`. The runner reuses fixed recurrent buffers across sequential requests. QSA, PLE and Prefill use their respective existing paths. Use `--decode-segments eager` for a control with the same segment boundaries and direct dispatch.
 
 ```bash
