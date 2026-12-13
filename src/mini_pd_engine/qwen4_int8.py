@@ -178,6 +178,39 @@ def _q8_wave_matvec(Weights, Factors, Codes, Scales, Output, K: tl.constexpr, CA
 
 
 @triton.jit
+def _q8_half_row(Weights, Factors, Codes, Scales, START: tl.constexpr, CACHE: tl.constexpr):
+    # One wave handles two 32-group strips in a 4096-wide Q8 row.
+    # [ 0..31 | 32..63 | 64..95 | 96..127 ] x 8 packed dot4 words
+    #   first             first
+    #           second             second
+    group = tl.arange(0, 32)
+    acc = tl.full((32,), 0.0, tl.float32)
+    for start in tl.static_range(0, 128, 64):
+        j = START + start + group
+        word = j[:, None] * 8 + tl.arange(0, 8)[None, :]
+        weight = tl.load(Weights + word, cache_modifier=CACHE)
+        code = tl.load(Codes + word)
+        dot = tl.inline_asm_elementwise(
+            "v_dot4_i32_iu8 $0, $1, $2, 0 neg_lo:[1,1,0]", "=v,v,v",
+            [weight, code], dtype=tl.int32, is_pure=True, pack=1,
+        )
+        acc += tl.sum(dot, axis=1).to(tl.float32) * tl.load(Factors + j).to(tl.float32) * tl.load(Scales + j)
+    return tl.sum(acc, axis=0)
+
+
+@triton.jit
+def _q8_wave_out(Weights, Factors, Codes, Scales, Output, CACHE: tl.constexpr):
+    # Grid [output row], one 32-lane CTA. Preserve the grouped kernel's
+    # final XOR-32 addition *after* the two 32-group FP32 reductions.
+    row = tl.program_id(0)
+    Weights += row * 1024
+    Factors += row * 128
+    left = _q8_half_row(Weights, Factors, Codes, Scales, 0, CACHE)
+    right = _q8_half_row(Weights, Factors, Codes, Scales, 32, CACHE)
+    tl.store(Output + row, left + right)
+
+
+@triton.jit
 def _q8_grouped_matvec(
     Weights, Factors, Codes, Scales, Output, K: tl.constexpr, N: tl.constexpr, WEIGHT_CACHE: tl.constexpr = "",
     TOKENS: tl.constexpr = 1,
@@ -230,7 +263,9 @@ def integer_q8_projection_from_codes(
     if not tokens:
         return
     packed = weights.view(torch.uint32)
-    if (width == 2048 and rows >= 8192) or (width == 4096 and rows == 2048):
+    if wave and tokens == 1 and (rows, width) == (2048, 4096):
+        _q8_wave_out[(rows,)](packed, factors, codes, scales, output, group_weight_cache, num_warps=1)
+    elif (width == 2048 and rows >= 8192) or (width == 4096 and rows == 2048):
         _q8_grouped_matvec[(tokens * triton.cdiv(rows, 2),)](
             packed, factors, codes, scales, output, width, rows, group_weight_cache, TOKENS=tokens, num_warps=4,
         )

@@ -177,8 +177,8 @@ def main() -> None:
     parser.add_argument("--compare-gdn-q8-cache", action="store_true", help="Compare the GDN weight cache hint in alternating pairs")
     parser.add_argument("--sparse-qsa-graph", action="store_true")
     parser.add_argument("--compare-sparse-qsa-graph", action="store_true")
-    parser.add_argument("--compare-scalar-kernels", nargs="?", choices=("wave", "state", "all"), const="all",
-                        help="Compare wave Q8/MoE, GDN/QSA state kernels, or both with independent sparse graphs")
+    parser.add_argument("--compare-scalar-kernels", nargs="?", choices=("wave", "state", "traffic", "all"), const="all",
+                        help="Compare wave Q8/MoE, GDN/QSA state, attention output and residual fusion, or all three")
     parser.add_argument("--compare-verify-tokens", type=int, choices=(4,))
     parser.add_argument("--reuse-prefill", action="store_true", help="Clone one Prefill cache per Decode trial. TTFT is invalid.")
     parser.add_argument("--short-qsa-graph", action="store_true")
@@ -198,6 +198,8 @@ def main() -> None:
     parser.add_argument("--warmup-rounds", type=int, default=0)
     parser.add_argument("--replay-ids", help="Comma-separated input IDs for the Decode steps")
     parser.add_argument("--trace-decode", type=Path)
+    parser.add_argument("--profile-projection-traffic", action="store_true",
+                        help="Run only isolated attention and resident MoE sweeps with synthetic activations")
     args = parser.parse_args()
     if args.output_tokens < 2 or args.rounds < 1 or args.warmup_rounds < 0:
         parser.error("use at least two output tokens, one measured round and nonnegative warmup rounds")
@@ -236,6 +238,15 @@ def main() -> None:
         bool(args.compare_scalar_kernels),
     )
     comparison = any(comparisons)
+    if args.profile_projection_traffic and (
+        comparison or args.profile_qsa_steps or args.replay_ids or not args.sparse_qsa_graph
+        or args.q8_projections != "all" or args.qsa_decode != "indexed-q8"
+        or not args.integer_q8_projections or not args.joined_quantized_projections
+        or not args.q8_shared_experts or not args.fused_gdn_decode or not args.tune_expert_rows
+        or args.expert_activation != "all" or args.resident_expert_routing != "gpu"
+    ):
+        parser.error("projection profiling requires sparse graphs with joined integer Q8, tuned GPU-resident "
+                     "experts and no Decode comparison or replay")
     if sum(comparisons) > 1:
         parser.error("compare one optimization at a time")
     if comparison and (args.replay_ids is not None or args.warmup_rounds < 1):
@@ -304,6 +315,12 @@ def main() -> None:
             )
             torch.cuda.synchronize()
             load_ns = perf_counter_ns() - start
+            if args.profile_projection_traffic:
+                from profile_qwen4_traffic import profile_traffic
+
+                result = profile_traffic(model, args.rounds)
+                args.output.write_text(json.dumps(result, indent=2) + "\n")
+                return
             if sparse and (model.sparse_segments is None or not model.sparse_segments.supports_sparse(len(prompt), args.output_tokens)):
                 parser.error("the first Decode step must already require QSA pruning")
             if args.reuse_prefill:
@@ -348,12 +365,22 @@ def main() -> None:
                     model.model, model.experts, optimized_sparse.spans, replay=True, fused_residuals=True,
                     sparse_capacity=optimized_sparse.sparse_capacity,
                 )
-                scalar_control.optimize_state = False
-                optimized_sparse.optimize_state = args.compare_scalar_kernels != "wave"
-                if args.compare_scalar_kernels != "state":
-                    scalar_projections = [m for m in model.model.modules() if isinstance(m, Q8Projection) and m.wave_decode]
-                    if not scalar_projections:
-                        raise RuntimeError("no eligible single-token Q8 projections")
+                mode = args.compare_scalar_kernels
+                scalar_control.optimize_state = mode == "traffic"
+                optimized_sparse.optimize_state = mode != "wave"
+                scalar_control.fuse_mlp_residuals = False
+                optimized_sparse.fuse_mlp_residuals = mode in ("traffic", "all")
+                for projection in model.model.modules():
+                    if not isinstance(projection, Q8Projection) or not projection.wave_decode:
+                        continue
+                    if projection.codes.shape == (2048, 4096):
+                        projection.wave_decode = optimized_sparse.fuse_mlp_residuals
+                        if projection.wave_decode:
+                            scalar_projections.append(projection)
+                    elif mode in ("wave", "all"):
+                        scalar_projections.append(projection)
+                if mode != "state" and not scalar_projections:
+                    raise RuntimeError("no eligible single-token Q8 projections")
 
             def request(enabled: bool) -> dict[str, object]:
                 sparse_graphs = model.sparse_segments

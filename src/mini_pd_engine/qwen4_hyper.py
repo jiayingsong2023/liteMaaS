@@ -8,10 +8,20 @@ from triton import language as tl
 
 
 @triton.jit
-def _normalize(X, W, Norm, WIDTH: tl.constexpr, BRANCHES: tl.constexpr, EPS: tl.constexpr):
+def _normalize(X, W, Norm, WIDTH: tl.constexpr, BRANCHES: tl.constexpr, EPS: tl.constexpr,
+               Block=None, Inject=None, Updated=None):
     # Residual [token][branch][hidden channel]. Each CTA normalizes one branch.
     idx = tl.program_id(0) * WIDTH + tl.arange(0, WIDTH)
     x = tl.load(X + idx).to(tl.float32)
+    if Block is not None:
+        # [one block row] x [branch scalar] -> [updated branch][channel].
+        # Retain the BF16 sum for both the residual and the RMS calculation.
+        dtype: tl.constexpr = X.dtype.element_ty
+        block = tl.load(Block + tl.arange(0, WIDTH)).to(tl.float32)
+        weight = tl.load(Inject + tl.program_id(0)).to(tl.float32)
+        update = (block * weight).to(dtype).to(tl.float32)
+        x = (x + update).to(dtype).to(tl.float32)
+        tl.store(Updated + idx, x)
     w = tl.load(W + idx % (WIDTH * BRANCHES)).to(tl.float32) + 1.0
     rms = tl.sum(x * x, 0) / WIDTH
     tl.store(Norm + idx, (x * tl.rsqrt(rms + EPS)) * w)
@@ -133,17 +143,33 @@ class FusedHyperConnection(nn.Module):
 
     def forward(
         self, x: torch.Tensor, *, verify: bool = False,
+        injection: tuple[torch.Tensor, torch.Tensor] | None = None,
     ) -> torch.Tensor | tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
         layer = self.reference
         tokens = x.shape[1] if verify else 1
+        if injection is not None:
+            block, weights = injection
+            if (x.shape != (1, 1, self.width * self.branches) or block.shape != (1, 1, self.width)
+                    or weights.shape != (1, 1, self.branches)
+                    or any(t.device != x.device or t.dtype != x.dtype or not t.is_contiguous()
+                           for t in (x, block, weights))):
+                raise ValueError("expected a single contiguous attention block and matching residual branches")
         if (x.shape != (1, tokens, self.width * self.branches) or not x.is_cuda or x.dtype != torch.bfloat16
                 or self.width % 128 or self.width & (self.width - 1)
                 or self.rank & (self.rank - 1) or self.branches & (self.branches - 1)):
+            if injection is not None:
+                block, weights = injection
+                x = x + (block.unsqueeze(-2) * weights.unsqueeze(-1)).flatten(-2)
             return layer(x)
+        block, weights = injection if injection is not None else (None, None)
+        updated = torch.empty_like(x) if injection is not None else None
         norm = torch.empty_like(x)
         _normalize[(tokens * self.branches,)](
-            x, layer.hc_norm.weight, norm, self.width, self.branches, layer.hc_norm.eps, num_warps=4,
+            x, layer.hc_norm.weight, norm, self.width, self.branches, layer.hc_norm.eps,
+            block, weights, updated, num_warps=4,
         )
+        if updated is not None:
+            x = updated
         if self.joined is not None:
             projection = self.joined(norm, verify=verify)
         elif self.merged is not None:

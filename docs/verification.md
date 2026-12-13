@@ -936,9 +936,56 @@ At 32.53 tok/s, the combined version took 30.74 ms per token. Reaching 40 tok/s 
 
 **Checks.** All timed outputs matched the 512 original archived IDs. Each separate check matched the archived digests of 511 full logit rows and 5,110 ordered QSA selections. Packed read and expert hit/miss counters matched. The locked suite passed 260 tests with four skips. All 97 Qwen4 tests passed with the Transformers overlay.
 
-Reproduce with the [single-token benchmark command](#qwen4-single-token-decode-on-varied-output). Change `--compare-scalar-kernels wave` to `--compare-scalar-kernels state` for the GDN and QSA pair. Use `--compare-scalar-kernels all --rounds 2` without `--profile-qsa-steps` for the combined test. The state comparison retains three pairs at 32K and one pair at 4K. The 4K command uses 3,583 input tokens and omits indexed Prefill and the stage profiler.
+Reproduce with the [single-token benchmark command](#qwen4-single-token-decode-on-varied-output). Change `--compare-scalar-kernels wave` to `--compare-scalar-kernels state` for the GDN and QSA pair. The historical combined test used `--compare-scalar-kernels all --rounds 2` at commit `faf66bc` without `--profile-qsa-steps`. The current `all` mode also includes the attention output and residual changes below. The state comparison retains three pairs at 32K and one pair at 4K. The 4K command uses 3,583 input tokens and omits indexed Prefill and the stage profiler.
 
 [Raw state and combined measurements](../benchmarks/results/2026-12-13/qwen4-state-kernels/)
+
+### Single-token attention output and MoE residual fusion
+
+On the Radeon 8060S, the sparse graph processes one pending token per step. The control uses the wave and state improvements through `faf66bc`. The candidate adds a Q8 output kernel for GDN and QSA, and fuses both residual updates around the MoE block. Both arms use the same cloned Prefill state, a separate graph per arm and 512 greedy outputs with no suffix proposals or MTP.
+
+| Prompt / output | Pairs | Control tok/s | Candidate tok/s | Median paired gain | P95 interval in ms, control / new |
+|---|---:|---:|---:|---:|---:|
+| 32,253 / 512 | 3 | 32.50 | 33.46 | +2.94% | 32.29 / 31.26 |
+| 3,583 / 512 | 1 | 34.28 | 34.60 | +0.96% | 31.26 / 30.61 |
+
+The 32K gains were 2.94%, 3.06% and 2.85%. Each timed output matched the corresponding archived 512 IDs. The separate checks matched the digests of all 511 full-vocabulary logit rows and 5,110 ordered QSA selections per request, along with the timed phase counters. The 32K output contained 220 distinct IDs. The 4K check covered a different cache length with 14 distinct IDs.
+
+The 32K candidate needed 29.89 ms per token on average, leaving 4.89 ms to save for 40 tok/s. In the separate 24-step profile, the median recurrent graph segment total fell from 18.05 to 17.24 ms and sparse layers from 9.69 to 9.43 ms. These totals include MoE and hyper-connections. QSA ranking and history maintenance within the sparse layers stayed near 1.48 ms.
+
+**Weights and activation traffic.** One 32-lane wave now computes a 4,096-input Q8 output row. Each lane accumulates groups 64 positions apart. Two independent 32-group reductions preserve the previous last FP32 addition. In the generated gfx1151 code this removes cross-wave barriers. The kernel uses 77 VGPRs per thread and no scratch. For lower register pressure, `wave=False` selects the four-wave grouped kernel, previously [measured at 34 VGPRs](../benchmarks/results/2026-12-12/qwen4-gdn-decode-q8/production-kernel-micro.json). Multi-row calls still use that path.
+
+The fused normalization kernel writes the updated attention residual and reuses its rounded value for RMS normalization. The MoE kernel combines the routed and shared expert contributions, rounds to BF16 and applies the four residual weights before storing the branches. These changes remove two separate residual kernels per layer, or 80 per token. The Q4_K storage order, expert choice and accumulation order are unchanged. Alternate Q4_K row tiles, a global weight cache hint and broadcasting the activation loads across rows gave no consistent gain.
+
+The following times are medians of five sweeps of 17 warmed HIP graph replays each. Paired sweeps alternate order.
+
+| Sweep per token | Packed MB | Control ms | Candidate ms | Effective GB/s, control / new |
+|---|---:|---:|---:|---:|
+| GDN input | 802.2 | 3.643 | unchanged | 220.2 |
+| GDN output | 267.4 | 1.863 | 1.350 | 143.6 / 198.1 |
+| QSA output | 89.1 | 0.662 | 0.459 | 134.6 / 194.0 |
+| Routed MoE gate/up | 377.5 | 2.131 | unchanged | 177.2 |
+| Routed MoE down | 188.7 | 1.339 | unchanged | 140.9 |
+| MLP with both residuals | — | 10.463 | 9.956 | — |
+
+Each sweep uses actual weights from all layers with fixed synthetic BF16 inputs and eight routes selected by each layer's router. Projection times include activation quantization. The effective rates divide the packed weight payload including scales and metadata by elapsed time. They do not measure physical DRAM traffic. The MLP sweep includes its hyper-connection and both residual updates, so its time overlaps the expert rows in the table. The isolated runs check raw FP32 output bits for both attention projections and BF16 bits for the complete MLP sweep.
+
+**Reproduction.** Set the [native flags and Transformers overlay](#qwen4-gdn-q8-decode-profiling-and-weight-reads) and use the same three GGUF shards.
+
+```bash
+export PYTHONPATH="$QWEN4_OVERLAY"
+flags=("${native_flags[@]}" --tune-expert-rows --fuse-gdn-output-norm --sparse-qsa-graph)
+uv run --locked --offline python benchmarks/run_qwen4_decode.py "${flags[@]}" \
+  --profile-projection-traffic --rounds 5 --output /tmp/qwen4-sweep.json
+uv run --locked --offline python benchmarks/run_qwen4_decode.py "${flags[@]}" \
+  --prompt-tokens 32253 --context-tokens 32768 --prompt-seed 113 --indexed-qsa-prefill \
+  --compare-scalar-kernels traffic --reuse-prefill --rounds 3 --profile-qsa-steps 24 \
+  --output /tmp/qwen4-traffic-32768.json
+```
+
+The 4K check uses 3,583 prompt tokens, a 4,096-token context and one pair. Omit indexed Prefill and the 24-step profile. The benchmark still checks every Decode logit row and ordered QSA selection in separate requests. The reports replace repeated input arrays with their shared SHA-256 digest.
+
+[Raw traffic measurements and Decode checks](../benchmarks/results/2026-12-13/qwen4-traffic/)
 
 ### Qwen4 greedy suffix verification on gfx1151
 

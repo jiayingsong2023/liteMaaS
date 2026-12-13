@@ -724,6 +724,17 @@ def test_fused_hyper_connection_preserves_branch_gates_and_prefill(gemv: bool) -
         actual = fused(hidden)
         assert actual[1] is hidden
         torch.testing.assert_close(actual, expected, atol=0.005, rtol=0.012)
+    contribution = torch.randn_like(actual[0][:, :1])
+    weights = torch.rand_like(actual[2][:, :1])
+    residual = hidden[:, :1].contiguous()
+    combined = residual + (contribution.unsqueeze(-2) * weights.unsqueeze(-1)).flatten(-2)
+    expected = fused(combined)
+    actual = fused(residual, injection=(contribution, weights))
+    for count in (0, 4):
+        with pytest.raises(ValueError, match="single contiguous"):
+            fused(residual.expand(1, count, -1), injection=(contribution, weights))
+    for left, right in zip(actual, expected, strict=True):
+        assert torch.equal(left.view(torch.int16), right.view(torch.int16))
     if gemv:
         block = torch.randn((1, 4, 512), device="cuda", dtype=torch.bfloat16)
         rows = [fused(row) for row in block.split(1, 1)]
@@ -843,7 +854,7 @@ def test_host_ple_hash_preserves_signed_remainder_and_eos() -> None:
 
 @pytest.mark.skipif(not torch.cuda.is_available() or not torch.version.hip, reason="requires ROCm")
 @pytest.mark.parametrize(("rows", "width"), [(8192, 256), (2048, 512), (512, 2048), (1024, 2048),
-                                             (260, 8192), (256, 8192)])
+                                             (260, 8192), (256, 8192), (2048, 4096)])
 def test_wave_projection_matches_ordered_fp32_and_torch(rows: int, width: int) -> None:
     from mini_pd_engine.qwen4_int8 import integer_q8_projection
 
@@ -858,8 +869,9 @@ def test_wave_projection_matches_ordered_fp32_and_torch(rows: int, width: int) -
         expected = torch.empty((tokens, rows), device="cuda", dtype=torch.float32)
         actual = torch.empty_like(expected)
         integer_q8_projection(x, codes, factors, expected)
-        integer_q8_projection(x, codes, factors, actual, wave=True)
-        assert torch.equal(actual.view(torch.int32), expected.view(torch.int32))
+        for hint in (("", ".cg") if width == 4096 else ("",)):
+            integer_q8_projection(x, codes, factors, actual, wave=True, group_weight_cache=hint)
+            assert torch.equal(actual.view(torch.int32), expected.view(torch.int32))
         if tokens == 1:
             groups = x.float().reshape(-1, 32)
             maximum = groups.abs().amax(-1, keepdim=True)
@@ -925,4 +937,39 @@ def test_resident_mlp_reuses_q8_activations_and_preserves_order() -> None:
         expected = routed + shared_ref * gate.cuda().bfloat16().sigmoid()
         actual = decode_mlp(mlp, x.view(1, 1, 2048))
         assert torch.equal(actual.view(1, -1).view(torch.int16), expected.view(torch.int16))
-    assert experts.packed.hits == 80
+        residual = torch.randn((1, 1, 8192), generator=rng, device="cuda", dtype=x.dtype)
+        inject = torch.rand((1, 1, 4), generator=rng, device="cuda", dtype=x.dtype)
+        merged = decode_mlp(mlp, x.view(1, 1, 2048), injection=(residual, inject))
+        if not i:
+            for count in (0, 4):
+                with pytest.raises(ValueError, match="single 2048-wide"):
+                    decode_mlp(mlp, x.expand(count, -1), injection=(residual, inject))
+        reference = residual + (expected[:, None, None, :] * inject.unsqueeze(-1)).flatten(-2)
+        assert torch.equal(merged.view(torch.int16), reference.view(torch.int16))
+    assert experts.packed.hits == 160
+
+
+def test_projection_probe_rejects_missing_resident_weights(monkeypatch: pytest.MonkeyPatch) -> None:
+    from pathlib import Path
+
+    monkeypatch.syspath_prepend(str(Path(__file__).resolve().parents[1] / "benchmarks"))
+    from profile_qwen4_traffic import profile_traffic
+
+    model = SimpleNamespace(model=SimpleNamespace(model=SimpleNamespace(layers=[])), experts=None)
+    with pytest.raises(ValueError, match="positive"):
+        profile_traffic(model, 0)
+    with pytest.raises(ValueError, match="resident"):
+        profile_traffic(model, 1)
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="requires a visible GPU")
+def test_projection_probe_counts_graph_replays(monkeypatch: pytest.MonkeyPatch) -> None:
+    from pathlib import Path
+
+    monkeypatch.syspath_prepend(str(Path(__file__).resolve().parents[1] / "benchmarks"))
+    from profile_qwen4_traffic import replay_ms
+
+    value = torch.zeros(1, device="cuda")
+    assert replay_ms(lambda: value.add_(1), 17) >= 0
+    # Eager warmup, one untimed replay and seventeen timed graph replays.
+    assert value.item() == 19

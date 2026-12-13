@@ -1,0 +1,99 @@
+{
+  "seed": 113,
+  "device": "Radeon 8060S Graphics",
+  "torch": "2.9.1+rocm7.1.0.git351ff442",
+  "hip": "7.1.25424-4179531dcd",
+  "replays_per_median": 17,
+  "rounds": 5,
+  "isolated_equal": [
+    "gdn_out_fp32",
+    "qsa_out_fp32",
+    "mlp_hc_and_residuals_bf16"
+  ],
+  "cases": {
+    "gdn_input": {
+      "weight_bytes": 802160640,
+      "control_ms": [
+        3.6423,
+        3.6422,
+        3.6477,
+        3.6431,
+        3.6544
+      ],
+      "candidate_ms": []
+    },
+    "gdn_out": {
+      "weight_bytes": 267386880,
+      "control_ms": [
+        1.8739,
+        1.8021,
+        1.9083,
+        1.8625,
+        1.8514
+      ],
+      "candidate_ms": [
+        1.3496,
+        1.3552,
+        1.2931,
+        1.2875,
+        6.4963
+      ]
+    },
+    "qsa_out": {
+      "weight_bytes": 89128960,
+      "control_ms": [
+        0.6684,
+        0.6766,
+        0.662,
+        0.6586,
+        0.6436
+      ],
+      "candidate_ms": [
+        0.5159,
+        0.4806,
+        0.4594,
+        0.4547,
+        0.4566
+      ]
+    },
+    "moe_gate_up": {
+      "weight_bytes": 377487360,
+      "control_ms": [
+        2.0418,
+        2.1201,
+        2.1765,
+        2.1525,
+        2.1307
+      ],
+      "candidate_ms": []
+    },
+    "moe_down": {
+      "weight_bytes": 188743680,
+      "control_ms": [
+        1.3035,
+        1.3395,
+        1.303,
+        1.3547,
+        1.3529
+      ],
+      "candidate_ms": []
+    },
+    "mlp_hc_and_residuals": {
+      "weight_bytes": null,
+      "control_ms": [
+        10.5004,
+        10.4625,
+        10.3296,
+        10.4959,
+        10.1505
+      ],
+      "candidate_ms": [
+        9.596,
+        10.1541,
+        9.9235,
+        9.9849,
+        9.9562
+      ]
+    }
+  }
+}

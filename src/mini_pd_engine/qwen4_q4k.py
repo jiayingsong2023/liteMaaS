@@ -46,7 +46,7 @@ def _matvec(
 @triton.jit
 def _combine(
     Values, Routing, Scores, Output, WIDTH: tl.constexpr, ROUTES: tl.constexpr, TILE: tl.constexpr,
-    Shared=None, Gate=None,
+    Shared=None, Gate=None, Residual=None, Inject=None,
 ):
     # Tile over output columns. Expert rows are ordered by expert ID as in the reference.
     col = tl.program_id(0) * TILE + tl.arange(0, TILE)
@@ -64,7 +64,18 @@ def _combine(
         gate = tl.div_rn(1.0, 1.0 + libdevice.exp(-z)).to(dtype).to(tl.float32)
         weighted = (tl.load(Shared + col, col < WIDTH, 0).to(tl.float32) * gate).to(dtype)
         result += weighted.to(tl.float32)
-    tl.store(Output + col, result, col < WIDTH)
+    if Residual is None:
+        tl.store(Output + col, result, col < WIDTH)
+    else:
+        # [4 residual branches][2048 channels]. Keep the rounded MoE tile
+        # in registers across all four injections, preserving both BF16 casts.
+        block = result.to(dtype).to(tl.float32)
+        for branch in tl.static_range(4):
+            offset = branch * WIDTH + col
+            residual = tl.load(Residual + offset).to(tl.float32)
+            weight = tl.load(Inject + branch).to(tl.float32)
+            injection = (block * weight).to(dtype).to(tl.float32)
+            tl.store(Output + offset, residual + injection)
 
 
 @triton.jit

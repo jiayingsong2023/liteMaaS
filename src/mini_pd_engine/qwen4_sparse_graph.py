@@ -8,7 +8,7 @@ import triton
 from triton import language as tl
 from triton.language.extra import libdevice
 
-from .qwen4_hyper import inject_residual
+from .qwen4_hyper import FusedHyperConnection, inject_residual
 from .qwen4_int8 import _q8_wave_row, _quantize32, integer_projection, integer_q8_projection_from_codes
 from .qwen4_q4k import _combine, resident_routing
 from .qwen4_qsa import _expand_index_groups, _rank_index_groups, indexed_attention, pool_index_group
@@ -76,7 +76,9 @@ def _shared_projection(X, GateWeight, Gate, Weights, Factors, Codes, Scales, Pro
     _q8_wave_row(Weights, Factors, Codes, Scales, Proj, tl.program_id(0) - 1, 2048, ".cg")
 
 
-def _resident_mlp(mlp: nn.Module, x: torch.Tensor) -> torch.Tensor:
+def _resident_mlp(
+    mlp: nn.Module, x: torch.Tensor, injection: tuple[torch.Tensor, torch.Tensor] | None,
+) -> torch.Tensor:
     """One 2048-wide row, eight resident Q4_K routes and one Q8 shared expert."""
     _, scores, routes = mlp.gate(x)
     experts = mlp.experts
@@ -104,22 +106,32 @@ def _resident_mlp(mlp: nn.Module, x: torch.Tensor) -> torch.Tensor:
     _quantize32[(1, 16)](projected, codes, scales, None, 512, WITH_SUMS=False, SWIGLU=True, num_warps=1)
     shared = torch.empty_like(x)
     integer_q8_projection_from_codes(codes, scales, down.codes, down.scales, shared, wave=True)
-    out = torch.empty_like(x)
+    residual, inject = injection if injection is not None else (None, None)
+    out = torch.empty_like(x if residual is None else residual)
     _combine[(8,)](
-        routed, routing, scores, out, 2048, routes.numel(), 256, shared, gate, num_warps=4, enable_fp_fusion=False,
+        routed, routing, scores, out, 2048, routes.numel(), 256, shared, gate,
+        residual, inject, num_warps=4, enable_fp_fusion=False,
     )
     return out
 
 
-def decode_mlp(mlp: nn.Module, hidden: torch.Tensor) -> torch.Tensor:
+def decode_mlp(
+    mlp: nn.Module, hidden: torch.Tensor, *, injection: tuple[torch.Tensor, torch.Tensor] | None = None,
+) -> torch.Tensor:
     """Use the ordered gate only within the optimized Decode graphs."""
     x = hidden.view(-1, hidden.shape[-1])
+    if injection is not None:
+        residual, weights = injection
+        if (weights.shape != (1, 1, 4) or residual.shape != (1, 1, 8192) or x.shape != (1, 2048)
+                or any(t.device != x.device or t.dtype != x.dtype or not t.is_contiguous() for t in injection)):
+            raise ValueError("expected a single 2048-wide MoE row and four contiguous residual branches")
     if x.shape[0] == 1:
         joined = getattr(mlp.shared_expert, "joined", None)
         if (joined is not None and joined.wave_decode and joined.codes.shape == (1024, 2048)
                 and mlp.experts.activation_bits == "all" and mlp.experts.device_routing
                 and mlp.experts.down.shape[-1] == 512):
-            return _resident_mlp(mlp, x).view_as(hidden)
+            output = _resident_mlp(mlp, x, injection)
+            return output.view_as(hidden) if injection is None else output
         shared = mlp.shared_expert(x)
         _, scores, routes = mlp.gate(x)
         routed = mlp.experts(x, routes, scores)
@@ -131,7 +143,23 @@ def decode_mlp(mlp: nn.Module, hidden: torch.Tensor) -> torch.Tensor:
             parts.append(mlp.experts(row, routes, scores))
         routed = torch.cat(parts)
     gate = shared_gate(x, mlp.shared_expert_gate.weight)
-    return add_shared(routed, shared, gate).view_as(hidden)
+    output = add_shared(routed, shared, gate).view_as(hidden)
+    return output if injection is None else inject_residual(output, *injection)
+
+
+def finish_mlp(
+    layer: nn.Module, block: torch.Tensor, residual: torch.Tensor, weights: torch.Tensor,
+    *, fuse: bool,
+) -> torch.Tensor:
+    """Consume the attention output and update both residuals in the scalar graph."""
+    mix = layer.mlp_hyper_connection
+    if (fuse and block.shape == (1, 1, 2048) and weights.shape == (1, 1, 4)
+            and isinstance(mix, FusedHyperConnection)):
+        hidden, residual, weights = mix(residual, injection=(block, weights))
+        return decode_mlp(layer.mlp, hidden, injection=(residual, weights))
+    hidden = inject_residual(block, residual, weights)
+    hidden, residual, weights = mix(hidden, verify=True) if block.shape[1] > 1 else mix(hidden)
+    return inject_residual(decode_mlp(layer.mlp, hidden), residual, weights)
 
 
 @triton.jit
@@ -213,10 +241,11 @@ class SparseQSAGraph:
     def __init__(
         self, layer: nn.Module, cached: Any, capacity: int, x: torch.Tensor, position: torch.Tensor,
         rotary: tuple[torch.Tensor, torch.Tensor], *, source: "SparseQSAGraph | None" = None,
-        ordered_rms: bool = False,
+        ordered_rms: bool = False, fuse_mlp_residuals: bool = False,
     ) -> None:
         self.tokens = position.numel()
         self.ordered_rms = ordered_rms
+        self.fuse_mlp_residuals = fuse_mlp_residuals
         self.layer = layer
         self.indexer = layer.self_attn.reference.indexer
         self.ratio = self.indexer.compress_ratio
@@ -309,10 +338,7 @@ class SparseQSAGraph:
         out = parts[0] if self.tokens == 1 else torch.cat(parts, 1)
         gated = out.flatten(2) * self.gate.reshape(1, self.tokens, -1).sigmoid()
         hidden = attention.o_proj(gated) if self.tokens == 1 else attention.o_proj(gated, verify=True)
-        hidden = inject_residual(hidden, self.x, self.inject)
-        mix = self.layer.mlp_hyper_connection
-        hidden, residual, weights = mix(hidden, verify=True) if self.tokens > 1 else mix(hidden)
-        return inject_residual(decode_mlp(self.layer.mlp, hidden), residual, weights)
+        return finish_mlp(self.layer, hidden, self.x, self.inject, fuse=self.fuse_mlp_residuals)
 
     def replay(self, x: torch.Tensor, length: int) -> torch.Tensor:
         self.x.copy_(x)

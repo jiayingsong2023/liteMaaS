@@ -153,6 +153,7 @@ class SegmentedDecode:
         self.short = short
         self.sparse_capacity = sparse_capacity
         self.optimize_state = True
+        self.fuse_mlp_residuals = True
         self.source: dict[int, SparseQSAGraph] | None = None
         self._verifier: SegmentedDecode | None = None
         self.sparse: dict[int, SparseQSAGraph] = {}
@@ -246,13 +247,12 @@ class SegmentedDecode:
             )
         else:
             hidden, _ = layer.self_attn(hidden, cache=cache, position_embeddings=rotary, **kwargs)
-        hidden = inject_residual(hidden, residual, weights)
-        mix = layer.mlp_hyper_connection
-        hidden, residual, weights = mix(hidden, verify=True) if verify else mix(hidden)
         if self.sparse_capacity:
-            from .qwen4_sparse_graph import decode_mlp
+            from .qwen4_sparse_graph import finish_mlp
 
-            return inject_residual(decode_mlp(layer.mlp, hidden), residual, weights)
+            return finish_mlp(layer, hidden, residual, weights, fuse=self.fuse_mlp_residuals)
+        hidden = inject_residual(hidden, residual, weights)
+        hidden, residual, weights = layer.mlp_hyper_connection(hidden)
         return inject_residual(layer.mlp(hidden), residual, weights)
 
     def step(
@@ -325,7 +325,7 @@ class SegmentedDecode:
                             body.layers[index], cache.layers[index], self.sparse_capacity, x,
                             self.sparse_position, self.sparse_rotary,
                             source=self.source[index] if self.source is not None else None,
-                            ordered_rms=self.optimize_state,
+                            ordered_rms=self.optimize_state, fuse_mlp_residuals=self.fuse_mlp_residuals,
                         )
                     finally:
                         self.experts.hits = hits
