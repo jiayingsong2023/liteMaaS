@@ -17,6 +17,7 @@ from . import CapacityError
 from .cache import CacheManager, CacheRef
 from .qwen4 import ReferenceModel
 from .qwen4_graph import SegmentedDecode, ShortQSAWorkspace
+from .qwen4_memory import Layout, Lease, Qwen4Memory
 
 
 class StateConnector(Protocol):
@@ -79,6 +80,7 @@ class RequestState:
     connector: LocalConnector | None = None
     segments: SegmentedDecode | None = None
     options: dict[str, Any] = field(default_factory=dict)
+    lease: Lease | None = None
 
     @property
     def reservation(self) -> int:
@@ -107,6 +109,14 @@ class PrefillExecutor:
         if state.offset >= len(state.prompt) or state.output:
             raise ValueError("prefill already finished")
         end = min(state.offset + self.chunk_tokens, len(state.prompt))
+        if state.lease is not None:
+            from .qwen4_paged import bind_cache
+
+            lease = state.lease
+            if state.cache is None:
+                state.cache = bind_cache(lease, self.model.model.config)
+            lease.grow(end)
+            lease.append_rows = lease.rows(state.offset, end)
         ids = torch.tensor([state.prompt[state.offset:end]], dtype=torch.long, device=self.model.weights.device)
         kwargs = {"qsa_unpadded": True} if self.model.qsa_decode else {}
         result = self.model.model(input_ids=ids, cache=state.cache, use_cache=True, logits_to_keep=1, **kwargs)
@@ -119,7 +129,12 @@ class PrefillExecutor:
                 torch.cuda.current_stream(ids.device).synchronize()
             return None
         if state.on_prefill:
-            state.on_prefill(result.logits, state.cache)
+            if state.lease is not None:
+                from .qwen4_paged import logical_cache
+
+                state.on_prefill(result.logits, logical_cache(state.cache))
+            else:
+                state.on_prefill(result.logits, state.cache)
         return int(result.logits[:, -1].argmax(dim=-1).item())
 
 
@@ -155,13 +170,19 @@ class DecodeExecutor:
         cache, history, first, _ = connector.receive()
         if tuple(history) != state.prompt or not 0 <= first < self.model.model.config.vocab_size:
             raise ValueError("handoff does not match request")
+        if state.lease is not None:
+            from .qwen4_paged import receive_cache
+
+            if state.lease.slot != slot:
+                raise ValueError("Decode slot does not own the lease")
+            cache = receive_cache(state.lease, self.model.model.config, cache, len(history))
         state.cache, state.history, state.slot = cache, history, slot
         state.output.append(first)
         state.offset = len(history)
         model = self.model
         template = model.segments
         short = model.short_segments
-        if short and short.short and state.reservation <= short.short.capacity:
+        if state.lease is None and short and short.short and state.reservation <= short.short.capacity:
             template = short
         if model.sparse_segments and model.sparse_segments.supports_sparse(state.offset, state.limit):
             template = model.sparse_segments
@@ -173,7 +194,7 @@ class DecodeExecutor:
         state.segments = self.slots[key]
         state.segments.begin_request(cache)
         if template.short is None and template is not model.sparse_segments:
-            if model.reserve_qsa_kv:
+            if model.reserve_qsa_kv and state.lease is None:
                 from .qwen4_qsa import ReservedQSAKV
 
                 state.options["qsa_decode_kv"] = ReservedQSAKV(state.reservation - 1)
@@ -187,6 +208,13 @@ class DecodeExecutor:
         if state.slot is None or len(state.output) >= state.limit:
             raise ValueError("no pending Decode input")
         token = state.output[-1]
+        if state.lease is not None:
+            lease = state.lease
+            lease.grow(state.offset + 1)
+            page, offset = divmod(state.offset, lease.pool.page_size)
+            position = lease.pool.positions[lease.slot]
+            position.fill_(lease.pages[page] * lease.pool.page_size + offset)
+            lease.append_rows = position
         ids = torch.tensor([[token]], dtype=torch.long, device=self.model.weights.device)
         state.history.append(token)
         if state.segments is not None:
@@ -213,6 +241,8 @@ class Qwen4Runtime:
     def __init__(
         self, model: ReferenceModel, *, context_tokens: int, max_active: int = 2,
         token_budget: int | None = None, chunk_tokens: int = 2048, decode_burst: int = 2,
+        paged: bool | None = None, page_size: int = 16, memory_budget_bytes: int | None = None,
+        workspace_bytes_per_slot: int = 512 << 20,
     ) -> None:
         if not 1 <= context_tokens <= model.model.config.max_position_embeddings or min(max_active, decode_burst) < 1:
             raise ValueError("invalid runtime limits")
@@ -225,6 +255,22 @@ class Qwen4Runtime:
         self.decode = DecodeExecutor(model)
         self._owner = get_ident()
         device = model.weights.device
+        if paged is None:
+            paged = bool(model.qsa_decode and device.type == "cuda" and model.weights.dtype == torch.bfloat16)
+        self.memory: Qwen4Memory | None = None
+        self._rejections = 0
+        if paged:
+            if not model.qsa_decode or model.weights.dtype != torch.bfloat16:
+                raise ValueError("paged Qwen4 requires indexed BF16 QSA")
+            # A loaded model may have a larger captured index capacity than this service.
+            graph_capacity = model.sparse_segments.sparse_capacity if model.sparse_segments else 0
+            layout = Layout.from_config(model.model.config, max(context_tokens, graph_capacity))
+            self.memory = Qwen4Memory(
+                layout, device, context_tokens, max_active, self.budget, page_size=page_size,
+                budget_bytes=memory_budget_bytes, workspace_bytes=workspace_bytes_per_slot,
+            )
+        elif memory_budget_bytes is not None:
+            raise ValueError("memory budget requires paging")
         self._stream = torch.cuda.current_stream(device) if device.type == "cuda" else None
         self._running = False
         self._manager = CacheManager("qwen4")
@@ -260,9 +306,16 @@ class Qwen4Runtime:
                 or any(type(t) is not int or not 0 <= t < vocab for t in tokens)):
             raise ValueError("invalid prompt IDs or context/output budget")
         if len(self._requests) >= self._max_active or self._reserved + len(tokens) + limit > self.budget:
+            self._rejections += 1
             raise CapacityError("request slots or token budget exhausted")
         deadline = monotonic() + timeout_s if timeout_s is not None else None
         state = RequestState(request_id, uuid4().hex, tenant, tuple(tokens), limit, ignore_eos, deadline, on_prefill)
+        if self.memory is not None:
+            try:
+                state.lease = self.memory.reserve(state.reservation)
+            except CapacityError:
+                self._rejections += 1
+                raise
         self._requests[request_id] = state
         self._reserved += state.reservation
         self._prefill.append(request_id)
@@ -270,17 +323,23 @@ class Qwen4Runtime:
 
     def stats(self) -> dict[str, int]:
         return dict(active=len(self._requests), reserved_tokens=self._reserved, active_handles=self._manager.active_count,
-                    occupied_slots=self._max_active - len(self._free), retained_graphs=len(self.decode.slots),
+                    occupied_slots=len(self.memory.active) if self.memory else self._max_active - len(self._free),
+                    retained_graphs=len(self.decode.slots), admission_rejections=self._rejections,
+                    **(self.memory.stats() if self.memory else {}),
                     handoffs=self._handoffs, prefill_chunks=self._chunks, decode_steps=self._steps,
                     switches=self._switches, switch_dispatch_ns=self._switch_dispatch_ns)
 
     def _finish(self, state: RequestState, *, failed: bool = False) -> None:
         if state.connector:
             state.connector.release()
-        if state.slot is not None:
+        if state.slot is not None and state.lease is None:
             if failed:
                 self.decode.discard(state.slot)
             self._free.append(state.slot)
+        if state.lease is not None:
+            state.lease.release(failed=failed)
+            if failed:
+                self.decode.discard(state.lease.slot)
         del self._requests[state.request_id]
         self._reserved -= state.reservation
         if not self._requests:
@@ -352,12 +411,12 @@ class Qwen4Runtime:
                 assert token is not None
                 state.connector = LocalConnector(self._manager, state.request_id, state.attempt_id)
                 state.connector.publish(state.cache, list(state.prompt), token)
-                slot = self._free[-1]
+                slot = state.lease.slot if state.lease is not None else self._free[-1]
                 # begin() can fail before acquiring the slot (e.g. invalid handoff).
                 try:
                     self.decode.begin(state, state.connector, slot)
                 finally:
-                    if state.slot is not None:
+                    if state.slot is not None and state.lease is None:
                         self._free.pop()
                 self._handoffs += 1
             self._decode.append(state.request_id)

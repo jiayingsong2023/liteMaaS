@@ -15,7 +15,7 @@ import torch
 from m9_baseline import Audit, CHUNK, LENGTHS, check, load_model, make_prompt
 from mini_pd_engine.qwen4 import ReferenceModel, generate
 from mini_pd_engine.qwen4_connector import ProcessConnector
-from mini_pd_engine.qwen4_runtime import DecodeExecutor, PrefillExecutor, Qwen4Runtime, RequestState
+from mini_pd_engine.qwen4_runtime import PrefillExecutor, Qwen4Runtime, RequestState
 from mini_pd_engine.qwen4_weight_ipc import export_experts
 from profile_qwen4_breakdown import snapshot
 
@@ -34,6 +34,10 @@ def drained(runtime: Qwen4Runtime) -> dict[str, int]:
         "active", "reserved_tokens", "active_handles", "occupied_slots",
     )):
         raise RuntimeError(f"requests did not drain: {stats}")
+    if "total_pages" in stats and (
+        stats["free_pages"] != stats["total_pages"] or stats["reserved_pages"] or stats["assigned_pages"]
+    ):
+        raise RuntimeError(f"page leases did not drain: {stats}")
     return stats
 
 
@@ -83,8 +87,9 @@ def local(
     return result
 
 
-def interleave(args: argparse.Namespace, model: ReferenceModel) -> list[dict[str, Any]]:
-    runtime = Qwen4Runtime(model, context_tokens=args.context_tokens)
+def interleave(args: argparse.Namespace, model: ReferenceModel, *, paged: bool = False) -> list[dict[str, Any]]:
+    runtime = Qwen4Runtime(model, context_tokens=args.context_tokens, paged=paged,
+                           token_budget=sum(LENGTHS) if paged else None)
     cases = {str(n): expected(args, n) for n in LENGTHS}
     prompts = {str(n): make_prompt(length) for n, length in LENGTHS.items()}
     shared = next((i for i, (a, b) in enumerate(zip(*prompts.values())) if a != b),
@@ -131,7 +136,7 @@ def regression(args: argparse.Namespace, model: ReferenceModel) -> list[dict[str
     size = args.context_tokens
     prompt = make_prompt(LENGTHS[size])
     ref = expected(args, size)
-    runtime = Qwen4Runtime(model, context_tokens=size)
+    runtime = Qwen4Runtime(model, context_tokens=size, paged=False)
     rows: list[dict[str, Any]] = []
     for trial in range(args.pairs + 1):
         for mode in (("generate", "shared") if trial % 2 else ("shared", "generate")):
@@ -161,29 +166,41 @@ def _read(pipe: Connection) -> Any:
 def _decode_worker(args: argparse.Namespace, pipe: Connection) -> None:
     """Import weights once, then consume only committed Prefill state."""
     with pipe, load_model(args, expert_pipe=pipe) as model:
-        executor = DecodeExecutor(model)
+        runtime = Qwen4Runtime(model, context_tokens=args.context_tokens, max_active=1, paged=args.paged)
+        executor = runtime.decode
         prompt = make_prompt(LENGTHS[args.context_tokens])
         pipe.send(("ready", model.experts.slab.nbytes))
         while command := _read(pipe):
             mode, audited = command
             channel = ProcessConnector(mode, pipe, model.weights.device)
             state = RequestState("A", "attempt", "bench", tuple(prompt), 512, True)
+            if runtime.memory:
+                state.lease = runtime.memory.reserve(state.reservation)
             audit = Audit()
             # Check all imported tensor bytes before the first mutation.
             executor.begin(state, channel, 0)
             torch.cuda.synchronize()
             bound = perf_counter_ns()
             if audited:
-                imported = snapshot(torch.empty(0), state.cache)["cache"]
+                cache = state.cache
+                if state.lease:
+                    from mini_pd_engine.qwen4_paged import logical_cache
+
+                    cache = logical_cache(cache)
+                imported = snapshot(torch.empty(0), cache)["cache"]
+                del cache
                 if {k: list(value) for k, value in imported.items()} != expected(args, args.context_tokens)["cache"]:
                     raise RuntimeError("received state differs from baseline")
             with audit.capture() if audited else nullcontext():
                 while len(state.output) < state.limit:
                     executor.advance(state)
-            pipe.send((bound, perf_counter_ns(), state.output, audit.decode_report() if audited else None))
+            if state.lease:
+                state.lease.release()
+            pipe.send((bound, perf_counter_ns(), state.output, audit.decode_report() if audited else None,
+                       drained(runtime) if runtime.memory else None))
             del state
         torch.cuda.synchronize()
-        del executor, model
+        del executor, runtime, model
     gc.collect()
 
 
@@ -191,7 +208,7 @@ def compare(args: argparse.Namespace, model: ReferenceModel) -> list[dict[str, A
     size = args.context_tokens
     prompt = make_prompt(LENGTHS[size])
     ref = expected(args, size)
-    runtime = Qwen4Runtime(model, context_tokens=size)
+    runtime = Qwen4Runtime(model, context_tokens=size, paged=args.paged, max_active=1)
     producer = PrefillExecutor(model, CHUNK)
     ctx = get_context("spawn")
     pipe, peer = ctx.Pipe()
@@ -220,17 +237,23 @@ def compare(args: argparse.Namespace, model: ReferenceModel) -> list[dict[str, A
                 state = RequestState("A", "attempt", "bench", tuple(prompt), 512, True,
                                      on_prefill=audit.prefill if audited else None)
                 start = perf_counter_ns()
+                if runtime.memory:
+                    state.lease = runtime.memory.reserve(state.reservation)
                 with audit.capture() if audited else nullcontext():
                     while (token := producer.advance(state)) is None:
                         pass
                 t1 = perf_counter_ns()
                 logical = channel.publish(state.cache, prompt, token)
                 channel.release()
-                bound, end, ids, decode = _read(pipe)
+                if state.lease:
+                    state.lease.release()
+                bound, end, ids, decode, peer_stats = _read(pipe)
                 if channel.pending or ids != ref["output_ids"]:
                     raise RuntimeError("bad handoff or changed IDs")
                 row = dict(mode=mode, audit=audited, logical_bytes=logical, packed_bytes=channel.packed_bytes,
                            released=not channel.pending)
+                if runtime.memory:
+                    row.update(prefill_stats=drained(runtime), decode_stats=peer_stats)
                 if audited:
                     check({**audit.prefill_report(), **decode, "output_ids": ids}, ref)
                 else:
@@ -260,15 +283,19 @@ def main() -> None:
     parser.add_argument("--baselines", type=Path, required=True)
     modes = {"interleave": interleave, "compare": compare, "regression": regression}
     parser.add_argument("--mode", choices=modes, required=True)
+    parser.add_argument("--paged", action="store_true", help="compare M10 paged handoffs")
     parser.add_argument("--context-tokens", type=int, choices=LENGTHS, default=4096)
     parser.add_argument("--pairs", type=int, default=2)
     parser.add_argument("--output", type=Path, required=True)
     args = parser.parse_args()
+    if args.paged and args.mode != "compare":
+        parser.error("--paged requires --mode compare")
     if args.pairs < 1 or (args.mode == "interleave" and args.context_tokens != 32768):
         parser.error("need >=1 timed round and context 32768 for interleave")
     with load_model(args) as model:
         rows = modes[args.mode](args, model)
-    report = dict(device=torch.cuda.get_device_name(), context=args.context_tokens, mode=args.mode, rows=rows)
+    report = dict(device=torch.cuda.get_device_name(), context=args.context_tokens, mode=args.mode,
+                  paged=args.paged, rows=rows)
     args.output.write_text(json.dumps(report, indent=2) + "\n")
     print(report)
 

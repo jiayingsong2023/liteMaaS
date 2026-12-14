@@ -156,6 +156,10 @@ class ProcessConnector:
             raise ValueError("invalid history or first token")
         if cache.get_seq_length() != len(history):
             raise ValueError("cache length and PLE history differ")
+        if any(hasattr(layer, "append_paged") for layer in cache.layers):
+            from .qwen4_paged import logical_cache
+
+            cache = logical_cache(cache)
         stream = io.BytesIO()
         pack = _Pack(stream, self.device)
         pack.dump(cache)

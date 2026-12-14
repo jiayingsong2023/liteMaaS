@@ -11,9 +11,37 @@ from triton import language as tl
 from .paged_attention import _merge_splits
 
 
+@triton.jit
+def _page_rows(Table, tokens, live, capacity, PAGES: tl.constexpr, BLOCK: tl.constexpr):
+    # Logical row [block | offset] -> table[block] -> physical [page | offset].
+    # Mask both address spaces, including the -1 padding in the selected set.
+    block = tokens // BLOCK
+    live = live & (block >= 0) & (block < PAGES)
+    page = tl.load(Table + block, live, -1)
+    live = live & (page >= 0) & (page < capacity // BLOCK)
+    return tl.where(live, page * BLOCK + tokens % BLOCK, 0), live
+
+
+def _page_count(
+    table: torch.Tensor | None, block: int, key: torch.Tensor, length: int | None,
+) -> tuple[int, int]:
+    if table is None:
+        return 0, key.shape[2]
+    if length is None:
+        raise ValueError("paged QSA needs a logical length or Graph capacity")
+    if (table.ndim != 1 or not table.is_contiguous() or not table.numel()
+            or table.device != key.device or table.dtype != torch.int32
+            or block < 1 or block & (block - 1) or key.shape[2] % block
+            or not 0 <= length <= table.numel() * block
+            or key.shape[2] * key.stride(2) >= 2**31):
+        raise ValueError("invalid QSA page layout")
+    return table.numel(), length
+
+
 @triton.jit(do_not_specialize=["length", "selected", "splits", "key_head_stride", "value_head_stride"])
 def _indexed_split(
     Q, K, V, Indices, Position, Partial, Output, length, selected, splits, scale2,
+    Table, capacity, PAGES: tl.constexpr, BLOCK: tl.constexpr,
     QH: tl.constexpr, QD: tl.constexpr, key_head_stride, KT: tl.constexpr, KD: tl.constexpr,
     value_head_stride, VT: tl.constexpr, VD: tl.constexpr, GROUP: tl.constexpr,
     DIM: tl.constexpr, TILE: tl.constexpr, INDEXED: tl.constexpr, SINGLE: tl.constexpr,
@@ -30,8 +58,10 @@ def _indexed_split(
     else:
         physical = logical
     if STATIC_KV:
-        length = tl.load(Position).to(tl.int32) + 1
+        length = tl.minimum(length, tl.load(Position).to(tl.int32) + 1)
     live = (logical < selected) & (physical >= 0) & (physical < length)
+    if PAGES:
+        physical, live = _page_rows(Table, physical, live, capacity, PAGES, BLOCK)
     kv_head = head // GROUP
 
     q = tl.load(Q + head * QH + dim * QD).to(tl.float32)
@@ -55,15 +85,20 @@ def _indexed_split(
 
 def indexed_attention(
     query: torch.Tensor, key: torch.Tensor, value: torch.Tensor, indices: torch.Tensor | None, scale: float,
-    *, position: torch.Tensor | None = None,
+    *, position: torch.Tensor | None = None, page_table: torch.Tensor | None = None,
+    page_size: int = 16, logical_length: int | None = None,
 ) -> torch.Tensor:
-    """Read a unique set of physical rows, ignoring out-of-bounds padding."""
+    """Read logical token indices from a contiguous or paged KV cache."""
     if (query.ndim != 4 or query.shape[0] != 1 or query.shape[2:] != (1, 256)
             or key.ndim != 4 or key.shape != value.shape or key.shape[0] != 1 or key.shape[-1] != 256
-            or not key.shape[1] or query.shape[1] % key.shape[1]):
+            or not key.shape[1] or query.shape[1] % key.shape[1]
+            or key.device != query.device or value.device != query.device
+            or any(t is not None and (t.device != query.device or t.dtype not in (torch.int32, torch.int64))
+                   for t in (indices, position))
+            or (position is not None and position.numel() != 1)):
         raise ValueError("expected a single QSA query and matching grouped 256-channel KV")
     heads, dim = query.shape[1], query.shape[3]
-    length = key.shape[-2]
+    pages, length = _page_count(page_table, page_size, key, logical_length)
     selected = length if indices is None else indices.numel()
     output = query.new_empty((1, 1, heads, dim))
     if selected == 0:
@@ -75,6 +110,7 @@ def indexed_attention(
         query, key, value, query if indices is None else indices.contiguous(),
         query if position is None else position, partial, output,
         length, selected, splits, scale * log2(e),
+        page_table, key.shape[-2], pages, page_size,
         query.stride(1), query.stride(3), *key.stride()[1:], *value.stride()[1:],
         heads // key.shape[1], dim, tile, indices is not None, splits == 1, position is not None, num_warps=8,
     )
@@ -88,6 +124,7 @@ def indexed_attention(
 @triton.jit(do_not_specialize=["LENGTH", "qhs", "khs", "vhs"])
 def _prefill_indexed_split(
     Q, K, V, Indices, Partial, LENGTH, qhs, khs, vhs,
+    Table, capacity, PAGES: tl.constexpr, BLOCK: tl.constexpr,
     QTS: tl.constexpr, KTS: tl.constexpr, VTS: tl.constexpr,
     HEADS: tl.constexpr, GROUP: tl.constexpr, KV_HEADS: tl.constexpr, DIM: tl.constexpr,
     SELECTED: tl.constexpr, SPLITS: tl.constexpr, TILE: tl.constexpr, SCALE2: tl.constexpr,
@@ -111,6 +148,8 @@ def _prefill_indexed_split(
     logical = split * TILE + tl.arange(0, TILE)
     physical = tl.load(Indices + query * SELECTED + logical, logical < SELECTED, -1)
     live = (physical >= 0) & (physical < LENGTH)
+    if PAGES:
+        physical, live = _page_rows(Table, physical, live, capacity, PAGES, BLOCK)
     score = tl.full((16, TILE), 0.0, tl.float32)
     for start in tl.range(0, DIM, STEP, loop_unroll_factor=1):
         dim = start + channel
@@ -138,22 +177,25 @@ def _prefill_indexed_split(
 def indexed_prefill_attention(
     query: torch.Tensor, key: torch.Tensor, value: torch.Tensor, indices: torch.Tensor, scale: float,
     *, tile: int = 64, channel_first: bool = True, split_channels: int = 64,
+    page_table: torch.Tensor | None = None, page_size: int = 16, logical_length: int | None = None,
 ) -> torch.Tensor:
     """Read selected KV rows. Use 32 channels for the original kernel, 16 for lower register use."""
     _, heads, length, width = query.shape
+    pages, prefix = _page_count(page_table, page_size, key, logical_length)
     kv_heads = key.shape[1]
     selected = indices.shape[-1]
     if (not length or not kv_heads or heads % kv_heads or heads // kv_heads > 16 or width != 256
+            or any(t.device != query.device for t in (key, value, indices))
             or indices.shape != (1, length, selected) or not selected or indices.dtype not in (torch.int32, torch.int64)
             or any(t.shape[0] != 1 or t.stride(-1) != 1 or t.dtype != torch.bfloat16 for t in (query, key, value))
             or key.shape != value.shape or key.shape[-1] != width or tile not in (16, 64)):
-        raise ValueError("expected batch-one BF16 grouped QSA prefill with physical KV indices")
+        raise ValueError("expected batch-one BF16 grouped QSA prefill with logical KV indices")
     if split_channels not in (16, 32, 64):
         raise ValueError("QSA split channels must be 16, 32 or 64")
     splits = triton.cdiv(selected, tile)
     vector = (
         split_channels != 32 and channel_first and tile == 64 and selected == 2051
-        and heads == 16 and kv_heads == 2 and key.shape[2] <= 32768
+        and heads == 16 and kv_heads == 2 and prefix <= 32768
         and indices.dtype == torch.int32
         and all(t.stride(1) % 16 == t.stride(2) % 16 == 0 and t.storage_offset() % 8 == 0
                 for t in (query, key, value))
@@ -175,8 +217,9 @@ def indexed_prefill_attention(
         queries = end - start
         split_grid = (queries, splits, kv_heads) if vector else (queries * kv_heads, splits)
         _prefill_indexed_split[split_grid](
-            query[:, :, start:end], key, value, indices[:, start:end].contiguous(), partial, key.shape[2],
+            query[:, :, start:end], key, value, indices[:, start:end].contiguous(), partial, prefix,
             query.stride(1) // unit, key.stride(1) // unit, value.stride(1) // unit,
+            page_table, key.shape[2], pages, page_size,
             query.stride(2), key.stride(2), value.stride(2), heads, heads // kv_heads, kv_heads,
             width, selected, splits, tile, scale * log2(e), vector, split_channels if vector else 32, extra,
             num_warps=8 if tile == 16 else 4, num_stages=1 if vector else 2,
@@ -432,7 +475,7 @@ class SingleTokenQSA(nn.Module):
                     or kwargs.get("cu_seq_lens_q") is not None):
                 return layer(hidden_states, position_embeddings, attention_mask=attention_mask, cache=cache, **kwargs)
             cached = cache.layers[layer.layer_idx]
-            if (type(cached) is not DynamicCompressedLayer or cache.offloading or cached.record_past
+            if (not isinstance(cached, DynamicCompressedLayer) or cache.offloading or cached.record_past
                     or (not prefill and (not cached.is_initialized or "indexer" not in cached.compression_tails))):
                 return layer(hidden_states, position_embeddings, attention_mask=attention_mask, cache=cache, **kwargs)
 
@@ -447,10 +490,16 @@ class SingleTokenQSA(nn.Module):
             output = indexed_attention(q, keys, values, None, layer.scaling, position=position)
             return layer.o_proj(output.flatten(2) * gate.reshape(1, 1, -1).sigmoid()), None
         reserved = qsa_decode_kv.append(layer.layer_idx, cached, k, v) if qsa_decode_kv is not None and length == 1 else None
-        k, v = reserved if reserved is not None else cache.update(k, v, layer.layer_idx, kwargs=kwargs)
+        if hasattr(cached, "append_paged"):
+            k, v = cached.append_paged(k, v)
+            paging = cached.paging()
+        else:
+            k, v = reserved if reserved is not None else cache.update(k, v, layer.layer_idx, kwargs=kwargs)
+            paging = {}
+        count = paging.get("logical_length", k.shape[-2])
         if prefill:
             indexer = layer.indexer
-            if (self.optimize_prefill and length <= 2048 and k.shape[-2] <= 32768
+            if (self.optimize_prefill and length <= 2048 and count <= 32768
                     and (indexer.index_kv_heads, indexer.index_n_heads, indexer.index_head_dim) == (1, 4, 128)):
                 selection = prefill_indices(
                     indexer, hidden_states, position_embeddings, attention_mask, cache, **kwargs,
@@ -462,11 +511,10 @@ class SingleTokenQSA(nn.Module):
                 )
             output = indexed_prefill_attention(
                 q, k, v, selection, layer.scaling, channel_first=self.optimize_prefill,
-                split_channels=self.prefill_split_channels,
+                split_channels=self.prefill_split_channels, **paging,
             )
             return layer.o_proj(output.flatten(2) * gate.reshape(1, length, -1).sigmoid()), None
 
-        count = k.shape[-2]
         indexer = layer.indexer
         if count // indexer.compress_ratio <= indexer.token_budget // indexer.compress_ratio:
             maintain_index_history(indexer, hidden_states, position_embeddings, attention_mask, cache, count)
@@ -480,7 +528,7 @@ class SingleTokenQSA(nn.Module):
                 hidden_states=hidden_states, position_embeddings=position_embeddings,
                 attention_mask=attention_mask, cache=cache, **kwargs,
             )
-        output = indexed_attention(q, k, v, selection, layer.scaling)
+        output = indexed_attention(q, k, v, selection, layer.scaling, **paging)
         return layer.o_proj(output.flatten(2) * gate.reshape(1, 1, -1).sigmoid()), None
 
     def project(

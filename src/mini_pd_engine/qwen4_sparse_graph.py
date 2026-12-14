@@ -263,12 +263,23 @@ class SparseQSAGraph:
         # Fixed buffers retain addresses across requests. Only visible rows are read.
         # K/V [1, heads, capacity, dim], tail [1, ratio, key | cos | sin].
         keys = cached.keys
+        self.page_table = getattr(cached, "page_table", None)
+        self.paging: dict[str, Any] = {}
+        self.write_position = position
         if source is None:
-            self.k = keys.new_empty((1, keys.shape[1], capacity, keys.shape[3]))
-            self.v = torch.empty_like(self.k)
+            if self.page_table is None:
+                self.k = keys.new_empty((1, keys.shape[1], capacity, keys.shape[3]))
+                self.v = torch.empty_like(self.k)
+            else:
+                self.k, self.v = keys, cached.values
+                self.write_position = cached.lease.pool.positions[cached.lease.slot]
+                self.paging = dict(page_table=self.page_table, page_size=cached.page_size,
+                                   logical_length=self.page_table.numel() * cached.page_size)
             self.tail = torch.empty_like(cached.compression_tails["indexer"])
             self.pooled = keys.new_empty((1, capacity // self.ratio, self.dim), dtype=torch.float32)
         else:
+            if self.page_table is not None:
+                raise ValueError("paged QSA requires scalar Decode")
             self.k, self.v, self.tail, self.pooled = source.k, source.v, source.tail, source.pooled
         self.indices = keys.new_full((1, self.tokens, self.budget + self.ratio - 1), -1, dtype=torch.int32)
         self.front = torch.cuda.CUDAGraph()
@@ -290,10 +301,13 @@ class SparseQSAGraph:
             self.seed(cached)
 
     def seed(self, cached: Any) -> None:
-        length = cached.keys.shape[2]
+        length = cached.keys.shape[2] if self.page_table is None else cached.get_seq_length()
         count = length // self.ratio
-        self.k[:, :, :length].copy_(cached.keys)
-        self.v[:, :, :length].copy_(cached.values)
+        if self.page_table is None:
+            self.k[:, :, :length].copy_(cached.keys)
+            self.v[:, :, :length].copy_(cached.values)
+        elif self.page_table.data_ptr() != cached.page_table.data_ptr() or self.k.data_ptr() != cached.keys.data_ptr():
+            raise ValueError("captured Graph cannot switch page arenas or table addresses")
         self.tail.copy_(cached.compression_tails["indexer"])
         self.pooled[:, :count].copy_(cached.compressed_states["indexer"][:, :count])
 
@@ -305,8 +319,8 @@ class SparseQSAGraph:
         q, k, v, self.gate = self.layer.self_attn.project(hidden, verify=verify)
         self.q = self._rotate(q, attention.q_norm).transpose(1, 2)
         k = self._rotate(k, attention.k_norm).transpose(1, 2)
-        self.k.index_copy_(2, self.position, k)
-        self.v.index_copy_(2, self.position, v)
+        self.k.index_copy_(2, self.write_position, k)
+        self.v.index_copy_(2, self.write_position, v)
         project = self.indexer.index_qk_proj
         projected = project(hidden) if not verify else torch.cat([project(row) for row in hidden.split(1, 1)], 1)
         q, key = projected.split((self.indexer.index_n_heads * self.dim, self.dim), dim=-1)
@@ -338,7 +352,8 @@ class SparseQSAGraph:
         attention = self.layer.self_attn.reference
         parts = [
             indexed_attention(self.q[:, :, i:i + 1].contiguous(), self.k, self.v,
-                              self.indices[:, i:i + 1], attention.scaling, position=self.position[i:i + 1])
+                              self.indices[:, i:i + 1], attention.scaling, position=self.position[i:i + 1],
+                              **self.paging)
             for i in range(self.tokens)
         ]
         out = parts[0] if self.tokens == 1 else torch.cat(parts, 1)
