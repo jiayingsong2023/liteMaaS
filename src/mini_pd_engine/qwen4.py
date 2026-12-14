@@ -659,7 +659,7 @@ def load_reference(
         for projection in projections:
             projection.group_weight_cache = ".cg"
     if fused_hyper_connection:
-        from .qwen4_hyper import FusedHyperConnection
+        from .qwen4_hyper import FusedHyperConnection, HyperPrefillLayer
 
         prefill_norm = (
             blas_policy == "rocblas" and torch.version.hip is not None and device.type == "cuda"
@@ -673,6 +673,9 @@ def load_reference(
             layer.attn_hyper_connection = wrap_mixer(layer.attn_hyper_connection)
             layer.mlp_hyper_connection = wrap_mixer(layer.mlp_hyper_connection)
         model.model.hyper_connection_mixer = wrap_mixer(model.model.hyper_connection_mixer)
+        if prefill_norm and not graph_decode_blocks and cfg.hc_count == 4 and cfg.hidden_size == 2048:
+            for index, layer in enumerate(model.model.layers):
+                model.model.layers[index] = HyperPrefillLayer(layer).eval()
     if expert_activation != "bf16":
         for layer in model.model.layers:
             layer.mlp.gate = SingleTokenRouter(layer.mlp.gate).eval()

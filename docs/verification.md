@@ -1426,6 +1426,59 @@ For a separate stage profile, run the [full Prefill profile command](#full-prefi
 
 [Token timestamps, audit hashes, stage profile and normalization probes](../benchmarks/results/2026-12-14/qwen4-hc-rms/)
 
+### Hyper-Connection Prefill branch mixing and residual injection on gfx1151
+
+Both arms of this comparison keep the [fused grouped RMSNorm](#hyper-connection-prefill-rmsnorm-on-gfx1151). The new path uses two separate Triton kernels because attention or the MLP must run between mixing and injection. The projections and rank activation retain the reference arithmetic.
+
+* **Branch mixing** reads a 128-channel tile from each of the four normalized branches and their projection scores. The kernel rounds the sigmoid and the product separately to BF16, sums the four products in order in FP32 and scales by 0.25. Starting the sum at positive zero matters when all four products are negative zero. The final mixer also uses this path.
+* **Residual injection** loads 256 block output channels once and reuses them across four branches. The kernel rounds each weighted product to BF16 before adding the residual. It avoids writing and rereading an 8,192-channel injection tensor. If an attention or MLP output has an incompatible layout, the layer uses Torch for that addition without repeating the cache update.
+
+With `--fused-hyper-connection`, pinned rocBLAS and gfx1151, both optimizations run on contiguous batch-one BF16 chunks of 4–2,048 tokens and four branches of width 2,048. The optional nested Decode block graph configuration keeps the reference layer for injection. Single-token Decode and suffix verification retain their previous kernels.
+
+**End-to-end results.** The Radeon 8060S ran Qwen4-35B-A3B Q4_K_M on AC power. Each request used fresh Prefill with 2,048-token chunks and 512 greedy output tokens. The benchmark used synthetic prompts with seed 113, one audited warmup per arm, no speculation and no history replay. The table reports medians within each arm.
+
+| Prompt / output | Pairs | TTFT, control / fused | Whole request, control / fused | Decode tok/s, control / fused | Decode P95 ms, control / fused |
+|---|---:|---:|---:|---:|---:|
+| 32,253 / 512 | 3 | 36.794 / 35.380 s | 52.280 / 50.855 s | 32.98 / 33.02 | 31.59 / 31.68 |
+| 3,583 / 512 | 1 | 3.731 / 3.634 s | 18.484 / 18.241 s | 34.64 / 34.98 | 30.53 / 30.42 |
+
+The 32K pairs ran in AB, BA, AB order. Control TTFTs were 35.888, 36.794 and 36.917 s. The corresponding fused times were 35.363, 35.380 and 35.620 s. All three improved, by 1.47%, 3.84% and 3.51%. The difference between medians was **1.414 s (3.84%)**. No measured trial reached 35 s. The 4K pair is a regression check. These measurements show no clear Decode gain.
+
+**32K stage measurements.** The stage comparison uses three [previous RMSNorm traces](../benchmarks/results/2026-12-14/qwen4-hc-rms/) and three new traces. It includes the gaps between projection and injection gate computation for mixing, and the gaps after attention and MLP for injection. Medians are computed independently for each row.
+
+| Stage | Previous median | Fused median |
+|---|---:|---:|
+| Branch mixing including dispatch | 1.398 s | 1.457 s |
+| Residual injection after attention and MLP | 1.106 s | 0.472 s |
+| Mixing and residual injection combined | 2.501 s | 1.928 s |
+
+The three mixing totals were 1.457, 1.558 and 0.645 s. In chunk 2 the intervals outside the fused helper accounted for 813.4, 913.3 and 1.1 ms respectively. The fused helper itself took 39.7, 39.9 and 39.9 ms in that chunk and 0.630, 0.630 and 0.629 s over the full prompt. HIP event intervals may include scheduling gaps. The source of the two long intervals remains unresolved. All samples are retained, so these profiles do not establish a reduction in the full mixing stage alone. The separate clean Prefill passes took 34.409, 34.280 and 35.603 s. Use the alternating request measurements above for TTFT.
+
+**Isolated kernels.** For 2,048 synthetic tokens the median mixing time fell from 0.944 to 0.363 ms and injection from 0.772 to 0.347 ms. The probe used five warmups and 20 HIP event intervals per implementation. The 512- and 1,024-channel mixing prototypes used 87 and 92 VGPRs per thread, exceeding the 64-register budget. The selected mixing and injection kernels used 28 and 15 VGPRs respectively, with zero spills.
+
+**Bitwise checks.** The candidate warmup recomputed every mixed activation and injected residual in Torch on the same inputs. All 1,296 mixes and 1,280 injections at 32K and all 162 mixes and 160 injections at 4K matched bit for bit. Both arms matched the [RMSNorm archive](../benchmarks/results/2026-12-14/qwen4-hc-rms/) for first logits, 132 cache tensors, ordered Prefill QSA selections (160 at 32K and 20 at 4K), 511 full Decode logit rows, 5,110 ordered Decode QSA selections, phase counters and 512 output IDs. The timed requests rechecked the IDs and phase counters. These checks cover the recorded prompts and environment.
+
+The locked suite passed 330 tests with 10 skips. The Qwen4 overlay suite passed all 173 tests. Both emitted the existing experimental AMD attention backend warnings. Coverage includes all finite BF16 gate inputs, signed zero, cancellation, empty and maximum chunks, odd tails, noncontiguous fallback, a one-bit fault, and both attention paths against the overlay layer with a cache update counter.
+
+**Reproduction.** Use the [native flags](#qwen4-gdn-q8-decode-profiling-and-weight-reads) and [gdn_flags](#gdn-prefill-state-traffic-on-gfx1151). The earlier `--compare-prefill hc` still isolates normalization. Only `hc-flow` toggles the two new kernels together.
+
+```bash
+baseline=benchmarks/results/2026-12-14/qwen4-hc-rms/varied-32768.json
+PYTHONPATH="$QWEN4_OVERLAY" uv run --locked --offline python benchmarks/run_qwen4_decode.py \
+  "${gdn_flags[@]}" --prompt-tokens 32253 --context-tokens 32768 --rounds 3 \
+  --compare-prefill hc-flow --output /tmp/hc-flow-32768.json
+PYTHONPATH="$QWEN4_OVERLAY" uv run --locked --offline python benchmarks/run_qwen4_decode.py \
+  "${gdn_flags[@]}" --prompt-tokens 3583 --context-tokens 4096 --rounds 1 \
+  --compare-prefill hc-flow --output /tmp/hc-flow-4096.json
+PYTHONPATH="$QWEN4_OVERLAY" uv run --locked --offline python benchmarks/run_qwen4_decode.py \
+  "${gdn_flags[@]}" --prompt-tokens 32253 --context-tokens 32768 --rounds 1 \
+  --profile-prefill "$baseline" --output /tmp/hc-flow-stages.json
+```
+
+Repeat the last command with `--rounds 2` and a separate output file for the second pair of traces.
+
+[Token timestamps, audits, stage profiles and isolated probes](../benchmarks/results/2026-12-14/qwen4-hc-flow/)
+
 ### Qwen4 greedy suffix verification on gfx1151
 
 The batch-one 32K Decode target was **40 tok/s** on the Radeon 8060S, starting from sparse graphs at commit `9e4e02c`. The throughput improvement depends on repeated output. The fixed benchmark cycles through just four IDs. A second 32K prompt produced 220 distinct output IDs.

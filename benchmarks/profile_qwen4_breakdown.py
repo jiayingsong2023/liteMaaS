@@ -67,6 +67,7 @@ class Timeline:
 
     @contextmanager
     def trace(self, root: torch.nn.Module) -> Iterator[None]:
+        from mini_pd_engine import qwen4_hyper as hyper_ops
         from mini_pd_engine.qwen4_hyper import HyperPrefillNorm
         from transformers.cache_utils import DynamicCache
         from transformers.models.qwen4_moe import modeling_qwen4_moe as hf
@@ -111,6 +112,7 @@ class Timeline:
             wrap(root.lm_head, "forward", "model.head")
             hyper(root.model.hyper_connection_mixer)
             wrap(torch, "sigmoid", "hc.mix_sigmoid", within="hc.mix")
+            wrap(hyper_ops, "_launch_mix", "hc.mix_fused", within="hc.mix")
             for layer in root.model.layers:
                 wrap(layer, "forward", "model.layer_other")
                 if layer.ple is not None:
@@ -147,9 +149,11 @@ def check_counts(counts: dict[str, int], lengths: list[int]) -> None:
     required = {
         "model.other": chunks, "model.layer_other": 40 * chunks, "moe.other": 40 * chunks,
         "gdn": 30 * chunks, "hc.other": 81 * chunks,
-        "hc.mix_sigmoid": 81 * chunks, "hc.inject_projection": 80 * chunks,
+        "hc.inject_projection": 80 * chunks,
         "qsa.split": tiles, "qsa.merge": tiles,
     }
+    if counts.get("hc.mix_sigmoid", 0) + counts.get("hc.mix_fused", 0) != 81 * chunks:
+        raise RuntimeError("incomplete HC mixing profile")
     if counts.get("hc.norm_fp32", 0) + counts.get("hc.norm_fused", 0) != 81 * chunks:
         raise RuntimeError("incomplete HC normalization profile")
     for stage in ("other", "qkv", "kv_append", "index_prepare", "scores", "mask", "topk", "search", "output"):

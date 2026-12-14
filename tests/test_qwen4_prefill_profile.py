@@ -67,9 +67,12 @@ def test_profile_validates_32k_coverage_and_final_mixer(profile: ModuleType) -> 
     profile.check_counts(counts, lengths)
     fused = dict(counts)
     fused["hc.norm_fused"] = fused.pop("hc.norm_fp32")
+    fused["hc.mix_fused"] = fused.pop("hc.mix_sigmoid")
     profile.check_counts(fused, lengths)
     with pytest.raises(RuntimeError, match="normalization"):
-        profile.check_counts({**counts, **fused}, lengths)
+        profile.check_counts({**counts, "hc.norm_fused": 1}, lengths)
+    with pytest.raises(RuntimeError, match="mixing"):
+        profile.check_counts({**counts, "hc.mix_fused": 1}, lengths)
     for key in ("hc.other", "qsa.merge", "qsa.search", "gdn"):
         with pytest.raises(RuntimeError, match=key):
             profile.check_counts({**counts, key: counts[key] - 1}, lengths)

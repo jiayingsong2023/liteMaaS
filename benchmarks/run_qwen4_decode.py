@@ -20,8 +20,16 @@ from mini_pd_engine.qwen4 import (
     DiskExperts, ReferenceModel, configure_qwen4_blas, gdn_q8_cache_projections, generate, load_reference, prefill_prompt,
 )
 from mini_pd_engine.qwen4_gdn import SingleTokenGatedDeltaNet
-from mini_pd_engine.qwen4_hyper import HyperPrefillNorm
+from mini_pd_engine import qwen4_hyper as hyper
 from run_qwen4_comparison import PROMPTS, get_llama, sample_memory
+
+
+PREFILL_STAGES = ("experts", "qsa", "split", "grouped", "gdn", "hc", "hc-flow")
+
+
+def prefill_stages(comparison: str, enabled: bool) -> tuple[str, ...]:
+    """Each A/B keeps earlier optimizations fixed and disables all later ones."""
+    return PREFILL_STAGES[:PREFILL_STAGES.index(comparison) + int(enabled)]
 
 
 def llama_history(report: Path, prompt: list[int], output_tokens: int) -> list[int]:
@@ -100,22 +108,53 @@ def capture_prefill() -> Iterator[dict[str, Any]]:
 @contextmanager
 def audit_hc_norm(expected: int) -> Iterator[None]:
     """Compare every fused BF16 activation against Torch outside timed trials."""
-    original = HyperPrefillNorm._fused
+    original = hyper.HyperPrefillNorm._fused
     differences: list[torch.Tensor] = []
 
-    def checked(module: HyperPrefillNorm, x: torch.Tensor) -> torch.Tensor:
+    def checked(module: hyper.HyperPrefillNorm, x: torch.Tensor) -> torch.Tensor:
         actual = original(module, x)
         reference = module.reference(x)
         differences.append((actual.view(torch.int16) != reference.view(torch.int16)).sum())
         return actual
 
-    with patch.object(HyperPrefillNorm, "_fused", checked):
+    with patch.object(hyper.HyperPrefillNorm, "_fused", checked):
         yield
     if not differences or len(differences) != expected:
         raise RuntimeError(f"expected {expected} HC norm calls, observed {len(differences)}")
     mismatched = torch.stack(differences).sum().item()
     if mismatched:
         raise RuntimeError(f"HC normalization changed {mismatched} BF16 elements")
+
+
+@contextmanager
+def audit_hc_flow(mix_calls: int, inject_calls: int) -> Iterator[None]:
+    """Check every fused output before it feeds a block or the next residual stage."""
+    mix, inject = hyper._launch_mix, hyper._launch_inject
+    differences: list[torch.Tensor] = []
+    mixes = 0
+
+    def checked_mix(norm: torch.Tensor, scores: torch.Tensor) -> torch.Tensor:
+        nonlocal mixes
+        actual = mix(norm, scores)
+        expected = (torch.sigmoid(scores) * norm).unflatten(-1, (4, 2048)).mean(-2)
+        differences.append((actual.view(torch.int16) != expected.view(torch.int16)).sum())
+        mixes += 1
+        return actual
+
+    def checked_inject(block: torch.Tensor, residual: torch.Tensor, weights: torch.Tensor) -> torch.Tensor:
+        actual = inject(block, residual, weights)
+        expected = residual + (block.unsqueeze(-2) * weights.unsqueeze(-1)).flatten(-2)
+        differences.append((actual.view(torch.int16) != expected.view(torch.int16)).sum())
+        return actual
+
+    with patch.object(hyper, "_launch_mix", checked_mix), patch.object(hyper, "_launch_inject", checked_inject):
+        yield
+    calls = mixes, len(differences) - mixes
+    if not all(calls) or calls != (mix_calls, inject_calls):
+        raise RuntimeError(f"expected HC mix/inject {(mix_calls, inject_calls)}, observed {calls}")
+    mismatched = torch.stack(differences).sum().item()
+    if mismatched:
+        raise RuntimeError(f"HC mix/inject changed {mismatched} BF16 elements")
 
 
 def audit_drafts(expected: list[int]) -> Callable[[list[int], int], list[int]]:
@@ -247,8 +286,8 @@ def main() -> None:
     parser.add_argument("--compare-scalar-kernels", nargs="?", choices=("wave", "state", "traffic", "all"), const="all",
                         help="Compare wave Q8/MoE, GDN/QSA state, attention output and residual fusion, or all three")
     parser.add_argument("--compare-verify-tokens", type=int, choices=(4,))
-    parser.add_argument("--compare-prefill", nargs="?", const="experts", choices=("experts", "qsa", "split", "grouped", "gdn", "hc"),
-                        help="Compare expert pairs, QSA indexing, KV splits, grouped Q4_K, GDN or HC normalization with bitwise audits")
+    parser.add_argument("--compare-prefill", nargs="?", const="experts", choices=PREFILL_STAGES,
+                        help="Compare expert pairs, QSA indexing, KV splits, grouped Q4_K, GDN, HC norm or HC mix/inject with bitwise audits")
     parser.add_argument("--reuse-prefill", action="store_true", help="Clone one Prefill cache per Decode trial. TTFT is invalid.")
     parser.add_argument("--short-qsa-graph", action="store_true")
     parser.add_argument("--fused-gdn-conv", action="store_true")
@@ -290,7 +329,9 @@ def main() -> None:
         parser.error("verification requires --sparse-qsa-graph")
     if args.compare_scalar_kernels and not (args.sparse_qsa_graph and args.integer_q8_projections):
         parser.error("scalar kernel comparison requires sparse graphs and integer Q8 projections")
-    if args.compare_prefill in ("qsa", "split", "hc") and not args.indexed_qsa_prefill:
+    candidates = prefill_stages(args.compare_prefill, True) if args.compare_prefill else ()
+    require_qsa = args.compare_prefill in ("qsa", "split", "hc", "hc-flow")
+    if require_qsa and not args.indexed_qsa_prefill:
         parser.error("QSA Prefill comparison requires --indexed-qsa-prefill")
     if args.compare_prefill and (
         not args.sparse_qsa_graph or not args.packed_expert_prefill or args.reuse_prefill
@@ -501,13 +542,13 @@ def main() -> None:
                 from mini_pd_engine.qwen4_qsa import SingleTokenQSA
 
                 qsa_modules = [m for m in model.model.modules() if isinstance(m, SingleTokenQSA) and m.indexed_prefill]
-                if args.compare_prefill in ("qsa", "split", "hc") and (
+                if require_qsa and (
                     not qsa_modules or not all(m.optimize_prefill for m in qsa_modules)
                 ):
                     raise RuntimeError("no indexed QSA Prefill modules")
                 paired_modules = [m for m in model.model.modules() if isinstance(m, DiskExperts) and m.pair_experts]
                 dequant_modules = [m for m in model.model.modules() if isinstance(m, Q8Projection) and m.fused_prefill_dequant]
-                if args.compare_prefill in ("grouped", "gdn", "hc") and not all(m.grouped_prefill for m in paired_modules):
+                if "grouped" in candidates and not all(m.grouped_prefill for m in paired_modules):
                     raise RuntimeError("grouped Prefill requires pinned rocBLAS")
                 from mini_pd_engine.qwen4_gdn_prefill import PairedPrefillScanGraph
 
@@ -516,12 +557,18 @@ def main() -> None:
                 ]
                 candidate_scan = gdn_modules[0].prefill_scan_graph if gdn_modules else None
                 control_scan = PairedPrefillScanGraph() if candidate_scan is not None else None
-                if args.compare_prefill in ("gdn", "hc") and (candidate_scan is None or not candidate_scan.optimize):
+                if "gdn" in candidates and (candidate_scan is None or not candidate_scan.optimize):
                     raise RuntimeError("GDN comparison requires paired-updates-graph on gfx1151 with pinned rocBLAS")
-                hc_norms = [m for m in model.model.modules() if isinstance(m, HyperPrefillNorm)]
-                if args.compare_prefill == "hc":
+                hc_norms = [m for m in model.model.modules() if isinstance(m, hyper.HyperPrefillNorm)]
+                mixers = [m for m in model.model.modules() if isinstance(m, hyper.FusedHyperConnection)]
+                hc_layers = [m for m in model.model.modules() if isinstance(m, hyper.HyperPrefillLayer)]
+                if "hc" in candidates:
                     full, tail = divmod(len(prompt), args.prefill_chunk_tokens)
-                    hc_calls = len(hc_norms) * (full + int(tail >= 4))
+                    chunks = full + int(tail >= 4)
+                    hc_calls = len(hc_norms) * chunks
+                    inject_calls = 2 * len(hc_layers) * chunks
+                    if args.compare_prefill == "hc-flow" and (not inject_calls or inject_calls + chunks != hc_calls):
+                        raise RuntimeError("HC flow comparison requires all optimized layers and the final mixer")
                     if not hc_calls or args.prefill_chunk_tokens < 4:
                         raise RuntimeError("HC comparison requires optimized mixers and chunks of at least four tokens")
                 if not paired_modules:
@@ -529,21 +576,20 @@ def main() -> None:
 
             def request(enabled: bool) -> dict[str, object]:
                 if args.compare_prefill:
+                    active = prefill_stages(args.compare_prefill, enabled)
                     for norm in hc_norms:
-                        norm.enabled = args.compare_prefill == "hc" and enabled
-                    use_gdn = args.compare_prefill == "hc" or (args.compare_prefill == "gdn" and enabled)
+                        norm.enabled = "hc" in active
+                    for mixer in mixers:
+                        mixer.prefill_mix = "hc-flow" in active
+                    for layer in hc_layers:
+                        layer.prefill_inject = "hc-flow" in active
                     for gdn_layer in gdn_modules:
-                        gdn_layer.prefill_scan_graph = candidate_scan if use_gdn else control_scan
+                        gdn_layer.prefill_scan_graph = candidate_scan if "gdn" in active else control_scan
                     for expert in paired_modules:
-                        expert.grouped_prefill = args.compare_prefill in ("gdn", "hc") or (
-                            args.compare_prefill == "grouped" and enabled
-                        )
+                        expert.grouped_prefill = "grouped" in active
                     for module in qsa_modules:
-                        module.optimize_prefill = (
-                            args.compare_prefill in ("split", "grouped", "gdn", "hc") or (args.compare_prefill == "qsa" and enabled)
-                        )
-                        vector = args.compare_prefill in ("grouped", "gdn", "hc") or (args.compare_prefill == "split" and enabled)
-                        module.prefill_split_channels = 64 if vector else 32
+                        module.optimize_prefill = "qsa" in active
+                        module.prefill_split_channels = 64 if "split" in active else 32
                 if args.compare_prefill == "experts":
                     for expert in paired_modules:
                         expert.pair_experts = enabled
@@ -591,6 +637,8 @@ def main() -> None:
                     ):
                         if args.compare_prefill == "hc" and enabled:
                             checks.enter_context(audit_hc_norm(hc_calls))
+                        if args.compare_prefill == "hc-flow" and enabled:
+                            checks.enter_context(audit_hc_flow(hc_calls, inject_calls))
                         warm = request(enabled)
                     audit.update(output_ids=warm["output_ids"], phases=warm["phases"],
                                  decode_logits=logits, decode_qsa=ordered)
@@ -629,6 +677,7 @@ def main() -> None:
                         trial["optimized_gdn_prefill"] = bool(
                             candidate_scan is not None and gdn_modules[0].prefill_scan_graph is candidate_scan
                         )
+                        trial["fused_hc_prefill_flow"] = bool(hc_layers and hc_layers[0].prefill_inject and mixers[0].prefill_mix)
                         trial["fused_hc_prefill_norm"] = bool(hc_norms and hc_norms[0].enabled)
                         trial["grouped_prefill"] = paired_modules[0].grouped_prefill
                         trial["pair_experts"] = args.compare_prefill != "experts" or enabled
@@ -748,6 +797,8 @@ def main() -> None:
         report["prefill_audits"] = prefill_audits
         if args.compare_prefill == "hc":
             report["hc_norm_audit"] = {"calls": hc_calls, "bf16_differences": 0}
+        if args.compare_prefill == "hc-flow":
+            report["hc_flow_audit"] = {"mix_calls": hc_calls, "inject_calls": inject_calls, "bf16_differences": 0}
     args.output.write_text(json.dumps(report, indent=2) + "\n")
     if history is not None:
         # The histories can diverge. Each arm must still reproduce its own predictions.

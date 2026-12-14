@@ -1,10 +1,13 @@
 """Fused pointwise stages for Qwen4 Hyper-Connection."""
 
+from typing import Any
+
 import torch
 from torch import nn
 from torch.nn import functional as F
 import triton
 from triton import language as tl
+from triton.language.extra import libdevice
 
 
 @triton.jit
@@ -159,6 +162,105 @@ def _hc_variance(x: torch.Tensor, eps: float) -> torch.Tensor:
     return variance
 
 
+@triton.jit
+def _prefill_mix(Norm, Scores, Out):
+    # Norm, Scores [token][4 branches][16 x 128] -> Out [token][16 x 128]
+    # One CTA owns the same 128 contiguous channels in all four branches.
+    tile = tl.program_id(0)
+    channel = (tile % 16) * 128 + tl.arange(0, 128)
+    base = (tile // 16) * 8192 + channel
+    # Torch starts from positive zero, including when all products are -0.
+    total = tl.full((128,), 0.0, tl.float32)
+    for branch in tl.static_range(4):
+        score = tl.load(Scores + base + branch * 2048).to(tl.float32)
+        x = tl.load(Norm + base + branch * 2048).to(tl.float32)
+        gate = tl.div_rn(1.0, 1.0 + libdevice.exp(-score)).to(tl.bfloat16)
+        product = (x * gate.to(tl.float32)).to(tl.bfloat16)
+        total += product.to(tl.float32)
+    tl.store(Out + tile * 128 + tl.arange(0, 128), total * 0.25)
+
+
+@triton.jit
+def _prefill_inject(Block, Residual, Weights, Out):
+    # Block [token][8 x 256] x Weights [token][4] + Residual [token][4][8 x 256]
+    # Each CTA reuses one 256-channel block tile across all four output branches.
+    tile = tl.program_id(0)
+    lane = tl.arange(0, 256)
+    base = (tile // 8) * 8192 + (tile % 8) * 256 + lane
+    x = tl.load(Block + tile * 256 + lane).to(tl.float32)
+    for branch in tl.static_range(4):
+        w = tl.load(Weights + (tile // 8) * 4 + branch).to(tl.float32)
+        r = tl.load(Residual + base + branch * 2048).to(tl.float32)
+        product = (x * w).to(tl.bfloat16)
+        tl.store(Out + base + branch * 2048, r + product.to(tl.float32))
+
+
+def _prefill_layout(x: torch.Tensor) -> bool:
+    return (x.ndim == 3 and x.shape[0] == 1 and 4 <= x.shape[1] <= 2048 and x.shape[2] == 8192
+            and x.is_cuda and x.dtype == torch.bfloat16 and x.is_contiguous())
+
+
+def _launch_mix(norm: torch.Tensor, scores: torch.Tensor) -> torch.Tensor:
+    out = norm.new_empty((1, norm.shape[1], 2048))
+    _prefill_mix[(norm.shape[1] * 16,)](norm, scores, out, num_warps=4, enable_fp_fusion=False)
+    return out
+
+
+def _launch_inject(block: torch.Tensor, residual: torch.Tensor, weights: torch.Tensor) -> torch.Tensor:
+    out = torch.empty_like(residual)
+    _prefill_inject[(block.shape[1] * 8,)](block, residual, weights, out, num_warps=4, enable_fp_fusion=False)
+    return out
+
+
+def _add_block(block: torch.Tensor, residual: torch.Tensor, weights: torch.Tensor) -> torch.Tensor:
+    # After attention has advanced the cache we can only fall back locally.
+    if (_prefill_layout(residual) and block.shape == (1, residual.shape[1], 2048)
+            and weights.shape == (1, residual.shape[1], 4)
+            and all(t.device == residual.device and t.dtype == residual.dtype and t.is_contiguous()
+                    for t in (block, weights))):
+        return _launch_inject(block, residual, weights)
+    return residual + (block.unsqueeze(-2) * weights.unsqueeze(-1)).flatten(-2)
+
+
+class HyperPrefillLayer(nn.Module):
+    """Keep the two residual additions outside the mixers, as in Qwen4MoeTextDecoderLayer."""
+
+    def __init__(self, reference: nn.Module) -> None:
+        super().__init__()
+        self.reference = reference
+        self.prefill_inject = True
+
+    def __getattr__(self, name: str) -> Any:
+        # Segmented Decode addresses these children directly.
+        if name in ("attn_hyper_connection", "mlp_hyper_connection", "linear_attn", "self_attn", "mlp", "ple", "layer_type"):
+            return getattr(self.reference, name)
+        return super().__getattr__(name)
+
+    def forward(
+        self, hidden_states: torch.Tensor, position_embeddings: tuple[torch.Tensor, torch.Tensor],
+        attention_mask: torch.Tensor | None = None, conv_mask: torch.Tensor | None = None,
+        cache: Any = None, ple_input_ids: torch.Tensor | None = None, **kwargs: Any,
+    ) -> torch.Tensor:
+        layer = self.reference
+        if (not self.prefill_inject or self.training or torch.is_grad_enabled()
+                or "past_key_values" in kwargs or not _prefill_layout(hidden_states)):
+            # Passing cache=None would override the deprecated past_key_values alias.
+            if cache is not None:
+                kwargs["cache"] = cache
+            return layer(hidden_states, position_embeddings, attention_mask=attention_mask,
+                         conv_mask=conv_mask, ple_input_ids=ple_input_ids, **kwargs)
+        if layer.ple is not None:
+            hidden_states = hidden_states + layer.ple(hidden_states, ple_input_ids, cache, conv_mask=conv_mask, **kwargs)
+        x, residual, weights = layer.attn_hyper_connection(hidden_states)
+        if layer.layer_type == "linear_attention":
+            block = layer.linear_attn(x, cache=cache, attention_mask=conv_mask, **kwargs)
+        else:
+            block, _ = layer.self_attn(x, position_embeddings, attention_mask=attention_mask, cache=cache, **kwargs)
+        x = _add_block(block, residual, weights)
+        x, residual, weights = layer.mlp_hyper_connection(x)
+        return _add_block(layer.mlp(x), residual, weights)
+
+
 class HyperPrefillNorm(nn.Module):
     """Fuse only the grouped normalization inside the reference HC mixer on gfx1151."""
 
@@ -185,10 +287,10 @@ class HyperPrefillNorm(nn.Module):
     def forward(self, x: torch.Tensor) -> torch.Tensor:
         # With fewer than 16 output rows HIP Torch uses a different reduction tree.
         if (self.enabled and not self.training and not torch.is_grad_enabled()
-                and x.ndim == 3 and x.shape[0] == 1 and 4 <= x.shape[1] <= 2048 and x.shape[2] == 8192
+                and _prefill_layout(x)
                 and self.reference.group_size == 2048 and self.weight.shape == (8192,)
-                and x.is_cuda and x.device == self.weight.device and x.dtype == self.weight.dtype == torch.bfloat16
-                and x.is_contiguous() and self.weight.is_contiguous()):
+                and x.device == self.weight.device and x.dtype == self.weight.dtype
+                and self.weight.is_contiguous()):
             return self._fused(x)
         return self.reference(x)
 
@@ -200,6 +302,7 @@ class FusedHyperConnection(nn.Module):
         super().__init__()
         self.reference = reference
         self.bf16_gemv = bf16_gemv
+        self.prefill_mix = prefill_norm
         if prefill_norm:
             reference.hc_norm = HyperPrefillNorm(reference.hc_norm)
         down = reference.input_mix_weight_down
@@ -225,6 +328,9 @@ class FusedHyperConnection(nn.Module):
         injection: tuple[torch.Tensor, torch.Tensor] | None = None,
     ) -> torch.Tensor | tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
         layer = self.reference
+        if (self.prefill_mix and not verify and injection is None and not self.training
+                and not torch.is_grad_enabled() and self.branches == 4 and self.width == 2048 and _prefill_layout(x)):
+            return self._prefill(x)
         tokens = x.shape[1] if verify else 1
         if injection is not None:
             block, weights = injection
@@ -266,6 +372,20 @@ class FusedHyperConnection(nn.Module):
         if layer.block_inject_weight is None:
             return output
         return output, x, inject
+
+    def _prefill(self, x: torch.Tensor) -> torch.Tensor | tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+        layer = self.reference
+        norm = layer.hc_norm(x)
+        rank = F.silu(layer.input_mix_weight_down(norm) / 4)
+        scores = layer.input_mix_weight_up(rank)
+        if (_prefill_layout(norm) and scores.shape == norm.shape and scores.dtype == norm.dtype
+                and scores.device == norm.device and scores.is_contiguous()):
+            mixed = _launch_mix(norm, scores)
+        else:
+            mixed = (torch.sigmoid(scores) * norm).unflatten(-1, (4, 2048)).mean(-2)
+        if layer.block_inject_weight is None:
+            return mixed
+        return mixed, x, 2 * torch.sigmoid(layer.block_inject_weight(norm) / 4)
 
     def _project(self, x: torch.Tensor, weight: torch.Tensor) -> torch.Tensor:
         if self.bf16_gemv:
