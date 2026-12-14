@@ -1574,3 +1574,85 @@ Each configuration performed one full warmup and one timed request. Both sides u
 The locked suite passed 216 tests and skipped three overlay-dependent cases, which passed separately with the Qwen4 overlay. The real-model parity checker found bitwise-identical last logits and 132 bitwise-identical cache tensors at every checkpoint. This covered a varied 259-token prompt with a five-token tail and the 4,072- and 32,744-token benchmark prompts. It held the GDN and QSA implementations fixed for each comparison.
 
 [Raw Q8 Prefill A/B measurements](../benchmarks/results/2026-12-12/qwen4-q8-prefill-parity/)
+
+## M9 Qwen4 Runtime
+
+M9 runs the Qwen4-35B-A3B Q4_K_M text model on one Radeon 8060S. The single-process default has two queues, a single owner thread and one active work item per step. Prefill appends at most 2,048 prompt tokens. After a chunk, at most two Decode steps run before another waiting chunk. A completed Prefill produces T1. For continuing requests the Handle advances exactly once and the first Decode call consumes T1 at the original prompt length. EOS or a one-token cap can finish without a handoff. Continuous batching, paged Qwen4 KV and the public MaaS endpoint are later milestones.
+
+### Ownership and capacity
+
+| State | Allocator and writer | Lifetime and release |
+|---|---|---|
+| Token IDs, attempt, tenant, deadline, output | Runtime snapshots the prompt at admission. Decode appends the pending token to PLE history once. | Admission reserves prompt plus output limit. Finish, cancellation, timeout or exception release the reservation. A stale attempt cannot cancel a new occupant. |
+| Dynamic KV, QSA compressed groups and open tails | Model Prefill creates private tensors for each request. Decode seeds its own QSA workspace. | Local ownership moves through CacheManager. Remote workers reconstruct the cache before binding. Private request tensors can be dropped at termination. |
+| GDN recurrence, convolution, counters, PLE staging | Prefill initializes the layers. Each Decode slot owns its captured buffers and writes them in place. | Rebinding copies the incoming state once per new request. Imported GDN state is detached from the bulk transfer buffer. Failure discards the affected slot. |
+| Graph pools | One lazy SegmentedDecode per slot and selected path, with its own fixed buffers. Model modules and weights are shared on one stream. | Idle captures remain allocated for reuse. Zero active handles and reservations do not imply zero VRAM. Budget graph storage separately. |
+| Packed routed experts | Prefill owner stages the complete Q4_K expert matrix once. The spawned Decode worker validates shard file identities, layout, Torch version and device before binding the imported tensor. | Both processes treat weights as read-only. Keep the owner alive until the child exits. Other projections, PLE mappings and execution workspaces stay private. |
+
+Only trusted sibling processes use the split prototype. A private spawn pipe carries metadata, including Python serialization and IPC descriptors. TCP carries raw tensor bytes on loopback. HIP IPC exports dedicated slabs of at most 512 MiB. The receiver copies into private storage, closes the mappings and acknowledges the transfer before exporter release. A lost or stale ACK quarantines the allocation and requires retiring the pair. No raw Graph pointers cross processes. The input token history excludes T1. This protocol is for the local experiment only.
+
+### Reproduction
+
+Use the [Qwen4 overlay setup](../README.md#qwen4-q4_k_m-text-reference). Set `MODEL` to shard 1 and `CONFIG` to the matching Qwen4 config JSON. Keep the locked environment for the Qwen2.5 suite. Use the overlay only on Qwen4 commands. The [shard checksums](../benchmarks/results/2026-12-14/m9/model.sha256) refer to all three sibling files.
+
+```bash
+env -u PYTHONPATH uv run --locked --offline pytest -q -rs
+PYTHONPATH="$QWEN4_OVERLAY" uv run --locked --offline pytest -q -rs tests/test_qwen4*.py tests/test_m9_baseline.py
+out=$(mktemp -d)
+common=(--model "$MODEL" --config "$CONFIG")
+for size in 4096 32768; do
+  PYTHONPATH="$QWEN4_OVERLAY" uv run --locked --offline python -u benchmarks/m9_baseline.py \
+    "${common[@]}" --context-tokens "$size" --output "$out/baseline-$size.json"
+done
+for mode in compare interleave regression; do
+  size=4096
+  if [ "$mode" = interleave ]; then size=32768; fi
+  PYTHONPATH="$QWEN4_OVERLAY" uv run --locked --offline python -u benchmarks/run_m9.py \
+    "${common[@]}" --mode "$mode" --context-tokens "$size" --baselines "$out" \
+    --output "$out/$mode-$size.json"
+done
+```
+
+### Independent controls and audit
+
+[4K](../benchmarks/results/2026-12-14/m9/baseline-4096.json) and [32K](../benchmarks/results/2026-12-14/m9/baseline-32768.json) each ran the original generator in a fresh process with pinned rocBLAS, seed 113, respectively 3,583 and 32,253 prompt tokens, and 512 greedy outputs ignoring EOS. Each reproduced the archived HC candidate including phase counters. One timed run after each audit measured 4.742 s / 25.44 tok/s and 37.114 s / 33.64 tok/s respectively. Treat these as separate observations. The Torch CK availability warning and Transformers convolution fallback were present on this host.
+
+The audit compares first logits, 132 logical Prefill tensor shapes, dtypes and byte digests, ordered Prefill QSA selections (20 or 160), all 511 subsequent logit rows, 5,110 ordered Decode QSA selections and 512 generated IDs. The split audit additionally hashes the imported cache before Decode mutates it. For timed rows, only the output IDs are compared. Each benchmark writes its report after the checks pass. These controls establish parity with a fixed execution path for the recorded inputs.
+
+### Same-card transport experiment
+
+[Three-path 4K results](../benchmarks/results/2026-12-14/m9/compare-4096.json) use a resident pair. Both split transports use the same shared expert slab of 18,119,393,280 bytes (16.875 GiB). A 394-byte descriptor was passed over the trusted pipe. The local arm runs on the owner while the other worker is idle. Each split handoff transferred 140,722,432 logical tensor bytes, padded to 140,723,168 bytes, excluding control messages. Local handoff transfers zero tensor bytes between workers. Graph initialization can still copy tensors within the process.
+
+| Path | T1 to state bound, ms | Request elapsed, s | Decode tok/s |
+|---|---|---|---|
+| Shared | Included in first event | 18.903 / 19.124 | 33.68 / 33.34 |
+| TCP | 209.08 / 117.84 | 19.153 / 19.253 | 33.66 / 33.35 |
+| HIP IPC | 17.13 / 15.76 | 18.813 / 19.110 | 34.03 / 33.40 |
+
+After a full audit per path the two timed rounds used opposite orders. The split timing starts before Prefill and ends at the last generated ID on Decode. The handoff interval includes packing, transfer, private restoration, initial rebinding and device synchronization. It excludes first-use Graph capture inside the next Decode step. IPC reduced handoff time in both pairs. Two rounds do not establish a stable total latency advantage. This is a same-host prototype with serialized requests, no HTTP overhead and no cross-request prefix reuse. Recheck after M10 changes the layout.
+
+### Mixed requests and cancellation
+
+[4K and 32K overlap](../benchmarks/results/2026-12-14/m9/interleave-32768.json) used two separate Graph slots on one model. Both requests matched their independent audits through 512 tokens each. The two synthetic prompts share 3,583 IDs, which would permit one aligned 2,048-token checkpoint. No tokens were reused. This single pair does not predict production hit rates.
+
+| Request | TTFT | End-to-end | Per-request Decode rate including waits |
+|---|---:|---:|---:|
+| 3,583 + 512 | 6.027 s | 69.282 s | 8.08 tok/s |
+| 32,253 + 512 | 40.264 s | 70.241 s | 17.05 tok/s |
+
+The timed pair took 70.241 s for 1,024 outputs (14.58 output tok/s including Prefill). The scheduler recorded 993 switches, with 2.527 ms total host selection time, about 2.54 µs per switch. This interval covers queue dispatch only. A switch keeps the existing slot and copies no state by design. It excludes initial Graph binding, model work and queueing. Long Prefill chunks can block already decoding requests. Use the short request's completion time as a scheduling baseline for M11.
+
+A second test cancelled a different-seed request immediately after T2 with both slots occupied. The replacement reused its ID with a new attempt, rejected a stale cancel and matched eight reference IDs. The uninterrupted request passed the full 512-token audit. Active handles, slot occupancy, reservations and live requests returned to zero with two Graph paths retained.
+
+### Single-request overhead and tests
+
+[Paired 4K runs](../benchmarks/results/2026-12-14/m9/regression-4096.json) compared the original generator and the shared runtime on one loaded model. Exclude trial 0, which warms both paths. The two measured orders were generator first, then shared first. Every output matched the independent control.
+
+| Pair | Original elapsed | Shared elapsed | Change | Original / shared Decode |
+|---|---:|---:|---:|---:|
+| 1 | 18.509 s | 18.952 s | +2.39% | 34.64 / 33.69 tok/s |
+| 2 | 19.001 s | 19.075 s | +0.39% | 33.72 / 33.45 tok/s |
+
+The shared path was slower in both pairs. Two observations cannot isolate scheduler cost from device variation. The original generator starts its internal first-token timer after input staging, whereas the shared timer includes admission. Elapsed time uses an outer wall clock for both arms.
+
+The locked suite passed 357 tests with 10 overlay-dependent skips. The Qwen4 overlay suite passed 200 tests including the skipped cases. Both runs reported two PyTorch warnings about experimental AMD attention backends. GPU tests include a spawned expert importer and reading restored state after the source releases multiple HIP allocations. CPU fault tests cover admission, attempt reuse, timeout, binding failure, truncated transfers and stale mapping acknowledgements.

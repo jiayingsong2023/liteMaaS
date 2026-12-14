@@ -2,7 +2,7 @@
 
 V0.0.5 interleaves chat requests on a single device through separate local Prefill and Decode queues. The model is Qwen2.5-0.5B-Instruct at revision `7ae557604adf67be50417f59c2c2f167def9a775`. The default backend uses BF16 on ROCm. The explicit CPU mode uses FP32.
 
-[liteMaaS 实施路线图 M9–M25（中文）](docs/maas-roadmap.zh-CN.md) · [从 M9 开始](docs/maas-roadmap.zh-CN.md#m9) · [M12 并发引擎验收](docs/maas-roadmap.zh-CN.md#m12) · [统一验收](docs/maas-roadmap.zh-CN.md#统一验收)
+[liteMaaS 实施路线图 M9–M25（中文）](docs/maas-roadmap.zh-CN.md) · [M9 验收](docs/verification.md#m9-qwen4-runtime) · [下一步 M10](docs/maas-roadmap.zh-CN.md#m10) · [M12 并发引擎验收](docs/maas-roadmap.zh-CN.md#m12) · [统一验收](docs/maas-roadmap.zh-CN.md#统一验收)
 
 推理性能优化复盘与方法论（中文） · [Markdown](docs/inference-performance-retrospective.zh-CN.md) · [Interactive HTML](docs/inference-performance-retrospective.zh-CN.html)
 
@@ -254,6 +254,28 @@ uv run --locked --offline python benchmarks/run_shared_weights.py \
 ```
 
 [Weight sharing verification](docs/verification.md#same-gpu-model-weight-sharing)
+
+## M9 Qwen4 Shared Runtime
+
+Use the [Qwen4 overlay and model](#qwen4-q4_k_m-text-reference) below. The Qwen4 runtime is a Python API for a resident model. Each call to `advance()` runs one Prefill chunk or one Decode token. Drive it from the creating thread on the same GPU stream. Keep the checkpoint open for the lifetime of the model.
+
+```python
+from mini_pd_engine.qwen4_runtime import Qwen4Runtime
+
+# model is a Qwen4 ReferenceModel from load_reference().
+runtime = Qwen4Runtime(model, context_tokens=4096, max_active=2, token_budget=8192)
+attempt_a = runtime.submit("a", [101, 102], 8, tenant="example")
+attempt_b = runtime.submit("b", [201, 202, 203], 12, tenant="example")
+while runtime.next_request is not None:
+    event = runtime.advance()
+    if event is not None:
+        print(event.request_id, event.token_index, event.token_id, event.finish_reason)
+print(runtime.stats())
+```
+
+Use `cancel(request_id, attempt_id)` to cancel a live attempt. Timeouts are checked at work-item boundaries. A timeout event has no token. The caller supplies authenticated tenant IDs and consumes events at its own pace. Admission limits slots and reserved sequence tokens. Budget persistent Graph storage separately. This stage interleaves requests with no cross-request prefix reuse.
+
+The [M9 reproduction guide and measurements](docs/verification.md#m9-qwen4-runtime) cover mixed-length requests, cancellation, the trusted local TCP and HIP IPC experiments, and shared Q4_K routed experts. The existing M8 Qwen2.5 service remains separate.
 
 ## Qwen4 Q4_K_M text reference
 

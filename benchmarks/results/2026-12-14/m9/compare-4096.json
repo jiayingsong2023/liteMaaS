@@ -1,0 +1,127 @@
+{
+  "device": "Radeon 8060S Graphics",
+  "context": 4096,
+  "mode": "compare",
+  "rows": [
+    {
+      "shared_expert_bytes": 18119393280,
+      "descriptor_bytes": 394
+    },
+    {
+      "mode": "hip-ipc",
+      "audit": true,
+      "logical_bytes": 140722432,
+      "packed_bytes": 140723168,
+      "released": true
+    },
+    {
+      "mode": "tcp",
+      "audit": true,
+      "logical_bytes": 140722432,
+      "packed_bytes": 140723168,
+      "released": true
+    },
+    {
+      "mode": "shared",
+      "audit": true,
+      "switches": 0,
+      "handoff_bytes": 0,
+      "stats": {
+        "active": 0,
+        "reserved_tokens": 0,
+        "active_handles": 0,
+        "occupied_slots": 0,
+        "retained_graphs": 1,
+        "handoffs": 1,
+        "prefill_chunks": 2,
+        "decode_steps": 511
+      }
+    },
+    {
+      "mode": "shared",
+      "audit": false,
+      "switches": 0,
+      "handoff_bytes": 0,
+      "stats": {
+        "active": 0,
+        "reserved_tokens": 0,
+        "active_handles": 0,
+        "occupied_slots": 0,
+        "retained_graphs": 1,
+        "handoffs": 2,
+        "prefill_chunks": 4,
+        "decode_steps": 1022
+      },
+      "A": {
+        "ttft_ms": 3731.215831,
+        "elapsed_ms": 18902.50456,
+        "decode_tok_s": 33.68204304379368
+      }
+    },
+    {
+      "mode": "tcp",
+      "audit": false,
+      "logical_bytes": 140722432,
+      "packed_bytes": 140723168,
+      "released": true,
+      "prefill_ms": 3760.035593,
+      "handoff_bind_ms": 209.084542,
+      "elapsed_ms": 19152.516613,
+      "decode_tok_s": 33.65518385431179
+    },
+    {
+      "mode": "hip-ipc",
+      "audit": false,
+      "logical_bytes": 140722432,
+      "packed_bytes": 140723168,
+      "released": true,
+      "prefill_ms": 3780.141978,
+      "handoff_bind_ms": 17.133343,
+      "elapsed_ms": 18813.083128,
+      "decode_tok_s": 34.030803175423195
+    },
+    {
+      "mode": "hip-ipc",
+      "audit": false,
+      "logical_bytes": 140722432,
+      "packed_bytes": 140723168,
+      "released": true,
+      "prefill_ms": 3793.826332,
+      "handoff_bind_ms": 15.76099,
+      "elapsed_ms": 19110.429847,
+      "decode_tok_s": 33.39685374613056
+    },
+    {
+      "mode": "tcp",
+      "audit": false,
+      "logical_bytes": 140722432,
+      "packed_bytes": 140723168,
+      "released": true,
+      "prefill_ms": 3813.219157,
+      "handoff_bind_ms": 117.841593,
+      "elapsed_ms": 19253.294699,
+      "decode_tok_s": 33.350228282694395
+    },
+    {
+      "mode": "shared",
+      "audit": false,
+      "switches": 0,
+      "handoff_bytes": 0,
+      "stats": {
+        "active": 0,
+        "reserved_tokens": 0,
+        "active_handles": 0,
+        "occupied_slots": 0,
+        "retained_graphs": 1,
+        "handoffs": 3,
+        "prefill_chunks": 6,
+        "decode_steps": 1533
+      },
+      "A": {
+        "ttft_ms": 3797.655584,
+        "elapsed_ms": 19123.681691,
+        "decode_tok_s": 33.34197635006025
+      }
+    }
+  ]
+}

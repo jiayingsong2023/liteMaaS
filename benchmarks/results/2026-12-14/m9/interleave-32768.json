@@ -1,0 +1,87 @@
+{
+  "device": "Radeon 8060S Graphics",
+  "context": 32768,
+  "mode": "interleave",
+  "rows": [
+    {
+      "same_tenant_common_tokens": 3583,
+      "eligible_blocks": 1,
+      "reused_tokens": 0
+    },
+    {
+      "mode": "shared",
+      "audit": true,
+      "switches": 993,
+      "handoff_bytes": 0,
+      "stats": {
+        "active": 0,
+        "reserved_tokens": 0,
+        "active_handles": 0,
+        "occupied_slots": 0,
+        "retained_graphs": 2,
+        "handoffs": 2,
+        "prefill_chunks": 18,
+        "decode_steps": 1022,
+        "switches": 993,
+        "switch_dispatch_ns": 2379942
+      },
+      "switch_dispatch_ns": 2379942,
+      "switch_state_copy_bytes": 0
+    },
+    {
+      "mode": "shared",
+      "audit": false,
+      "switches": 993,
+      "handoff_bytes": 0,
+      "stats": {
+        "active": 0,
+        "reserved_tokens": 0,
+        "active_handles": 0,
+        "occupied_slots": 0,
+        "retained_graphs": 2,
+        "handoffs": 4,
+        "prefill_chunks": 36,
+        "decode_steps": 2044,
+        "switches": 1986,
+        "switch_dispatch_ns": 4907095
+      },
+      "switch_dispatch_ns": 2527153,
+      "switch_state_copy_bytes": 0,
+      "4096": {
+        "ttft_ms": 6027.208447,
+        "elapsed_ms": 69282.370827,
+        "decode_tok_s": 8.078392035897577
+      },
+      "32768": {
+        "ttft_ms": 40263.593716,
+        "elapsed_ms": 70241.280703,
+        "decode_tok_s": 17.046011595944616
+      }
+    },
+    {
+      "cancel_after_t2": {
+        "active": 0,
+        "reserved_tokens": 0,
+        "active_handles": 0,
+        "occupied_slots": 0,
+        "retained_graphs": 2,
+        "handoffs": 7,
+        "prefill_chunks": 42,
+        "decode_steps": 2563,
+        "switches": 2009,
+        "switch_dispatch_ns": 4972690
+      },
+      "survivor_audited": true,
+      "replacement_ids": [
+        62,
+        198,
+        256,
+        672,
+        82,
+        29,
+        361,
+        82
+      ]
+    }
+  ]
+}
