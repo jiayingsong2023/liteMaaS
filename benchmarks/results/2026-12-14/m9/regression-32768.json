@@ -1,0 +1,63 @@
+{
+  "device": "Radeon 8060S Graphics",
+  "context": 32768,
+  "mode": "regression",
+  "rows": [
+    {
+      "trial": 0,
+      "mode": "shared",
+      "elapsed_ms": 64439.776007,
+      "ttft_ms": 49020.343724,
+      "decode_tok_s": 33.144532629392614
+    },
+    {
+      "trial": 0,
+      "mode": "generate",
+      "elapsed_ms": 48702.907836,
+      "ttft_ms": 33255.364235,
+      "decode_tok_s": 33.0905281830782
+    },
+    {
+      "trial": 1,
+      "mode": "generate",
+      "elapsed_ms": 49712.434217,
+      "ttft_ms": 34178.173535,
+      "decode_tok_s": 32.90527550728361
+    },
+    {
+      "trial": 1,
+      "mode": "shared",
+      "elapsed_ms": 50049.549803,
+      "ttft_ms": 34472.473515,
+      "decode_tok_s": 32.80482869894111
+    },
+    {
+      "trial": 2,
+      "mode": "shared",
+      "elapsed_ms": 50092.050411,
+      "ttft_ms": 34509.758857,
+      "decode_tok_s": 32.79380646339408
+    },
+    {
+      "trial": 2,
+      "mode": "generate",
+      "elapsed_ms": 50030.145605,
+      "ttft_ms": 34541.921598,
+      "decode_tok_s": 33.00323885008893
+    },
+    {
+      "trial": 3,
+      "mode": "generate",
+      "elapsed_ms": 50093.463345,
+      "ttft_ms": 34620.609703,
+      "decode_tok_s": 33.03579877567013
+    },
+    {
+      "trial": 3,
+      "mode": "shared",
+      "elapsed_ms": 50346.889186,
+      "ttft_ms": 34695.140265,
+      "decode_tok_s": 32.64832446647627
+    }
+  ]
+}
