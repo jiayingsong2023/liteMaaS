@@ -1656,3 +1656,87 @@ A second test cancelled a different-seed request immediately after T2 with both 
 The shared path was slower in both pairs. Two observations cannot isolate scheduler cost from device variation. The original generator starts its internal first-token timer after input staging, whereas the shared timer includes admission. Elapsed time uses an outer wall clock for both arms.
 
 The locked suite passed 357 tests with 10 overlay-dependent skips. The Qwen4 overlay suite passed 200 tests including the skipped cases. Both runs reported two PyTorch warnings about experimental AMD attention backends. GPU tests include a spawned expert importer and reading restored state after the source releases multiple HIP allocations. CPU fault tests cover admission, attempt reuse, timeout, binding failure, truncated transfers and stale mapping acknowledgements.
+
+## M10 Qwen4 paged memory
+
+The [page allocator](../src/mini_pd_engine/qwen4_memory.py) backs all ten QSA layers with one logical block map per request. One BF16 token costs 20 KiB for two KV heads of width 256 across ten layers. A default page holds 16 tokens and costs 320 KiB. The arena is allocated at startup. Admission reserves page credits for the maximum request length, including the last output, and a state slot. Physical IDs are assigned on append. The allocator can use any free page, including isolated pages. Each live request can waste up to 15 rows in its final page. Full pages can be inspected through the lease while it is live. No prefix is published or shared.
+
+The [QSA kernels](../src/mini_pd_engine/qwen4_qsa.py) preserve logical positions, RoPE, compression groups and selection order. Only KV loads translate selected indices through the table. The [sparse Graph](../src/mini_pd_engine/qwen4_sparse_graph.py) writes the new row at the physical position supplied by the slot. It retains the same table and arena addresses across requests. The local handoff keeps these buffers in place. The [cache adapter](../src/mini_pd_engine/qwen4_paged.py) gathers logical rows for audits, the reference fallback and remote transfers. TCP and HIP IPC pack only the live request. Decode restores those rows into private pages. The M9 expert-weight mapping is unchanged.
+
+The single owner drives a single stream. On release, an event fences the GPU work before the pages or slot become available again. An exception drops the affected cache and Graph captures. Normal termination keeps idle GDN, QSA index buffers and Graph workspaces for reuse. Each new occupant resets the GDN state and index visibility. Capacity checks include page rounding, one table and write position per slot, GDN and PLE state, BF16 and FP32 indices, both index tails and a configurable workspace allowance (512 MiB per slot by default). This is an admission estimate. Actual device usage also depends on the captured shapes, transient Prefill tensors, model weights, Torch allocator and any IPC staging. Size the allowance and headroom using measurements on the target device.
+
+### Reproduction on Radeon 8060S
+
+Use the [M9 environment and model](#m9-qwen4-runtime) with the archived independent bit controls. Run each GPU command in isolation. A report is written only after all its checks succeed.
+
+```bash
+base=benchmarks/results/2026-12-14/m9
+out=$(mktemp -d)
+common=(--model "$MODEL" --config "$CONFIG" --baselines "$base")
+for size in 32768 4096; do
+  PYTHONPATH="$QWEN4_OVERLAY" uv run --locked --offline python -u benchmarks/run_m10.py \
+    "${common[@]}" --context-tokens "$size" --pairs 2 --output "$out/ab-$size.json"
+done
+PYTHONPATH="$QWEN4_OVERLAY" uv run --locked --offline python -u benchmarks/run_m10.py \
+  "${common[@]}" --mixed --output "$out/mixed.json"
+PYTHONPATH="$QWEN4_OVERLAY" uv run --locked --offline python -u benchmarks/run_m9.py \
+  "${common[@]}" --mode compare --paged --context-tokens 4096 --pairs 2 --output "$out/compare-4096.json"
+PYTHONPATH="$QWEN4_OVERLAY" uv run --locked --offline python -u benchmarks/run_m10.py \
+  "${common[@]}" --context-tokens 4096 --pairs 1 --boundaries --output "$out/repeat-4096.json"
+PYTHONPATH="$QWEN4_OVERLAY" uv run --locked --offline python -u benchmarks/run_m10.py \
+  "${common[@]}" --context-tokens 32768 --pairs 1 --output "$out/repeat-32768.json"
+```
+
+### Correctness and reuse
+
+The full checks use the [M9 bit controls](../benchmarks/results/2026-12-14/m9/) for the same Qwen4-35B-A3B Q4_K_M checkpoint, seed 113 and rocBLAS configuration. For each length, both arms check first logits, all 132 logical Prefill tensors, 20 or 160 ordered Prefill selections, 511 subsequent logit rows, 5,110 ordered Decode selections and all 512 IDs. The timed rounds compare every ID and check final resource counters. This establishes parity for the measured inputs.
+
+The [4K repeat](../benchmarks/results/2026-12-14/m10/repeat-4096.json) also alternates prompt lengths 1, 15, 16, 17, 2,049, 2,051, 4,088 and 15 in one reused slot. These eight cases compare against a live contiguous control with different seeds. Each matched 132 state tensors, first logits, captured selections, seven subsequent logit rows and eight IDs. The final short request followed a 4,096-token reservation. Every run returned all 256 pages.
+
+The locked suite passed 369 tests with 12 overlay-dependent skips. The Qwen4 overlay suite passed 214 tests. Each reported two experimental PyTorch AMD attention backend warnings. The model logs also report the unsupported CK backend and reference convolution fallback. CPU tests include 2,000 randomized pool operations, allocation failure after a partial acquisition, expiry, byte and token limits, cancellation, exceptions after writes and a two-tenant packing check. GPU tests compare permuted pages with contiguous attention by bits and with PyTorch SDPA by tolerance.
+
+### Single-request performance and memory
+
+Both engines share one resident model and have one state slot each. In each process trial 0 runs the full audit and warms both paths. Two alternating timed pairs use contiguous then paged and paged then contiguous. A fresh process repeats the audit and measures the third pair in contiguous then paged order. Each timing starts before admission. Decode rate counts the 511 steps after T1.
+
+The raw [4K pairs](../benchmarks/results/2026-12-14/m10/ab-4096.json), [32K pairs](../benchmarks/results/2026-12-14/m10/ab-32768.json), [4K repeat](../benchmarks/results/2026-12-14/m10/repeat-4096.json) and [32K repeat](../benchmarks/results/2026-12-14/m10/repeat-32768.json) retain individual observations. The original 32K pairs and mixed run predate the final bounds checks and accounting for an additional eight-byte write position per slot. The independent repeats use the final engine.
+
+The table gives medians over three timed requests per arm. Each prompt generates 512 IDs.
+
+| Context | Runtime | TTFT, s | Elapsed, s | Decode tok/s | Extra peak, MiB |
+|---|---|---:|---:|---:|---:|
+| 4K | M9 contiguous | 3.658 | 18.753 | 33.84 | 533.47 |
+| 4K | M10 paged | 3.717 | 19.066 | 33.33 | 423.33 |
+| 32K | M9 contiguous | 34.269 | 49.782 | 32.94 | 1,325.73 |
+| 32K | M10 paged | 34.350 | 50.004 | 32.64 | 643.80 |
+
+Decode slowed in all six pairs. The changes were −1.51%, −0.35%, −0.50% at 4K and −0.90%, −0.55%, −2.01% at 32K. The median within-pair change in total elapsed time was +0.14% and +0.45% respectively. Three pairs give limited evidence about timing variation. Paging is enabled to support bounded KV capacity and scheduling.
+
+The extra peak is Torch's maximum allocated bytes during a warm request minus the allocation immediately before it. It fell by 20.6% at 4K and 51.4% at 32K. This excludes resident arenas (80 MiB at 4K and 640 MiB at 32K), warm Graph storage and weights. It also excludes memory outside the Torch allocator. The two cold increments are order dependent because the first arm initializes shared resources. They cannot establish a total device memory saving. The main change is that the paged sparse Graph can read and append to the same KV storage as Prefill.
+
+**Register pressure warning.** The repeats reported 158 VGPRs per thread in the Prefill split kernel, above the project target of 64. Decode used 36–37. Both reported zero spills. The lower-parallelism `split_channels=16` variant of `indexed_prefill_attention` passed the permuted-page bit checks. The full model measurements use the existing 64-channel setting.
+
+### Mixed 4K and 32K requests
+
+The [mixed run](../benchmarks/results/2026-12-14/m10/mixed.json) used 36,864 token credits and two slots. The KV arena held 2,305 pages (720.3125 MiB, including rounding headroom). M9's two 32K Graph KV buffers alone required 1,280 MiB, with dynamic Prefill KV stored separately. The smaller M10 budget fits this mix and cannot admit two full 32K reservations. Matching that larger workload would require 4,096 pages (1,280 MiB).
+
+Peak live use was 2,302 pages. Maximum tail waste was 30 tokens (600 KiB). Both requests passed the independent 512-token audits. Cancelling a different-seed request after T2, reusing its ID with a new attempt and rejecting a stale cancel preserved the survivor's full audit and the replacement's first eight IDs. All 2,305 pages were free with zero live handles, reservations and occupied slots after each test.
+
+| Prompt + output | TTFT | Elapsed | Decode including waits |
+|---|---:|---:|---:|
+| 3,583 + 512 | 5.773 s | 67.801 s | 8.24 tok/s |
+| 32,253 + 512 | 38.816 s | 68.751 s | 17.07 tok/s |
+
+Host selection took 2.455 ms over 993 switches. The measured run produced 1,024 IDs in 68.751 s with no prefix reuse. The 32K rate remained close to M9's 17.05 tok/s. Both runs alternate single-request model calls. M11 targets the waits from serialized Decode and long Prefill chunks.
+
+### Paged process handoff
+
+The [4K three-path repeat](../benchmarks/results/2026-12-14/m10/compare-4096.json) used the same 16.875 GiB shared expert slab as M9. Each remote transfer carried 140,722,432 logical bytes (140,723,168 padded) for 3,583 prompt tokens. This matches M9 despite the preallocated physical arenas. The receiving worker verified all 132 tensors after scattering into its own pages and before the first Decode mutation. Each path passed the full bit audit. All timed IDs matched. Both workers reported 256 of 256 free pages after each split request.
+
+| Path | T1 to state bound, ms | Request elapsed, s | Decode tok/s |
+|---|---:|---:|---:|
+| Shared | Included in first event | 18.887 / 19.221 | 33.53 / 33.04 |
+| TCP | 117.37 / 108.24 | 19.013 / 19.207 | 33.57 / 33.28 |
+| HIP IPC | 18.17 / 16.39 | 19.031 / 19.145 | 33.41 / 33.21 |
+
+The two orders were Shared → TCP → IPC and IPC → TCP → Shared. Handoff includes packing, transfer, private restoration, Graph binding and synchronization. The IPC handoff was faster in both rounds. The overall latency ordering changed between rounds. The default remains single-process. The split prototype uses trusted local workers with serialized requests and a private Decode copy.

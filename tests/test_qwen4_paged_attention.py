@@ -20,6 +20,8 @@ def test_direct_pages(size: int) -> None:
     actual = indexed_prefill_attention(q, *physical, ids, 0.0625, **options)
     ref = indexed_prefill_attention(q, *logical, ids, 0.0625)
     assert torch.equal(actual.view(torch.int16), ref.view(torch.int16))
+    narrow = indexed_prefill_attention(q, *physical, ids, 0.0625, split_channels=16, **options)
+    assert torch.equal(narrow.view(torch.int16), ref.view(torch.int16))
     dense_ids = pos.int().expand(1, 5, size)
     dense = indexed_prefill_attention(q, *physical, dense_ids, 0.0625, **options)
     expected = torch.nn.functional.scaled_dot_product_attention(

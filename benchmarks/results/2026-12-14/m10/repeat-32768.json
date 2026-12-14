@@ -1,0 +1,185 @@
+{
+  "model": "Qwen4-35B-A3B-Q4_K_M-00001-of-00003.gguf",
+  "config_sha256": "14f1a7430d1af641c545ad54bff3c0541994dc5a8061cd58245ff6f484a0b1ba",
+  "context": 32768,
+  "mixed": false,
+  "chunk": 2048,
+  "page_size": 16,
+  "torch": "2.9.1+rocm7.1.0.git351ff442",
+  "hip": "7.1.25424-4179531dcd",
+  "device": "Radeon 8060S Graphics",
+  "kernel_resource_columns": [
+    "vgprs",
+    "spills",
+    "shared_bytes",
+    "warps"
+  ],
+  "kernels": {
+    "_indexed_split": [
+      [
+        36,
+        0,
+        512,
+        8
+      ]
+    ],
+    "_prefill_indexed_split": [
+      [
+        158,
+        0,
+        8192,
+        4
+      ]
+    ]
+  },
+  "rows": [
+    {
+      "mode": "shared",
+      "audit": true,
+      "switches": 0,
+      "handoff_bytes": 0,
+      "stats": {
+        "active": 0,
+        "reserved_tokens": 0,
+        "active_handles": 0,
+        "occupied_slots": 0,
+        "retained_graphs": 1,
+        "admission_rejections": 0,
+        "page_size": 16,
+        "page_bytes": 327680,
+        "total_pages": 2048,
+        "reserved_pages": 0,
+        "free_pages": 2048,
+        "peak_pages": 2048,
+        "assigned_pages": 0,
+        "tail_tokens": 0,
+        "peak_tail_tokens": 15,
+        "page_failures": 0,
+        "peak_tail_bytes": 307200,
+        "free_runs": 1,
+        "kv_arena_bytes": 671088640,
+        "state_slots": 0,
+        "gdn_bytes_per_slot": 65028352,
+        "qsa_index_bytes_per_slot": 62955520,
+        "workspace_budget_per_slot": 536870912,
+        "fixed_budget_bytes": 664862984,
+        "managed_budget_bytes": 1335951624,
+        "handoffs": 1,
+        "prefill_chunks": 16,
+        "decode_steps": 511,
+        "switches": 0,
+        "switch_dispatch_ns": 0
+      },
+      "trial": 0,
+      "paged": true,
+      "allocated_before": 21834421248,
+      "retained_increment": 1425077760,
+      "peak_allocated": 23522384384,
+      "peak_increment": 1687963136
+    },
+    {
+      "mode": "shared",
+      "audit": true,
+      "switches": 0,
+      "handoff_bytes": 0,
+      "stats": {
+        "active": 0,
+        "reserved_tokens": 0,
+        "active_handles": 0,
+        "occupied_slots": 0,
+        "retained_graphs": 1,
+        "admission_rejections": 0,
+        "handoffs": 1,
+        "prefill_chunks": 16,
+        "decode_steps": 511,
+        "switches": 0,
+        "switch_dispatch_ns": 0
+      },
+      "trial": 0,
+      "paged": false,
+      "allocated_before": 23259499008,
+      "retained_increment": 1014001664,
+      "peak_allocated": 24960819712,
+      "peak_increment": 1701320704
+    },
+    {
+      "mode": "shared",
+      "audit": false,
+      "switches": 0,
+      "handoff_bytes": 0,
+      "stats": {
+        "active": 0,
+        "reserved_tokens": 0,
+        "active_handles": 0,
+        "occupied_slots": 0,
+        "retained_graphs": 1,
+        "admission_rejections": 0,
+        "handoffs": 2,
+        "prefill_chunks": 32,
+        "decode_steps": 1022,
+        "switches": 0,
+        "switch_dispatch_ns": 0
+      },
+      "A": {
+        "ttft_ms": 33852.216785,
+        "elapsed_ms": 49167.157963,
+        "decode_tok_s": 33.366109217190754
+      },
+      "trial": 1,
+      "paged": false,
+      "allocated_before": 24273500672,
+      "retained_increment": 1014001664,
+      "peak_allocated": 25663631872,
+      "peak_increment": 1390131200
+    },
+    {
+      "mode": "shared",
+      "audit": false,
+      "switches": 0,
+      "handoff_bytes": 0,
+      "stats": {
+        "active": 0,
+        "reserved_tokens": 0,
+        "active_handles": 0,
+        "occupied_slots": 0,
+        "retained_graphs": 1,
+        "admission_rejections": 0,
+        "page_size": 16,
+        "page_bytes": 327680,
+        "total_pages": 2048,
+        "reserved_pages": 0,
+        "free_pages": 2048,
+        "peak_pages": 2048,
+        "assigned_pages": 0,
+        "tail_tokens": 0,
+        "peak_tail_tokens": 15,
+        "page_failures": 0,
+        "peak_tail_bytes": 307200,
+        "free_runs": 1,
+        "kv_arena_bytes": 671088640,
+        "state_slots": 0,
+        "gdn_bytes_per_slot": 65028352,
+        "qsa_index_bytes_per_slot": 62955520,
+        "workspace_budget_per_slot": 536870912,
+        "fixed_budget_bytes": 664862984,
+        "managed_budget_bytes": 1335951624,
+        "handoffs": 2,
+        "prefill_chunks": 32,
+        "decode_steps": 1022,
+        "switches": 0,
+        "switch_dispatch_ns": 0
+      },
+      "A": {
+        "ttft_ms": 34150.813675,
+        "elapsed_ms": 49779.125165,
+        "decode_tok_s": 32.69707033462768
+      },
+      "trial": 1,
+      "paged": true,
+      "allocated_before": 24273500672,
+      "retained_increment": 1425077760,
+      "peak_allocated": 24948571136,
+      "peak_increment": 675070464
+    }
+  ]
+}
