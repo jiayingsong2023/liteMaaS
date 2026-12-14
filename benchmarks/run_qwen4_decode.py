@@ -66,7 +66,7 @@ def capture_logits(enabled: bool) -> Iterator[dict[str, int | str]]:
 @contextmanager
 def capture_prefill() -> Iterator[dict[str, Any]]:
     """Hash Prefill outputs before Decode mutates the cache, outside timed requests."""
-    from check_qwen4_prefill_bits import cache_tensors
+    from profile_qwen4_breakdown import snapshot
     from mini_pd_engine import qwen4, qwen4_qsa
 
     result: dict[str, Any] = {}
@@ -88,11 +88,7 @@ def capture_prefill() -> Iterator[dict[str, Any]]:
 
     def record(*args: Any, **kwargs: Any) -> tuple[torch.Tensor, Any]:
         logits, cache = prefill(*args, **kwargs)
-        result["first_logits"] = sha256(raw(logits)).hexdigest()
-        result["cache"] = {
-            key: (str(t.dtype), list(t.shape), sha256(raw(t)).hexdigest())
-            for key, t in cache_tensors(cache).items()
-        }
+        result.update(snapshot(logits, cache))
         result["prefill_qsa"] = {"calls": calls, "sha256": index_hash.hexdigest()}
         return logits, cache
 
@@ -251,6 +247,8 @@ def main() -> None:
     parser.add_argument("--compare-llama-history", type=Path,
                         help="Pair native greedy Decode with teacher forcing from a llama.cpp benchmark JSON")
     parser.add_argument("--trace-decode", type=Path)
+    parser.add_argument("--profile-prefill", type=Path, metavar="AUDITED_JSON",
+                        help="Profile full optimized Prefill against archived logits, cache and QSA indices")
     parser.add_argument("--profile-gdn-prefill", action="store_true", help="Compare GDN HIP event intervals without Decode")
     parser.add_argument("--profile-projection-traffic", action="store_true",
                         help="Run only isolated attention and resident MoE sweeps with synthetic activations")
@@ -302,6 +300,13 @@ def main() -> None:
         bool(args.compare_scalar_kernels), bool(args.compare_llama_history), bool(args.compare_prefill),
     )
     comparison = any(comparisons)
+    if args.profile_prefill and (
+        comparison or args.profile_projection_traffic or args.profile_qsa_steps or args.profile_gdn_prefill
+        or args.replay_ids or args.llama_server or not args.indexed_qsa_prefill or not args.fused_hyper_connection
+        or args.prefill_chunk_tokens != 2048 or not args.fused_q8_prefill_dequant or not args.sparse_qsa_graph
+        or not args.packed_expert_prefill or args.gdn_prefill_scan != "paired-updates-graph"
+    ):
+        parser.error("full Prefill profiling requires the optimized 2048-token sparse graph configuration")
     if args.profile_gdn_prefill and (
         comparison or args.profile_projection_traffic or args.profile_qsa_steps or args.replay_ids or args.llama_server
         or args.prefill_chunk_tokens != 2048 or args.prompt_tokens < 2048 or args.gdn_prefill_scan != "paired-updates-graph"
@@ -385,6 +390,15 @@ def main() -> None:
             )
             torch.cuda.synchronize()
             load_ns = perf_counter_ns() - start
+            if args.profile_prefill:
+                from profile_qwen4_breakdown import profile_prefill
+
+                baseline = json.loads(args.profile_prefill.read_text())
+                result = profile_prefill(model, prompt, baseline, args.rounds, capture_prefill)
+                result.update(prompt_seed=args.prompt_seed, blas_policy=blas_policy, model=args.model.name,
+                              context_tokens=args.context_tokens, baseline=args.profile_prefill.name)
+                args.output.write_text(json.dumps(result, indent=2) + "\n")
+                return
             if args.profile_gdn_prefill:
                 from profile_qwen4_gdn_prefill import profile_gdn_prefill
 

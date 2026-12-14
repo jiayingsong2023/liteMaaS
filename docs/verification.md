@@ -1279,6 +1279,106 @@ For the short regression use `--prompt-tokens 3583 --context-tokens 4096 --round
 
 [Raw token timestamps, audits and HIP stage measurements](../benchmarks/results/2026-12-14/qwen4-gdn-flow/)
 
+### Full Prefill breakdown after the GDN changes
+
+The largest 32K stage on the Radeon 8060S is still GDN. Between QSA and Hyper-Connection (HC), the strongest first experiment is grouped RMS normalization inside HC. It costs **4.206 s** per 32K profile, more than the entire selected-KV attention path (3.394 s). A separate long-context target is QSA index scoring. Its cost rises with history even though the number of selected tokens is bounded.
+
+**Workload and measurement.** This profile uses the optimized path from `a910e9b`, Qwen4-35B-A3B Q4_K_M, batch one, AC power and synthetic prompt IDs with seed 113. The 32K budget has 32,253 input IDs and the 4K budget has 3,583. The 512-token output budget matches the previous comparison. Timing here stops after Prefill returns the last logit row and the GPU synchronizes. It excludes sampling, Decode, loading and the subsequent byte checks.
+
+Each context ran one audited warmup and three pairs in clean/profiled, profiled/clean, clean/profiled order, with fresh caches. Median clean versus instrumented wall time was **38.784 versus 39.039 s** at 32K (+0.66%) and **4.133 versus 4.134 s** at 4K (+0.02%). These differences include normal run-to-run variation.
+
+**Time distribution.** The tables use mean exclusive stream intervals from the three profiled passes. Each HIP event ends one interval and starts another. The share is the sum of the stage intervals divided by the sum of all recorded intervals for that context. Dispatch gaps and waits can appear in these intervals. They are not kernel-only device times. Rows are rounded independently.
+
+| Stage | 32K (s) | 32K share | 4K (s) | 4K share |
+|---|---:|---:|---:|---:|
+| GDN | 12.915 | 33.07% | 1.482 | 35.48% |
+| MoE | 9.086 | 23.26% | 0.983 | 23.53% |
+| Hyper-Connection modules | 7.782 | 19.93% | 0.864 | 20.70% |
+| QSA | 7.104 | 18.19% | 0.600 | 14.37% |
+| Residual injection intervals | 1.076 | 2.75% | 0.118 | 2.83% |
+| PLE | 1.028 | 2.63% | 0.121 | 2.89% |
+| Embedding, LM head and other model work | 0.065 | 0.17% | 0.009 | 0.20% |
+| All measured intervals | 39.055 | 100.00% | 4.176 | 100.00% |
+
+**Hyper-Connection.** The multi-token path enters the reference module. Each of 16 chunks executes 80 layer mixers plus the final mixer. Only the 80 layer mixers project injection weights. The module total is 7.782 s. The 1.076 s residual row covers two external intervals per layer, from attention to the MLP mixer and from the MLP to layer return, including nearby dispatch. Together they account for **8.858 s (22.68%)**. The table below covers the module alone.
+
+| Stage | 32K (s) | Within HC | 4K (s) |
+|---|---:|---:|---:|
+| FP32 grouped RMS calculation and normalization | 2.248 | 28.88% | 0.253 |
+| Casts, learned scale and norm dispatch | 1.959 | 25.17% | 0.216 |
+| Rank down and up projections | 1.487 | 19.11% | 0.159 |
+| Rank scaling and SiLU | 0.030 | 0.39% | 0.004 |
+| Mix sigmoid | 0.490 | 6.29% | 0.053 |
+| Branch weighting and mean | 0.907 | 11.66% | 0.101 |
+| Injection projection and gate | 0.646 | 8.30% | 0.076 |
+| Other module work | 0.015 | 0.20% | 0.002 |
+
+The normalization cost splits between FP32 work on four 2,048-channel branches and the surrounding type conversions and scaling. The next candidate should keep the HIP reduction order, epsilon, `rsqrt`, learned scale and BF16 conversion points. Test the intermediate normalized branches as well as the final logits and cache before evaluating speed. The measured 4.206 s covers the whole current operation. A replacement still needs to read, normalize and write the data.
+
+**QSA.** The index path including scoring, masks, group selection and physical indices took 2.069 s (29.13%). Partial attention and merging including scheduling took 3.394 s (47.77%). The split kernel includes KV loads, score math and partial outputs. This timing cannot isolate memory reads alone. All 160 layer/chunk calls used the optimized index path and collectively issued 630 splits and 630 merges.
+
+| Stage | 32K (s) | Within QSA | 4K (s) |
+|---|---:|---:|---:|
+| Selected KV tiles and partial attention | 2.514 | 35.38% | 0.236 |
+| Merge partial outputs | 0.871 | 12.27% | 0.101 |
+| KV scheduling and workspace | 0.009 | 0.12% | 0.001 |
+| Index projection, compression and history | 0.234 | 3.29% | 0.025 |
+| Index scores and head reduction | 1.100 | 15.48% | 0.018 |
+| Causal group mask | 0.183 | 2.58% | 0.006 |
+| Top-k and invalid entries | 0.314 | 4.42% | 0.017 |
+| Expand groups, append tail and adjust offsets | 0.174 | 2.45% | 0.020 |
+| Map token ranks to physical positions | 0.065 | 0.91% | 0.006 |
+| QKV and output projections | 1.056 | 14.87% | 0.115 |
+| Q/K normalization and RoPE | 0.405 | 5.70% | 0.044 |
+| Append KV | 0.086 | 1.21% | 0.002 |
+| Gate and remaining operations | 0.094 | 1.32% | 0.009 |
+
+**Context growth.** Compare chunks 1–4 with chunks 12–15 to keep each chunk at 2,048 tokens. The final 1,533-token tail is excluded from this comparison. QSA grew from 372.7 to 514.8 ms per chunk. The index path grew from 65.0 to 184.4 ms and explains 84% of that increase. Scores alone rose from 21.3 to 112.0 ms, while selected KV attention rose from 208.2 to 220.9 ms. HC modules stayed near 494 ms in both windows. For longer histories, first investigate the materialized FP32 score tensor and its ReLU and head reduction. Any change must also preserve the order of tied indices.
+
+<details>
+<summary>32K mean intervals by chunk, in milliseconds</summary>
+
+Index and KV attention are subsets of QSA. The total also includes PLE and model overhead.
+
+| Chunk | End token | Total | QSA | Index | KV attention | HC | Residual | GDN | MoE |
+|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|
+| 1 | 2,048 | 2415.1 | 351.1 | 52.6 | 199.2 | 494.3 | 68.3 | 857.7 | 575.6 |
+| 2 | 4,096 | 2367.2 | 366.3 | 59.9 | 208.3 | 493.6 | 67.6 | 811.7 | 558.4 |
+| 3 | 6,144 | 2405.5 | 380.9 | 68.9 | 212.0 | 496.4 | 67.8 | 822.7 | 569.4 |
+| 4 | 8,192 | 2609.0 | 392.5 | 78.8 | 213.3 | 492.2 | 67.9 | 807.7 | 778.8 |
+| 5 | 10,240 | 2398.8 | 403.7 | 89.9 | 213.2 | 492.0 | 67.7 | 810.2 | 556.2 |
+| 6 | 12,288 | 2419.9 | 417.9 | 101.4 | 214.5 | 491.3 | 67.7 | 811.8 | 562.3 |
+| 7 | 14,336 | 2427.6 | 427.2 | 110.7 | 214.3 | 493.1 | 67.9 | 812.6 | 556.5 |
+| 8 | 16,384 | 2440.2 | 441.6 | 123.9 | 215.0 | 492.9 | 67.8 | 815.3 | 554.3 |
+| 9 | 18,432 | 2458.8 | 455.5 | 135.2 | 216.7 | 493.1 | 68.1 | 815.4 | 557.2 |
+| 10 | 20,480 | 2541.5 | 522.3 | 197.2 | 219.6 | 493.9 | 69.0 | 820.6 | 566.0 |
+| 11 | 22,528 | 2488.3 | 479.0 | 156.8 | 218.2 | 492.0 | 68.3 | 819.5 | 560.6 |
+| 12 | 24,576 | 2500.5 | 493.4 | 169.3 | 219.2 | 493.3 | 68.0 | 813.9 | 562.8 |
+| 13 | 26,624 | 2509.1 | 503.5 | 177.7 | 219.9 | 493.4 | 68.3 | 814.7 | 560.5 |
+| 14 | 28,672 | 2524.5 | 517.3 | 189.8 | 220.4 | 493.1 | 68.4 | 814.3 | 562.2 |
+| 15 | 30,720 | 2560.8 | 544.9 | 200.8 | 224.2 | 497.3 | 70.2 | 817.0 | 562.0 |
+| 16 | 32,253 | 1988.5 | 406.9 | 156.6 | 165.9 | 380.2 | 52.7 | 650.0 | 443.0 |
+
+</details>
+
+**Variation.** All trials are retained. In chunk 4, the shared expert interval was 689.5, 29.6 and 30.0 ms. In chunk 10, the Top-k interval was 21.0, 166.7 and 20.4 ms. These isolated spikes have no established cause. The aggregate QSA range was 7.011–7.218 s and HC modules were 7.779–7.784 s.
+
+**Correctness and reproduction.** The warmup checks the archived first logits, all 132 cache tensors and the ordered index digest for 160 QSA calls at 32K or 20 at 4K. Each timed pass checks its complete first logit row and all cache tensors outside the timer. The profile enforces coverage of the full model, mixers, indexer and attention tiles. This experiment leaves the model code and kernel dispatch unchanged.
+
+Use the [native flags](#qwen4-gdn-q8-decode-profiling-and-weight-reads) and the additional `gdn_flags` from the [GDN experiment](#gdn-prefill-state-traffic-on-gfx1151).
+
+```bash
+baseline=benchmarks/results/2026-12-14/qwen4-gdn-flow
+PYTHONPATH="$QWEN4_OVERLAY" uv run --locked --offline python benchmarks/run_qwen4_decode.py \
+  "${gdn_flags[@]}" --prompt-tokens 32253 --context-tokens 32768 --rounds 3 \
+  --profile-prefill "$baseline/varied-32768.json" --output /tmp/prefill-32768.json
+PYTHONPATH="$QWEN4_OVERLAY" uv run --locked --offline python benchmarks/run_qwen4_decode.py \
+  "${gdn_flags[@]}" --prompt-tokens 3583 --context-tokens 4096 --rounds 3 \
+  --profile-prefill "$baseline/ab-4096.json" --output /tmp/prefill-4096.json
+```
+
+[32K and 4K profiles with per-chunk intervals, call counts and hashes](../benchmarks/results/2026-12-14/qwen4-prefill-breakdown/)
+
 ### Qwen4 greedy suffix verification on gfx1151
 
 The batch-one 32K Decode target was **40 tok/s** on the Radeon 8060S, starting from sparse graphs at commit `9e4e02c`. The throughput improvement depends on repeated output. The fixed benchmark cycles through just four IDs. A second 32K prompt produced 220 distinct output IDs.
