@@ -2,6 +2,10 @@
 
 V0.0.5 interleaves chat requests on a single device through separate local Prefill and Decode queues. The model is Qwen2.5-0.5B-Instruct at revision `7ae557604adf67be50417f59c2c2f167def9a775`. The default backend uses BF16 on ROCm. The explicit CPU mode uses FP32.
 
+推理性能优化复盘与方法论（中文） · [Markdown](docs/inference-performance-retrospective.zh-CN.md) · [Interactive HTML](docs/inference-performance-retrospective.zh-CN.html)
+
+The retrospective covers the service and Qwen4 experiments, rejected changes, measurement boundaries and correctness checks.
+
 ## Run on Linux x86-64
 
 Install Python 3.12 and ROCm on a supported AMD device, then run from this repository.
