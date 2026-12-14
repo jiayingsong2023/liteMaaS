@@ -603,7 +603,11 @@ def load_reference(
         from .qwen4_gdn import SingleTokenGatedDeltaNet
         from .qwen4_gdn_prefill import PairedPrefillScanGraph
 
-        prefill_scan_graph = PairedPrefillScanGraph() if gdn_prefill_scan == "paired-updates-graph" else None
+        prefill_scan_graph = None
+        if gdn_prefill_scan == "paired-updates-graph":
+            prefill_scan_graph = PairedPrefillScanGraph(
+                optimize=blas_policy == "rocblas" and torch.cuda.get_device_properties(device).gcnArchName.split(":")[0] == "gfx1151",
+            )
         for layer in model.model.layers:
             if hasattr(layer, "linear_attn"):
                 layer.linear_attn = SingleTokenGatedDeltaNet(

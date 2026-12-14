@@ -163,10 +163,8 @@ def finish_mlp(
 
 
 @triton.jit
-def _head_variance(X, Output, STRIDE: tl.constexpr, WIDTH: tl.constexpr, HEADS: tl.constexpr, EPS: tl.constexpr):
-    # X [head][32 lanes x 4 BF16 channels | optional 128 channels | optional gate].
-    # One wave per head. Match the Torch HIP mean kernel's four-value vectors.
-    head = tl.program_id(0)
+def _ordered_squares(X, head, STRIDE: tl.constexpr, WIDTH: tl.constexpr, HEADS: tl.constexpr):
+    # [row][32 lanes x 4 channels | optional 128 channels], one wave per row.
     lane = tl.arange(0, 32)
     base = head * STRIDE + lane * 4
     left = tl.full((32,), 0.0, tl.float32)
@@ -186,7 +184,15 @@ def _head_variance(X, Output, STRIDE: tl.constexpr, WIDTH: tl.constexpr, HEADS: 
     # Torch combines lane pairs in order 1,2,4,8,16. Reverse the low four
     # lane bits to compensate for Triton's 8,4,2,1,16 wave reduction.
     order = (lane & 16) | ((lane & 1) << 3) | ((lane & 2) << 1) | ((lane & 4) >> 1) | ((lane & 8) >> 3)
-    total = tl.sum(tl.gather(left + right, order, axis=0), 0)
+    return tl.sum(tl.gather(left + right, order, axis=0), 0)
+
+
+@triton.jit
+def _head_variance(X, Output, STRIDE: tl.constexpr, WIDTH: tl.constexpr, HEADS: tl.constexpr, EPS: tl.constexpr):
+    # X [head][32 lanes x 4 BF16 channels | optional 128 channels | optional gate].
+    # One wave per head. Match the Torch HIP mean kernel's four-value vectors.
+    head = tl.program_id(0)
+    total = _ordered_squares(X, head, STRIDE, WIDTH, HEADS)
     tl.store(Output + head, total / WIDTH + EPS)
 
 

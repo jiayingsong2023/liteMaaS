@@ -615,7 +615,7 @@ An additional warmed 32K profile measured 21.394 s inside the recurrent scan, ou
 
 A 2,048-token synthetic scan probe with 32 heads and width 128 measured median device times of 34.088 ms for eager paired updates, 34.070 ms for the pointwise fusion, and 10.474 ms for graph replay including staging and output copies. The probe rotated order across 15 measured iterations, with bitwise equality on the checked FP32 outputs and final state.
 
-The opt-in `--gdn-prefill-scan paired-updates-graph` option captures the existing paired-update scan on ROCm. It shares one capture across GDN layers with the same padded shape and layout on the capture's calling stream. Inputs are copied with their original strides, and the output and final state have request-owned storage. Other shapes or streams use the eager scan. The capture stays resident in the model after warmup.
+The opt-in `--gdn-prefill-scan paired-updates-graph` option captures the existing paired-update scan on ROCm. It shares one capture across GDN layers with the same padded shape and layout on the capture's calling stream. The original implementation copies inputs with their original strides. The [optimized gfx1151 path](#gdn-prefill-state-traffic-on-gfx1151) can write directly into the graph buffers. The output and final state have request-owned storage. Other shapes or streams use the eager scan. The capture stays resident in the model after warmup.
 
 | Context | Matched blocks | Eager median TTFT | Graph median TTFT | Paired TTFT reduction |
 |---|---:|---:|---:|---:|
@@ -1215,6 +1215,69 @@ PYTHONPATH="$QWEN4_OVERLAY" uv run --locked --offline python benchmarks/run_qwen
 For the shorter regression, set `--prompt-tokens 3583 --context-tokens 4096 --rounds 1`. The separate `benchmarks/profile_qwen4_prefill.py` profiler records grouped projection and unpacking intervals for its repeated prompt. Use `--paired-experts` there for the control.
 
 [Grouped projection timings, route counts, profiles and audit hashes](../benchmarks/results/2026-12-14/qwen4-grouped-prefill/)
+
+### GDN Prefill state traffic on gfx1151
+
+The 32K benchmark reserves 32,768 positions, uses 32,253 seeded input IDs and generates 512 greedy tokens. Each trial starts with a fresh request cache on a warm Radeon 8060S. The model is Qwen4-35B-A3B Q4_K_M, batch one. Both arms use the same grouped Q4_K experts, Q8 Prefill dequantization, QSA indexing and 64-channel split. No speculative decoding, token replay or Prefill reuse was enabled.
+
+**End-to-end measurements.** Each arm completed a separate audited warmup. The timed requests alternated in AB, BA, AB order at 32K.
+
+| Prompt / output | Pairs | Median TTFT, control / new | Median paired reduction | Whole request, control / new | Decode tok/s, control / new |
+|---|---:|---:|---:|---:|---:|
+| 32,253 / 512 | 3 | 42.577 / 38.300 s | 9.51% | 58.04 / 53.72 s | 33.09 / 33.13 |
+| 3,583 / 512 | 1 | 4.579 / 4.156 s | 9.23% | 19.21 / 19.08 s | 34.93 / 34.24 |
+
+The three 32K control TTFTs were 42.073 / 42.577 / 42.688 s. The candidate took 38.097 / 38.300 / 38.626 s in the corresponding pairs. The difference between arm medians was 4.277 s (10.05%). Median Decode P95 was 31.34 ms in the control and 31.27 ms in the candidate. The 4K run is a single regression pair.
+
+The [first experiment](../benchmarks/results/2026-12-14/qwen4-gdn-flow/first/) kept the original scan arithmetic kernels while optimizing data movement and normalization. Its three TTFTs were 39.117, 39.181 and 40.004 s. The final experiment adds fused per-step stores. Each experiment compares against the original baseline. Differences between experiments are subject to run-to-run noise.
+
+**What changed.** On gfx1151 with pinned rocBLAS and `paired-updates-graph`, chunks of 64–2,048 tokens with the 16/32-head GDN layout use the following operations.
+
+- Transpose the BF16 projection into consecutive channel histories before appending the cache. The original PyTorch convolution, activation, history and counters stay in place. A four-tap Triton replacement produced three BF16 differences in a 2,048-token layer sample and was discarded.
+- Use the same 32-lane FP32 reduction order as HIP Torch and keep `torch.rsqrt`. One pass writes scaled queries, normalized keys and both beta products. The sigmoid gate preserves the BF16 rounding after normalization and again after the weight multiply.
+- For a warmed 2,048-token graph on its owning stream, write both triangular solutions, scaled queries and the update matrix straight into the captured buffers. Keep the GEMM shapes, solve layouts and 64-token update order. Convert the graph output directly to contiguous token-major BF16 and clone the FP32 state while holding the graph lock. Initial capture, shorter chunks and other streams retain the staged or eager scan as appropriate.
+- Within each captured step, one kernel writes the local output and fresh FP32 state from the existing paired product. FP contraction stays disabled so the state multiply rounds before the correction is added. The new output buffer is fully overwritten in row-major order.
+
+**HIP event profile.** A separate run measured 30 GDN layers over 15 full chunks and a 1,533-token tail. The last three rows are included in the core. These are nested stream intervals, so use the independent trials above for end-to-end latency.
+
+| Stage | Control (s) | Candidate (s) |
+|---|---:|---:|
+| All GDN layers | 17.108 | 12.862 |
+| Input projections | 2.464 | 2.456 |
+| Layout, cache update, convolution and activation | 3.097 | 1.770 |
+| Packed GDN core | 9.431 | 7.541 |
+| Gated normalization | 1.192 | 0.126 |
+| Output projection | 0.867 | 0.911 |
+| Within core — triangular solves | 1.816 | 1.826 |
+| Within core — graph replay | 2.929 | 2.470 |
+| Within core — eager tail scan | 0.145 | 0.151 |
+
+The GDN interval decreased by 24.82%. The candidate transpose consumed 0.391 s. Convolution and activation inside the cache wrapper took 1.295 s in the control and 1.149 s in the candidate.
+
+The isolated 2,048-token control scan copied 146 MiB plus 4 KiB in and 34 MiB out per layer. Ten-sample medians were 1.465 ms for staging, 6.573 ms for replay and 0.341 ms for copying results. Candidate replay alone took 6.088 ms. Direct production of the two solve outputs, query and update matrix eliminates 144 MiB of staging per full layer call. Direct BF16 conversion removes the 32 MiB FP32 output copy. The state, decay and request-owned outputs still require writes. The candidate probe also times the old copies on candidate buffers for diagnostics, outside its active path.
+
+The masked transpose initially used 83 VGPRs per thread with four waves per workgroup. The selected eight-wave tail uses 52, and the aligned four-wave tile uses 28. The ordered reduction, input scaling and gate used 10, 29 and 34 VGPRs respectively. The fused output and state update used 12 VGPRs per thread at 512 elements per tile in the standalone scan. These variants reported zero spills.
+
+**Correctness.** At 32K and 4K, both audited arms in each experiment matched the [previous grouped expert audits](../benchmarks/results/2026-12-14/qwen4-grouped-prefill/). The comparisons included the complete first logit row, 132 cache tensors, 160 ordered Prefill QSA selections at 32K or 20 at 4K, all 511 subsequent logit rows, 5,110 ordered Decode QSA selections, all 512 output IDs and phase counters. Each timed request rechecked output IDs and counters. Unit tests compare the new operations byte for byte with PyTorch, including zero-length inputs, partial tiles, a padded replay, full 2,048-token chunks, cross-stream fallback and output ownership after later replays. These measurements cover synthetic token IDs on this software and GPU configuration. They do not bound latency for natural-language prompts, cold starts or concurrent requests.
+
+The locked suite passed 299 tests with six skips. All 138 Qwen4 tests passed with the Transformers overlay. Both suites emitted PyTorch warnings about the experimental AMD attention backends. The profiling regression calls an additional convolution outside GDN and verifies that only the GDN calls are counted.
+
+**Reproduction.** Use the [native flags and Transformers overlay](#qwen4-gdn-q8-decode-profiling-and-weight-reads). Earlier `--compare-prefill` modes disable the new GDN operations in both arms to preserve their baselines.
+
+```bash
+gdn_flags=("${native_flags[@]}" --tune-expert-rows --fuse-gdn-output-norm --sparse-qsa-graph
+  --indexed-qsa-prefill --fused-q8-prefill-dequant --prompt-seed 113)
+PYTHONPATH="$QWEN4_OVERLAY" uv run --locked --offline python benchmarks/run_qwen4_decode.py \
+  "${gdn_flags[@]}" --prompt-tokens 32253 --context-tokens 32768 --rounds 3 \
+  --compare-prefill gdn --output /tmp/qwen4-gdn-32768.json
+PYTHONPATH="$QWEN4_OVERLAY" uv run --locked --offline python benchmarks/run_qwen4_decode.py \
+  "${gdn_flags[@]}" --prompt-tokens 32253 --context-tokens 32768 \
+  --profile-gdn-prefill --output /tmp/qwen4-gdn-stages.json
+```
+
+For the short regression use `--prompt-tokens 3583 --context-tokens 4096 --rounds 1` in the comparison command.
+
+[Raw token timestamps, audits and HIP stage measurements](../benchmarks/results/2026-12-14/qwen4-gdn-flow/)
 
 ### Qwen4 greedy suffix verification on gfx1151
 

@@ -251,7 +251,7 @@ class SingleTokenGatedDeltaNet(nn.Module):
     ) -> torch.Tensor:
         from transformers.models.qwen4_moe.modeling_qwen4_moe import causal_conv1d_forward
 
-        from .qwen4_gdn_prefill import packed_reference_prefill
+        from .qwen4_gdn_prefill import conv_channels_first, gated_prefill_norm, packed_reference_prefill
 
         layer = self.reference
         length = hidden.shape[1]
@@ -260,6 +260,11 @@ class SingleTokenGatedDeltaNet(nn.Module):
         beta = layer.in_proj_b(hidden).sigmoid()
         g = -layer.A_log.float().exp() * F.softplus(layer.in_proj_a(hidden).float() + layer.dt_bias)
         conv = layer.conv1d
+        optimize = (self.prefill_scan_graph is not None and self.prefill_scan_graph.optimize
+                    and 64 <= length <= 2048
+                    and (layer.key_dim, layer.value_dim) == (2048, 4096))
+        if optimize:
+            mixed = conv_channels_first(mixed)
         mixed = causal_conv1d_forward(conv, mixed, cache, layer.layer_idx, activation=layer.activation, **kwargs)
         mixed = mixed.transpose(1, 2)
         q, k, v = (t.unflatten(-1, (-1, 128)) for t in mixed.split(
@@ -269,5 +274,12 @@ class SingleTokenGatedDeltaNet(nn.Module):
             q, k, v, g, beta, state, scan_mode=self.prefill_scan_mode, scan_graph=self.prefill_scan_graph,
         )
         cache.update_recurrent_state(fresh, layer.layer_idx)
-        normalized = layer.norm(attended.reshape(-1, 128), z.reshape(-1, 128))
+        attended, z = attended.reshape(-1, 128), z.reshape(-1, 128)
+        norm = layer.norm
+        if (optimize and norm.activation == "sigmoid" and norm.weight.shape == (128,)
+                and norm.weight.dtype == z.dtype == torch.bfloat16 and norm.weight.is_contiguous()
+                and z.is_contiguous() and attended.is_contiguous()):
+            normalized = gated_prefill_norm(attended, z, norm.weight, norm.variance_epsilon)
+        else:
+            normalized = norm(attended, z)
         return layer.out_proj(normalized.reshape(1, length, -1))

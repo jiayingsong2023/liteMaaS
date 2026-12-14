@@ -229,8 +229,8 @@ def main() -> None:
     parser.add_argument("--compare-scalar-kernels", nargs="?", choices=("wave", "state", "traffic", "all"), const="all",
                         help="Compare wave Q8/MoE, GDN/QSA state, attention output and residual fusion, or all three")
     parser.add_argument("--compare-verify-tokens", type=int, choices=(4,))
-    parser.add_argument("--compare-prefill", nargs="?", const="experts", choices=("experts", "qsa", "split", "grouped"),
-                        help="Compare expert pairs, QSA indexing, KV splits or grouped Q4_K with bitwise audits")
+    parser.add_argument("--compare-prefill", nargs="?", const="experts", choices=("experts", "qsa", "split", "grouped", "gdn"),
+                        help="Compare expert pairs, QSA indexing, KV splits, grouped Q4_K or GDN with bitwise audits")
     parser.add_argument("--reuse-prefill", action="store_true", help="Clone one Prefill cache per Decode trial. TTFT is invalid.")
     parser.add_argument("--short-qsa-graph", action="store_true")
     parser.add_argument("--fused-gdn-conv", action="store_true")
@@ -251,6 +251,7 @@ def main() -> None:
     parser.add_argument("--compare-llama-history", type=Path,
                         help="Pair native greedy Decode with teacher forcing from a llama.cpp benchmark JSON")
     parser.add_argument("--trace-decode", type=Path)
+    parser.add_argument("--profile-gdn-prefill", action="store_true", help="Compare GDN HIP event intervals without Decode")
     parser.add_argument("--profile-projection-traffic", action="store_true",
                         help="Run only isolated attention and resident MoE sweeps with synthetic activations")
     args = parser.parse_args()
@@ -301,6 +302,11 @@ def main() -> None:
         bool(args.compare_scalar_kernels), bool(args.compare_llama_history), bool(args.compare_prefill),
     )
     comparison = any(comparisons)
+    if args.profile_gdn_prefill and (
+        comparison or args.profile_projection_traffic or args.profile_qsa_steps or args.replay_ids or args.llama_server
+        or args.prefill_chunk_tokens != 2048 or args.prompt_tokens < 2048 or args.gdn_prefill_scan != "paired-updates-graph"
+    ):
+        parser.error("GDN profiling requires 2048-token native scan graphs without other comparisons or replay")
     if args.profile_projection_traffic and (
         comparison or args.profile_qsa_steps or args.replay_ids or not args.sparse_qsa_graph
         or args.q8_projections != "all" or args.qsa_decode != "indexed-q8"
@@ -379,6 +385,13 @@ def main() -> None:
             )
             torch.cuda.synchronize()
             load_ns = perf_counter_ns() - start
+            if args.profile_gdn_prefill:
+                from profile_qwen4_gdn_prefill import profile_gdn_prefill
+
+                result = profile_gdn_prefill(model, prompt)
+                result.update(prompt_seed=args.prompt_seed, blas_policy=blas_policy, model=args.model.name)
+                args.output.write_text(json.dumps(result, indent=2) + "\n")
+                return
             if args.profile_projection_traffic:
                 from profile_qwen4_traffic import profile_traffic
 
@@ -458,20 +471,34 @@ def main() -> None:
                     raise RuntimeError("no indexed QSA Prefill modules")
                 paired_modules = [m for m in model.model.modules() if isinstance(m, DiskExperts) and m.pair_experts]
                 dequant_modules = [m for m in model.model.modules() if isinstance(m, Q8Projection) and m.fused_prefill_dequant]
-                if args.compare_prefill == "grouped" and not all(m.grouped_prefill for m in paired_modules):
+                if args.compare_prefill in ("grouped", "gdn") and not all(m.grouped_prefill for m in paired_modules):
                     raise RuntimeError("grouped Prefill requires pinned rocBLAS")
+                from mini_pd_engine.qwen4_gdn_prefill import PairedPrefillScanGraph
+
+                gdn_modules = [
+                    m for m in model.model.modules() if isinstance(m, SingleTokenGatedDeltaNet) and m.fused_prefill
+                ]
+                candidate_scan = gdn_modules[0].prefill_scan_graph if gdn_modules else None
+                control_scan = PairedPrefillScanGraph() if candidate_scan is not None else None
+                if args.compare_prefill == "gdn" and (candidate_scan is None or not candidate_scan.optimize):
+                    raise RuntimeError("GDN comparison requires paired-updates-graph on gfx1151 with pinned rocBLAS")
                 if not paired_modules:
                     raise RuntimeError("paired Prefill requires gfx1151 with packed GPU experts")
 
             def request(enabled: bool) -> dict[str, object]:
                 if args.compare_prefill:
+                    use_gdn = args.compare_prefill == "gdn" and enabled
+                    for gdn_layer in gdn_modules:
+                        gdn_layer.prefill_scan_graph = candidate_scan if use_gdn else control_scan
                     for expert in paired_modules:
-                        expert.grouped_prefill = args.compare_prefill == "grouped" and enabled
+                        expert.grouped_prefill = args.compare_prefill == "gdn" or (
+                            args.compare_prefill == "grouped" and enabled
+                        )
                     for module in qsa_modules:
                         module.optimize_prefill = (
-                            args.compare_prefill in ("split", "grouped") or (args.compare_prefill == "qsa" and enabled)
+                            args.compare_prefill in ("split", "grouped", "gdn") or (args.compare_prefill == "qsa" and enabled)
                         )
-                        vector = args.compare_prefill == "grouped" or (args.compare_prefill == "split" and enabled)
+                        vector = args.compare_prefill in ("grouped", "gdn") or (args.compare_prefill == "split" and enabled)
                         module.prefill_split_channels = 64 if vector else 32
                 if args.compare_prefill == "experts":
                     for expert in paired_modules:
@@ -553,6 +580,7 @@ def main() -> None:
                     if args.compare_prefill:
                         trial["optimized_qsa_prefill"] = bool(qsa_modules and qsa_modules[0].optimize_prefill)
                         trial["qsa_split_channels"] = qsa_modules[0].prefill_split_channels if qsa_modules else None
+                        trial["optimized_gdn_prefill"] = args.compare_prefill == "gdn" and enabled
                         trial["grouped_prefill"] = paired_modules[0].grouped_prefill
                         trial["pair_experts"] = args.compare_prefill != "experts" or enabled
                         trial["fused_q8_prefill_dequant"] = trial["pair_experts"] and args.fused_q8_prefill_dequant
