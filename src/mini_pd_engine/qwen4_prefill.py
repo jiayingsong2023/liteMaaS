@@ -61,9 +61,110 @@ def _combine_prefill(Values, Scores, Rows, Output, WIDTH: tl.constexpr, TILE: tl
     tl.store(Output + token * WIDTH + col, total)
 
 
+# On gfx1151 the pinned rocBLAS gate/up reduction can change at 384 rows.
+# Keep its original GEMM shape for those experts.
+_GROUPED_LIMIT = 383
+
+
+@triton.jit(do_not_specialize=["layer_base"])
+def _grouped_projection(
+    X, Packed, Factors, Words, Experts, Ends, Order, Compact, Output, layer_base,
+    K: tl.constexpr, N: tl.constexpr, DOWN: tl.constexpr,
+    ROWS: tl.constexpr, COLS: tl.constexpr, STEP: tl.constexpr,
+):
+    # Grid [output tile][expert in this bucket][route tile].
+    # Slab [expert][8192 gate/up blocks | 4096 down blocks], 144 bytes per block.
+    #             [d, dmin | 3 metadata words | 4 x 32 low/high code pairs]
+    # Gate/up [expert-ID rows] -> [compact rows] -> SiLU -> down [expert-ID rows].
+    expert = tl.program_id(1)
+    index = tl.load(Order + expert)
+    end = tl.load(Ends + index).to(tl.int32)
+    start = tl.load(Ends + index - 1, index > 0, 0).to(tl.int32)
+    first = tl.program_id(2) * ROWS
+    if first >= end - start:
+        return
+    row = first + tl.arange(0, ROWS)
+    ordered = start + row
+    compact = tl.load(Compact + expert).to(tl.int32) + row
+    col = tl.program_id(0) * COLS + tl.arange(0, COLS)
+    slot = tl.load(Experts + index).to(tl.int64) + layer_base
+    block = slot * 12288 + col * (K // 256)
+    if DOWN:
+        block += 8192
+        src, dst = compact, ordered
+    else:
+        src, dst = ordered, compact
+    acc = tl.full((ROWS, COLS), 0.0, tl.float32)
+    for offset in tl.range(0, K, STEP, loop_unroll_factor=1):
+        k = tl.arange(0, STEP)
+        x = tl.load(X + src[:, None] * K + offset + k[None, :], ordered[:, None] < end, 0)
+        pos = block + offset // 256
+        d = tl.load(Factors + pos * 72).to(tl.float32)
+        dmin = tl.load(Factors + pos * 72 + 1).to(tl.float32)
+        scales = tl.load(Words + pos * 36 + 1).to(tl.uint32)
+        minima = tl.load(Words + pos * 36 + 2).to(tl.uint32)
+        extra = tl.load(Words + pos * 36 + 3).to(tl.uint32)
+        group = ((k + offset) % 256) // 32
+        shift = (group % 4) * 8
+        s = (scales[:, None] >> shift[None, :]) & 255
+        m = (minima[:, None] >> shift[None, :]) & 255
+        z = (extra[:, None] >> shift[None, :]) & 255
+        scale = tl.where(group[None, :] < 4, s & 63, ((s >> 6) << 4) | (z & 15))
+        minimum = tl.where(group[None, :] < 4, m & 63, ((m >> 6) << 4) | (z >> 4))
+        raw = tl.load(Packed + pos[:, None] * 144 + 16 + group[None, :] // 2 * 32 + k[None, :] % 32)
+        code = (raw.to(tl.int32) >> (group[None, :] % 2 * 4)) & 15
+        # Round at the same boundary as the dense BF16 reference, then accumulate in K order.
+        weight = ((d[:, None] * scale) * code - dmin[:, None] * minimum).to(tl.bfloat16)
+        acc = tl.dot(x, tl.trans(weight), acc)
+    tl.store(Output + dst[:, None] * N + col[None, :], acc, ordered[:, None] < end)
+
+
+def _project_group(
+    x: torch.Tensor, output: torch.Tensor, slab: torch.Tensor, experts: torch.Tensor, ends: torch.Tensor,
+    order: torch.Tensor, compact: torch.Tensor, layer_base: int, limit: int, *, down: bool, low_registers: bool = False,
+) -> None:
+    rows = 32 if low_registers or limit <= 32 else 64
+    step = 32 if low_registers else 64
+    warps = 2 if rows == 32 and not low_registers else 4
+    grid = (output.shape[1] // rows, order.numel(), triton.cdiv(limit, rows))
+    _grouped_projection[grid](
+        x, slab, slab.view(torch.float16), slab.view(torch.int32), experts, ends, order, compact, output,
+        layer_base, x.shape[1], output.shape[1], down, rows, rows, step,
+        num_warps=warps, num_stages=1, enable_fp_fusion=False,
+    )
+
+
+def _project_small_experts(
+    ordered: torch.Tensor, slab: torch.Tensor, experts: torch.Tensor, counts: torch.Tensor,
+    sizes: list[int], layer_base: int,
+) -> torch.Tensor:
+    """Run compact projections in two size buckets. Return the remaining experts in ID order."""
+    small = sum(n <= _GROUPED_LIMIT for n in sizes)
+    if not small:
+        return experts
+    tiny = sum(n <= 32 for n in sizes)
+    buckets = (counts > 32).int() + (counts > _GROUPED_LIMIT).int()
+    order = buckets.argsort(stable=True)
+    ends = counts.cumsum(0)
+    selected = counts.index_select(0, order[:small])
+    offsets = selected.cumsum(0) - selected
+    gate_up = ordered.new_empty((sum(n for n in sizes if n <= _GROUPED_LIMIT), 1024))
+    groups = [(order[a:b], offsets[a:b], limit)
+              for a, b, limit in ((0, tiny, 32), (tiny, small, _GROUPED_LIMIT)) if a < b]
+    for ids, compact, limit in groups:
+        _project_group(ordered, gate_up, slab, experts, ends, ids, compact, layer_base, limit, down=False)
+    gate, up = gate_up.chunk(2, dim=-1)
+    activated = F.silu(gate) * up
+    # All input reads are complete. Each down tile owns disjoint rows and columns.
+    for ids, compact, limit in groups:
+        _project_group(activated, ordered, slab, experts, ends, ids, compact, layer_base, limit, down=True)
+    return experts.index_select(0, order[small:])
+
+
 def _paired_experts(
     ordered: torch.Tensor, positions: torch.Tensor, scores: torch.Tensor,
     slab: torch.Tensor, experts: torch.Tensor, counts: list[int], layer_base: int, intermediate: int,
+    grouped_counts: torch.Tensor | None = None,
 ) -> torch.Tensor:
     """Consume two unpacked experts at a time and recycle the private input rows."""
     width = ordered.shape[1]
@@ -72,29 +173,34 @@ def _paired_experts(
     inverse = torch.empty_like(positions)
     inverse.scatter_(0, positions, torch.arange(positions.numel(), device=positions.device))
     rows = inverse.view(-1, 8).sort(dim=1).values
-    capacity = max(sum(counts[i:i + 2]) for i in range(0, len(counts), 2))
-    scratch = ordered.new_empty((capacity, 2 * intermediate))
+    regions = []
     offset = 0
-    for first in range(0, len(counts), 2):
+    for count in counts:
+        if grouped_counts is None or count > _GROUPED_LIMIT:
+            regions.append((offset, count))
+        offset += count
+    if grouped_counts is not None:
+        experts = _project_small_experts(ordered, slab, experts, grouped_counts, counts, layer_base)
+    if regions:
+        capacity = max(sum(n for _, n in regions[i:i + 2]) for i in range(0, len(regions), 2))
+        scratch = ordered.new_empty((capacity, 2 * intermediate))
+    for first in range(0, len(regions), 2):
         batch = unpack_experts(slab, experts[first:first + 2], layer_base)
         gate_up = batch[:, :2 * intermediate * width].unflatten(1, (2 * intermediate, width))
         down = batch[:, 2 * intermediate * width:].unflatten(1, (width, intermediate))
-        # Keep each original GEMM shape. Padding a pair to a common length can
-        # select a different rocBLAS reduction, even for the same valid rows.
-        start = offset
-        pair = counts[first:first + 2]
-        for local, count in enumerate(pair):
+        # Keep each original rocBLAS shape even when neighboring experts used the grouped kernel.
+        pair = regions[first:first + 2]
+        offset = 0
+        for local, (start, count) in enumerate(pair):
             stop = offset + count
-            torch.mm(ordered[offset:stop], gate_up[local].T, out=scratch[offset - start:stop - start])
+            torch.mm(ordered[start:start + count], gate_up[local].T, out=scratch[offset:stop])
             offset = stop
-        gate, up = scratch[:offset - start].chunk(2, dim=-1)
+        gate, up = scratch[:offset].chunk(2, dim=-1)
         activated = F.silu(gate) * up
-        # Both gate/up products have consumed these rows. Later pairs use
-        # disjoint ranges, so the down projections can overwrite the inputs.
-        offset = start
-        for local, count in enumerate(pair):
+        offset = 0
+        for local, (start, count) in enumerate(pair):
             stop = offset + count
-            torch.mm(activated[offset - start:stop - start], down[local].T, out=ordered[offset:stop])
+            torch.mm(activated[offset:stop], down[local].T, out=ordered[start:start + count])
             offset = stop
     output = ordered.new_empty((rows.shape[0], width))
     _combine_prefill[(width // 256, rows.shape[0])](
@@ -106,6 +212,7 @@ def _paired_experts(
 def packed_expert_prefill(
     hidden: torch.Tensor, topk: torch.Tensor, scores: torch.Tensor,
     slab: torch.Tensor, layer_base: int, intermediate: int, *, pair_experts: bool = False,
+    grouped: bool = False,
 ) -> torch.Tensor:
     """Group routes once and preserve each token's expert-ID accumulation order."""
     width = hidden.shape[1]
@@ -118,8 +225,12 @@ def packed_expert_prefill(
     ordered_scores = scores.flatten().index_select(0, positions)
     if (pair_experts and 1 < hidden.shape[0] <= 2048 and routes == 8 and width % 256 == 0
             and hidden.dtype == scores.dtype == torch.bfloat16 and not hidden.requires_grad and not scores.requires_grad):
+        direct = (grouped and width == 2048 and intermediate == 512 and slab.dtype == torch.uint8
+                  and slab.ndim == 2 and slab.shape[1] == 12288 * 144 and slab.is_contiguous()
+                  and slab.storage_offset() % 4 == 0)
         return _paired_experts(
             ordered_hidden, positions, ordered_scores, slab, experts, host_counts, layer_base, intermediate,
+            counts if direct else None,
         )
     output = torch.zeros_like(hidden)
     offset = 0

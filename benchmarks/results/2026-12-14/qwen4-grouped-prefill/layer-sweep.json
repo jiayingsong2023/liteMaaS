@@ -1,0 +1,306 @@
+{
+  "seed": 113,
+  "device": "Radeon 8060S Graphics",
+  "torch": "2.9.1+rocm7.1.0.git351ff442",
+  "chunk": 2048,
+  "prompt_tokens": 32253,
+  "samples_per_median": 5,
+  "rows": [
+    {
+      "chunk": 0,
+      "layer": 0,
+      "output_hash": "34695ad2cf20fb19449132a19300bc24aa488d334415f3c6bd6c6218b3ec35a9",
+      "baseline_ms": [
+        31.501,
+        33.764,
+        33.433
+      ],
+      "grouped_ms": [
+        12.76,
+        14.351,
+        14.017
+      ]
+    },
+    {
+      "chunk": 0,
+      "layer": 1,
+      "output_hash": "860265a7bb4ef32bec2dc4ace6248753a06ed9fb20b584867fcee0eef1fc0aed",
+      "baseline_ms": [
+        32.127,
+        32.911,
+        32.191
+      ],
+      "grouped_ms": [
+        13.025,
+        13.119,
+        12.586
+      ]
+    },
+    {
+      "chunk": 0,
+      "layer": 2,
+      "output_hash": "808de5ae1b983b7512acc90ffad7da9e30bacb45a5abbd2d3079b2193bd68873",
+      "baseline_ms": [
+        30.751,
+        30.499,
+        29.115
+      ],
+      "grouped_ms": [
+        12.589,
+        12.765,
+        12.157
+      ]
+    },
+    {
+      "chunk": 0,
+      "layer": 5,
+      "output_hash": "446eeaee56698309d571428b62cd250c16360a4918dd27bf4b2a95562a80fa00",
+      "baseline_ms": [
+        30.648,
+        29.794,
+        30.248
+      ],
+      "grouped_ms": [
+        12.389,
+        12.669,
+        12.763
+      ]
+    },
+    {
+      "chunk": 0,
+      "layer": 10,
+      "output_hash": "f5444d411972ded982216eca0dd98c031569cfa4c0f615e970626708d37e384a",
+      "baseline_ms": [
+        27.623,
+        27.268,
+        27.353
+      ],
+      "grouped_ms": [
+        11.91,
+        12.038,
+        11.88
+      ]
+    },
+    {
+      "chunk": 0,
+      "layer": 17,
+      "output_hash": "9744c8994ec4c20e2d5b55429b6c45564cf186496d1572afcbe8ff05d40c4865",
+      "baseline_ms": [
+        14.539,
+        14.559,
+        14.561
+      ],
+      "grouped_ms": [
+        9.867,
+        9.967,
+        9.893
+      ]
+    },
+    {
+      "chunk": 0,
+      "layer": 24,
+      "output_hash": "a3a71495fe9f3c90945626e877b7cfd1a7aca126671b7a85599eea1776cd0f54",
+      "baseline_ms": [
+        19.007,
+        18.835,
+        19.083
+      ],
+      "grouped_ms": [
+        10.618,
+        10.764,
+        10.317
+      ]
+    },
+    {
+      "chunk": 0,
+      "layer": 31,
+      "output_hash": "3f4ed4a1760b355f976a84c9ebced5bf0aea212689d2b48bdd5e18ac88b914c6",
+      "baseline_ms": [
+        25.685,
+        25.621,
+        25.576
+      ],
+      "grouped_ms": [
+        11.68,
+        11.943,
+        11.669
+      ]
+    },
+    {
+      "chunk": 0,
+      "layer": 39,
+      "output_hash": "69beea5bdd1d20fdbee16ea7520e5931cdb61bba7026dfa4b78231e78bd67e76",
+      "baseline_ms": [
+        23.99,
+        24.286,
+        24.268
+      ],
+      "grouped_ms": [
+        11.121,
+        11.527,
+        11.586
+      ]
+    },
+    {
+      "chunk": 15,
+      "layer": 0,
+      "output_hash": "b5152be96cd157a3c85075e84e45946fa8450a2bf4a070fef0720c6730a4b3af",
+      "baseline_ms": [
+        32.3,
+        31.742,
+        31.549
+      ],
+      "grouped_ms": [
+        11.074,
+        11.671,
+        10.348
+      ]
+    },
+    {
+      "chunk": 15,
+      "layer": 1,
+      "output_hash": "26fd540f97276a838660aaf2c128ddb997a5c1161b9fedfb00c6bf8c2dfc53f3",
+      "baseline_ms": [
+        29.364,
+        29.681,
+        29.722
+      ],
+      "grouped_ms": [
+        10.104,
+        10.664,
+        10.338
+      ]
+    },
+    {
+      "chunk": 15,
+      "layer": 2,
+      "output_hash": "128bf83d8547e3e384362ec9774c0466d759162e9b92dff3dae205880299cd73",
+      "baseline_ms": [
+        27.004,
+        26.699,
+        26.569
+      ],
+      "grouped_ms": [
+        9.76,
+        10.099,
+        10.001
+      ]
+    },
+    {
+      "chunk": 15,
+      "layer": 5,
+      "output_hash": "9c2990737c39bf9e59e5211900d0a612b58bad9ac11236e281c69a9317a6858d",
+      "baseline_ms": [
+        25.752,
+        26.666,
+        26.437
+      ],
+      "grouped_ms": [
+        9.521,
+        10.061,
+        9.534
+      ]
+    },
+    {
+      "chunk": 15,
+      "layer": 10,
+      "output_hash": "91a47a22af631c0b8dd17f46961be7013c02d852f12da153ef2ffff68e8bacc4",
+      "baseline_ms": [
+        21.257,
+        21.029,
+        21.379
+      ],
+      "grouped_ms": [
+        8.974,
+        9.073,
+        9.234
+      ]
+    },
+    {
+      "chunk": 15,
+      "layer": 17,
+      "output_hash": "55367f432cf6514a4af88b98971116d4aabbfa222846ee2b64e44f39bf613724",
+      "baseline_ms": [
+        9.444,
+        9.771,
+        9.511
+      ],
+      "grouped_ms": [
+        7.399,
+        7.526,
+        7.525
+      ]
+    },
+    {
+      "chunk": 15,
+      "layer": 24,
+      "output_hash": "ca299b2dc516f9aaf05cd82e611b86efaf7b40176ce9ba0ba4734553fbe625ba",
+      "baseline_ms": [
+        10.857,
+        10.731,
+        10.787
+      ],
+      "grouped_ms": [
+        7.765,
+        7.707,
+        7.62
+      ]
+    },
+    {
+      "chunk": 15,
+      "layer": 31,
+      "output_hash": "e9991e02e7a2319dc46bc13608363c14c483df8b7e0614cb18d3f9cbe4e308c1",
+      "baseline_ms": [
+        19.583,
+        20.017,
+        19.709
+      ],
+      "grouped_ms": [
+        9.085,
+        9.07,
+        9.05
+      ]
+    },
+    {
+      "chunk": 15,
+      "layer": 39,
+      "output_hash": "c6fdc23d0d783ad62dfd0d592ca32ebd41b5f86b4dce7a57d20c9f349f088028",
+      "baseline_ms": [
+        16.321,
+        16.441,
+        16.462
+      ],
+      "grouped_ms": [
+        8.211,
+        8.42,
+        8.889
+      ]
+    }
+  ],
+  "kernels": [
+    {
+      "vgpr": 145,
+      "spills": 0
+    },
+    {
+      "vgpr": 171,
+      "spills": 0
+    },
+    {
+      "vgpr": 145,
+      "spills": 0
+    },
+    {
+      "vgpr": 171,
+      "spills": 0
+    },
+    {
+      "vgpr": 171,
+      "spills": 0
+    },
+    {
+      "vgpr": 171,
+      "spills": 0
+    }
+  ]
+}

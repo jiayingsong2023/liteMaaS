@@ -1165,6 +1165,57 @@ For the shorter check, use `--prompt-tokens 3583 --context-tokens 4096 --rounds 
 
 [KV split timings, stage profiles, layer sweep and correctness hashes](../benchmarks/results/2026-12-13/qwen4-kv-split/)
 
+### Grouped Q4_K expert projections during Prefill
+
+The Radeon 8060S runner groups the two MoE projections for experts with up to 383 routes in a chunk. Each Triton workgroup reads Q4_K codes and scaling metadata directly from the resident slab, rounds each decoded weight to BF16 and accumulates its matrix product in FP32 in increasing K order. This avoids materializing a 6 MiB BF16 weight matrix for every small expert. The packed model and persistent KV layout are unchanged.
+
+**Dispatch and arithmetic.** This path runs under `--packed-expert-prefill` with GPU-resident experts on gfx1151 and the pinned rocBLAS policy. It requires 2–2,048 BF16 tokens, eight routes per token, width 2,048 and intermediate size 512. The previous implementation handles other layouts. In an isolated projection test, gate/up first diverged from the pinned rocBLAS result at 384 rows. Experts with 384 or more rows keep their original paired materialization and individual unpadded rocBLAS matrix products.
+
+Within a layer, stable sorting by expert ID determines each token's accumulation order. A second small permutation groups expert IDs by route count. Experts with 1–32 routes use 32-row tiles and those with 33–383 use 64-row tiles. Gate/up writes only the selected rows to a compact buffer. The existing BF16 SiLU and multiplication run before down writes back to the private, expert-ordered input rows. The merge retains the same BF16 roundings after every weighting and addition.
+
+**Route distribution.** In the 32,253-token input, the first two groups covered 77,134 of 83,608 active expert instances across 40 layers and 16 chunks. They accounted for 92.26% of expert instances but only 31.09% of the 10,320,960 routed rows. An expert instance here means one expert receiving at least one row in one layer and chunk. These percentages depend on the input. The large experts still processed most of the rows.
+
+**End-to-end timing.** The Qwen4-35B-A3B Q4_K_M runner used a single Radeon 8060S with seed 113, 2,048-token chunks, batch one and 512 greedy output tokens. Each arm completed one audited warmup, then alternating requests with fresh caches. No draft tokens or replayed histories were used.
+
+| Prompt / output | Pairs | First token, control / new | Median paired reduction | Whole request, control / new | Decode tok/s, control / new |
+|---|---:|---:|---:|---:|---:|
+| 32,253 / 512 | 3 | 50.07 / 42.43 s | 14.83% | 65.47 / 57.82 s | 33.19 / 33.19 |
+| 3,583 / 512 | 1 | 5.61 / 4.61 s | 17.70% | 20.50 / 19.56 s | 34.32 / 34.18 |
+
+At 32K, first-token latency fell by 14.73%, 15.44% and 14.83% in the three pairs. The difference between the two arm medians was 7.64 s (15.26%). The three candidate times were 42.425, 42.433 and 42.649 s. Median Decode P95 was 31.26 ms before and 31.28 ms after. The single 4K pair serves as a regression check.
+
+**Stage measurements.** Separate 32K stream profiles used a 3,581-token warmup. The following intervals are nested and can include gaps while the host submits work. Use the uninstrumented pairs above for end-to-end latency.
+
+| Stage | Paired control | Grouped |
+|---|---:|---:|
+| Entire MoE layer set | 17.21 s | 9.24 s |
+| Routed expert computation | 16.16 s | 8.15 s |
+| Separate BF16 weight materialization | 3.60 s | 1.01 s |
+| Shared expert | 0.44 s | 0.44 s |
+
+The MoE interval fell by 46.34%. Direct grouped projections, including in-kernel dequantization, took 2.44 s inside the 2.74 s small-expert interval. The 1.01 s materialization figure covers only experts left on the paired path. GDN accounted for 16.85 s in the candidate profile. In a separate sweep of nine layers from each of the first and last chunks, the median per-sample routed-expert reduction was 56.89%. Each arm used three five-sample GPU-event medians per layer and chunk.
+
+The default grouped kernels used 145 and 171 VGPRs per thread with zero spills. Both exceed the 64-register target. The internal `_project_group(..., low_registers=True)` variant uses 32×32 tiles with 32-channel steps and measured 62 VGPRs with zero spills. Tests check both projections at the bucket boundaries for this alternative. The end-to-end results use the default kernels.
+
+**Bitwise checks.** All 640 layer/chunk outputs matched the paired implementation on the same routed inputs. A separate test compares gate/up and down independently with PyTorch after GGUF decoding at every row count from 1 through 383. It also covers interleaved expert IDs, the 383/384 transition, empty inputs and 2,048-token chunks in a process configured before its first GPU BLAS call.
+
+The two audited arms matched one another and the [previous native audits](../benchmarks/results/2026-12-13/qwen4-kv-split/) in both contexts. Each audit covers the first-token logits, 132 cache tensors, 160 ordered Prefill QSA selections at 32K or 20 at 4K, all 511 subsequent full-vocabulary logit rows, 5,110 ordered Decode QSA selections, phase counters and 512 token IDs. All eight timed requests matched the corresponding tokens and counters. This verifies parity on these synthetic inputs. Performance and routing distributions on natural-language workloads remain unmeasured here.
+
+The locked suite passed 288 tests with five skips. All 126 Qwen4 tests passed with the Transformers overlay. Both suites reported the PyTorch warnings for experimental AMD attention backends.
+
+**Reproduction.** Use the [native flags and Transformers overlay](#qwen4-gdn-q8-decode-profiling-and-weight-reads). Both arms keep the previous QSA indexer, 64-channel KV split, Q8 Prefill dequantization, GDN and Decode settings. The older Prefill comparisons disable grouped expert projections in both arms.
+
+```bash
+PYTHONPATH="$QWEN4_OVERLAY" uv run --locked --offline python benchmarks/run_qwen4_decode.py "${native_flags[@]}" \
+  --tune-expert-rows --fuse-gdn-output-norm --sparse-qsa-graph --indexed-qsa-prefill \
+  --prompt-tokens 32253 --context-tokens 32768 --prompt-seed 113 --rounds 3 \
+  --compare-prefill grouped --fused-q8-prefill-dequant --output /tmp/qwen4-grouped-32768.json
+```
+
+For the shorter regression, set `--prompt-tokens 3583 --context-tokens 4096 --rounds 1`. The separate `benchmarks/profile_qwen4_prefill.py` profiler records grouped projection and unpacking intervals for its repeated prompt. Use `--paired-experts` there for the control.
+
+[Grouped projection timings, route counts, profiles and audit hashes](../benchmarks/results/2026-12-14/qwen4-grouped-prefill/)
+
 ### Qwen4 greedy suffix verification on gfx1151
 
 The batch-one 32K Decode target was **40 tok/s** on the Radeon 8060S, starting from sparse graphs at commit `9e4e02c`. The throughput improvement depends on repeated output. The fixed benchmark cycles through just four IDs. A second 32K prompt produced 220 distinct output IDs.

@@ -229,8 +229,8 @@ def main() -> None:
     parser.add_argument("--compare-scalar-kernels", nargs="?", choices=("wave", "state", "traffic", "all"), const="all",
                         help="Compare wave Q8/MoE, GDN/QSA state, attention output and residual fusion, or all three")
     parser.add_argument("--compare-verify-tokens", type=int, choices=(4,))
-    parser.add_argument("--compare-prefill", nargs="?", const="experts", choices=("experts", "qsa", "split"),
-                        help="Compare experts, QSA indexing/merge, or KV splits with fresh Prefill and bitwise audits")
+    parser.add_argument("--compare-prefill", nargs="?", const="experts", choices=("experts", "qsa", "split", "grouped"),
+                        help="Compare expert pairs, QSA indexing, KV splits or grouped Q4_K with bitwise audits")
     parser.add_argument("--reuse-prefill", action="store_true", help="Clone one Prefill cache per Decode trial. TTFT is invalid.")
     parser.add_argument("--short-qsa-graph", action="store_true")
     parser.add_argument("--fused-gdn-conv", action="store_true")
@@ -458,16 +458,21 @@ def main() -> None:
                     raise RuntimeError("no indexed QSA Prefill modules")
                 paired_modules = [m for m in model.model.modules() if isinstance(m, DiskExperts) and m.pair_experts]
                 dequant_modules = [m for m in model.model.modules() if isinstance(m, Q8Projection) and m.fused_prefill_dequant]
+                if args.compare_prefill == "grouped" and not all(m.grouped_prefill for m in paired_modules):
+                    raise RuntimeError("grouped Prefill requires pinned rocBLAS")
                 if not paired_modules:
                     raise RuntimeError("paired Prefill requires gfx1151 with packed GPU experts")
 
             def request(enabled: bool) -> dict[str, object]:
                 if args.compare_prefill:
+                    for expert in paired_modules:
+                        expert.grouped_prefill = args.compare_prefill == "grouped" and enabled
                     for module in qsa_modules:
                         module.optimize_prefill = (
-                            args.compare_prefill == "split" or (args.compare_prefill == "qsa" and enabled)
+                            args.compare_prefill in ("split", "grouped") or (args.compare_prefill == "qsa" and enabled)
                         )
-                        module.prefill_split_channels = 64 if args.compare_prefill == "split" and enabled else 32
+                        vector = args.compare_prefill == "grouped" or (args.compare_prefill == "split" and enabled)
+                        module.prefill_split_channels = 64 if vector else 32
                 if args.compare_prefill == "experts":
                     for expert in paired_modules:
                         expert.pair_experts = enabled
@@ -548,6 +553,7 @@ def main() -> None:
                     if args.compare_prefill:
                         trial["optimized_qsa_prefill"] = bool(qsa_modules and qsa_modules[0].optimize_prefill)
                         trial["qsa_split_channels"] = qsa_modules[0].prefill_split_channels if qsa_modules else None
+                        trial["grouped_prefill"] = paired_modules[0].grouped_prefill
                         trial["pair_experts"] = args.compare_prefill != "experts" or enabled
                         trial["fused_q8_prefill_dequant"] = trial["pair_experts"] and args.fused_q8_prefill_dequant
                         if any(trial[key] != prefill_audits[0][key] for key in ("output_ids", "phases")):

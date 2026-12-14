@@ -15,7 +15,7 @@ from transformers.models.qwen4_moe import modeling_qwen4_moe as hf
 
 from mini_pd_engine import qwen4_gdn_prefill as gdn, qwen4_prefill as moe, qwen4_qsa as qsa
 from mini_pd_engine.gguf import open_qwen4_gguf
-from mini_pd_engine.qwen4 import configure_qwen4_blas, generate, load_reference
+from mini_pd_engine.qwen4 import DiskExperts, configure_qwen4_blas, generate, load_reference
 from run_qwen4_comparison import PROMPTS
 from run_qwen4_gdn_prefill_ab import CHUNK_TOKENS, OUTPUT_TOKENS
 
@@ -28,6 +28,7 @@ def main() -> None:
     mode.add_argument("--qsa-control", action="store_true", help="Use broadcast scoring and head-first merge")
     mode.add_argument("--qsa-split-channels", type=int, choices=(16, 32, 64), default=64,
                       help="Use the low-register, original, or vectorized split with the optimized indexer")
+    parser.add_argument("--paired-experts", action="store_true", help="Materialize every expert pair before projection")
     parser.add_argument("--output", type=Path, required=True)
     args = parser.parse_args()
     if not torch.version.hip or not torch.cuda.is_available():
@@ -72,6 +73,8 @@ def main() -> None:
             if isinstance(module, qsa.SingleTokenQSA):
                 module.optimize_prefill = not args.qsa_control
                 module.prefill_split_channels = split_channels
+            if isinstance(module, DiskExperts) and args.paired_experts:
+                module.grouped_prefill = False
 
         def request() -> dict[str, object]:
             return generate(
@@ -109,6 +112,8 @@ def main() -> None:
             wrap(gdn, "pairwise_decay_masked", "gdn_pairwise_mask")
             wrap(torch.linalg, "solve_triangular", "gdn_triangular")
             wrap(moe, "unpack_experts", "expert_unpack")
+            wrap(moe, "_project_group", "grouped_projection")
+            wrap(moe, "_project_small_experts", "small_experts")
             wrap(qsa, "indexed_prefill_attention", "qsa_kv_attention")
             wrap(qsa, "prefill_indices", "qsa_indexer")
             wrap(qsa, "_prefill_index_scores", "qsa_index_scores")
@@ -143,6 +148,7 @@ def main() -> None:
         "model": args.model.name, "device": torch.cuda.get_device_name(device), "torch": str(torch.__version__),
         "blas_policy": blas_policy, "context_tokens": context, "prompt_pattern": pattern, "prompt_tokens": length,
         "optimized_qsa_prefill": not args.qsa_control, "qsa_split_channels": split_channels,
+        "grouped_prefill": not args.paired_experts,
         "prefill_chunk_tokens": CHUNK_TOKENS, "scan": "paired-updates", "indexed_qsa_prefill": True,
         "requests": {},
         "chunks": timing,

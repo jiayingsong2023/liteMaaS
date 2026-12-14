@@ -88,3 +88,68 @@ def test_prefill_audit_captures_cache_before_decode(monkeypatch: pytest.MonkeyPa
     assert audit["cache"]["0.keys"] == ("torch.bfloat16", [1], original)
     assert audit["prefill_qsa"] == {"calls": 1, "sha256": digest(indices)}
     assert qwen4.prefill_prompt is prefill
+
+
+@torch.inference_mode()
+def _check_grouped_projections(rank: int) -> None:
+    from unittest.mock import patch
+
+    device = torch.device("cuda", rank)
+    qwen4.configure_qwen4_blas(device)
+    rng = torch.Generator(device=device).manual_seed(684)
+    base = 2
+    raw = torch.randint(256, (base + 15, 12288, 144), device=device, dtype=torch.uint8, generator=rng)
+    factors = torch.rand((*raw.shape[:2], 2), generator=rng, device=device).mul_(0.001).half()
+    raw[..., :4] = factors.view(torch.uint8)
+    slab = raw.flatten(1)
+    expert = torch.tensor([4], device=device)
+    zero = torch.zeros(1, dtype=torch.long, device=device)
+    dense = decode_blocks(raw[base + 4], 12, dtype=torch.bfloat16)
+    weights = dense.split((1024 * 2048, 2048 * 512))
+    # Compare each projection before activation and accumulation can hide a difference.
+    for down, weight in enumerate(weights):
+        k, n = (512, 2048) if down else (2048, 1024)
+        x = torch.randn((383, k), dtype=torch.bfloat16, generator=rng, device=device)
+        y = x.new_empty((383, n))
+        for size in range(1, 384):
+            ends = torch.tensor([size], device=device)
+            expected = x[:size] @ weight.view(n, k).T
+            for low in (False, True) if size in (1, 32, 33, 383) else (False,):
+                y.fill_(float("nan"))
+                qwen4_prefill._project_group(
+                    x, y, slab, expert, ends, zero, zero, base, 32 if size <= 32 else 383,
+                    down=bool(down), low_registers=low,
+                )
+                assert torch.equal(y[:size].view(torch.int16), expected.view(torch.int16)), (down, size, low)
+                assert y[size:].isnan().all()
+
+    # Seven large experts interleave with eight experts crossing both size boundaries.
+    amounts = torch.tensor([1, 31, 32, 33, 383, 384, 385, 799], device=device)
+    extra = (torch.arange(8, device=device) * 2).repeat_interleave(amounts, output_size=2048)
+    common = torch.arange(1, 15, 2, device=device).expand(2048, -1)
+    ids = torch.cat((common, extra[:, None]), dim=1)
+    ids = ids.gather(1, torch.rand(ids.shape, generator=rng, device=device).argsort(dim=1))
+    hidden = torch.randn((2048, 2048), dtype=torch.bfloat16, generator=rng, device=device)
+    scores = torch.rand(ids.shape, generator=rng, device=device).softmax(-1).bfloat16()
+    original = hidden.clone()
+    for length in (0, 2, 32, 2048):
+        args = (hidden[:length], ids[:length], scores[:length], slab, base, 512)
+        expected = qwen4_prefill.packed_expert_prefill(*args, pair_experts=True)
+        with patch.object(qwen4_prefill, "unpack_experts", wraps=qwen4_prefill.unpack_experts) as unpack:
+            actual = qwen4_prefill.packed_expert_prefill(*args, pair_experts=True, grouped=True)
+        assert torch.equal(actual.view(torch.int16), expected.view(torch.int16))
+        if length == 2048:
+            assert torch.cat([call.args[1] for call in unpack.call_args_list]).tolist() == [
+                1, 3, 5, 7, 9, 10, 11, 12, 13, 14,
+            ]
+        else:
+            unpack.assert_not_called()
+    assert torch.equal(hidden, original)
+
+
+@pytest.mark.skipif(not torch.cuda.is_available() or not torch.version.hip, reason="requires ROCm")
+def test_grouped_projections_match_pinned_rocblas() -> None:
+    if torch.cuda.get_device_properties(0).gcnArchName.split(":")[0] != "gfx1151":
+        pytest.skip("requires gfx1151")
+    # The policy must be pinned before the first GPU BLAS handle is created.
+    torch.multiprocessing.spawn(_check_grouped_projections, nprocs=1)

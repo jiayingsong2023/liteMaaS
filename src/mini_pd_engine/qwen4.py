@@ -336,6 +336,7 @@ class DiskExperts(nn.Module):
         self.activation_bits = activation_bits
         self.packed_prefill = packed_prefill
         self.pair_experts = False
+        self.grouped_prefill = False
         self.tune_rows = tune_rows
 
     def forward(
@@ -363,6 +364,7 @@ class DiskExperts(nn.Module):
             return packed_expert_prefill(
                 hidden_states, top_k_index, top_k_weights, self.packed.slab,
                 self.layer * self.packed.resident_experts, self.down.shape[-1], pair_experts=self.pair_experts,
+                grouped=self.grouped_prefill,
             )
         output = torch.zeros_like(hidden_states)
         for expert in top_k_index.unique().tolist():
@@ -556,6 +558,7 @@ def load_reference(
             packed_prefill=packed_expert_prefill, tune_rows=tune_expert_rows,
         )
         module.mlp.experts.pair_experts = pair_experts
+        module.mlp.experts.grouped_prefill = pair_experts and blas_policy == "rocblas"
     name, _, _ = ple_weight.rpartition(".")
     parent, _, attr = name.rpartition(".")
     setattr(model.get_submodule(parent), attr, DiskEmbedding(weights, plan.ple_tensor.name))
