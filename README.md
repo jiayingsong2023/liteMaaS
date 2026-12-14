@@ -2,7 +2,7 @@
 
 V0.0.5 interleaves chat requests on a single device through separate local Prefill and Decode queues. The model is Qwen2.5-0.5B-Instruct at revision `7ae557604adf67be50417f59c2c2f167def9a775`. The default backend uses BF16 on ROCm. The explicit CPU mode uses FP32.
 
-[liteMaaS 实施路线图 M9–M24（中文）](docs/maas-roadmap.zh-CN.md) · [从 M9 开始](docs/maas-roadmap.zh-CN.md#m9) · [统一验收](docs/maas-roadmap.zh-CN.md#统一验收)
+[liteMaaS 实施路线图 M9–M25（中文）](docs/maas-roadmap.zh-CN.md) · [从 M9 开始](docs/maas-roadmap.zh-CN.md#m9) · [M12 并发引擎验收](docs/maas-roadmap.zh-CN.md#m12) · [统一验收](docs/maas-roadmap.zh-CN.md#统一验收)
 
 推理性能优化复盘与方法论（中文） · [Markdown](docs/inference-performance-retrospective.zh-CN.md) · [Interactive HTML](docs/inference-performance-retrospective.zh-CN.html)
 
