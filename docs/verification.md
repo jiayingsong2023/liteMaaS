@@ -1452,7 +1452,7 @@ The 32K pairs ran in AB, BA, AB order. Control TTFTs were 35.888, 36.794 and 36.
 | Residual injection after attention and MLP | 1.106 s | 0.472 s |
 | Mixing and residual injection combined | 2.501 s | 1.928 s |
 
-The three mixing totals were 1.457, 1.558 and 0.645 s. In chunk 2 the intervals outside the fused helper accounted for 813.4, 913.3 and 1.1 ms respectively. The fused helper itself took 39.7, 39.9 and 39.9 ms in that chunk and 0.630, 0.630 and 0.629 s over the full prompt. HIP event intervals may include scheduling gaps. The source of the two long intervals remains unresolved. All samples are retained, so these profiles do not establish a reduction in the full mixing stage alone. The separate clean Prefill passes took 34.409, 34.280 and 35.603 s. Use the alternating request measurements above for TTFT.
+The three mixing totals were 1.457, 1.558 and 0.645 s. In chunk 2 the intervals outside the fused helper accounted for 813.4, 913.3 and 1.1 ms respectively. The fused helper itself took 39.7, 39.9 and 39.9 ms in that chunk and 0.630, 0.630 and 0.629 s over the full prompt. HIP event intervals may include scheduling gaps. A [follow-up diagnosis](#diagnosing-the-second-prefill-chunk-wait-on-gfx1151) reproduced the delay during profiler allocation. All samples are retained, so these profiles do not establish a reduction in the full mixing stage alone. The separate clean Prefill passes took 34.409, 34.280 and 35.603 s. Use the alternating request measurements above for TTFT.
 
 **Isolated kernels.** For 2,048 synthetic tokens the median mixing time fell from 0.944 to 0.363 ms and injection from 0.772 to 0.347 ms. The probe used five warmups and 20 HIP event intervals per implementation. The 512- and 1,024-channel mixing prototypes used 87 and 92 VGPRs per thread, exceeding the 64-register budget. The selected mixing and injection kernels used 28 and 15 VGPRs respectively, with zero spills.
 
@@ -1478,6 +1478,45 @@ PYTHONPATH="$QWEN4_OVERLAY" uv run --locked --offline python benchmarks/run_qwen
 Repeat the last command with `--rounds 2` and a separate output file for the second pair of traces.
 
 [Token timestamps, audits, stage profiles and isolated probes](../benchmarks/results/2026-12-14/qwen4-hc-flow/)
+
+### Diagnosing the second Prefill chunk wait on gfx1151
+
+**Cause.** The 32K profiler allocated Python timing markers while the host submitted GPU work. This triggered a generation-2 CPython garbage collection on the main thread. The collector scanned pages that the OS had swapped out. While the host waited for pages to return, the GPU could drain its queue. The profiler attributed the remaining gap to the preceding stream interval. Moving Python marker allocation to setup moved the collection with it.
+
+The [earlier HC traces](#hyper-connection-prefill-branch-mixing-and-residual-injection-on-gfx1151) recorded 813.4 and 913.3 ms in the second chunk outside the mixing helper. They have no host timestamps. Across [five archived profiles](../benchmarks/results/2026-12-14/qwen4-prefill-gap/history.json), the first traced pass had one stage 660–912 ms above its median across chunks. The affected stage varied among HC mixing, HC normalization, QSA masking and a shared expert in chunks 2–4. None of the four subsequent traced passes exceeded its stage median by more than 152 ms. The new measurements explain this pattern. The old files alone cannot identify the exact pause in each historical run.
+
+**Direct observation.** With host clocks around the original profiler at `75da1f8`, the gap moved to chunk 3 during QSA expansion. After 3,737 events, submitting the next marker took 936.44 ms. A full GC occupied 935.91 ms, including 247.29 ms of thread CPU time, 14,484 major faults and 15,319 voluntary context switches. The adjacent stream interval was 914.32 ms. Around the pause, 50 ms samples showed process `VmSwap` falling from 610,716 to 478,236 KiB as anonymous RSS rose. The [host sample excerpt](../benchmarks/results/2026-12-14/qwen4-prefill-gap/original-host.json) includes column names for the [original event gaps](../benchmarks/results/2026-12-14/qwen4-prefill-gap/original.json).
+
+**Controlled check.** Two fresh processes used the same 32,253 prompt IDs, seed 113, 2,048-token chunks, Radeon 8060S and Qwen4-35B-A3B Q4_K_M. Each ran an audited warmup, a clean Prefill and an instrumented Prefill. Both recorded 27,448 events with identical stage counts. Only the Python allocation policy changed. HIP events still initialize on first record. No collection was forced or disabled.
+
+| Measurement | [On demand](../benchmarks/results/2026-12-14/qwen4-prefill-gap/lazy.json) | [Reserved](../benchmarks/results/2026-12-14/qwen4-prefill-gap/reserve.json) |
+|---|---:|---:|
+| Clean Prefill | 33.443 s | 33.649 s |
+| Trace setup | 9.1 ms | 844.6 ms |
+| Traced Prefill | 34.566 s | 33.791 s |
+| Trace setup plus traced Prefill | 34.575 s | 34.635 s |
+| Full GC in traced Prefill | 895.6 ms | None |
+| Full GC in setup | None | 814.3 ms |
+| Major faults during full GC | 14,719 | 14,835 |
+| Longest stream interval | 878.0 ms | 119.9 ms |
+| Chunk 2 QSA mask total | 881.2 ms | 3.4 ms |
+
+With on-demand allocation, the longest stream interval occurred in chunk 2 after 3,037 markers. The host spent 0.41 ms between marks and 896.82 ms recording the next mark. The full GC used 244.85 ms of thread CPU time and reduced process `VmSwap` by 135.15 MiB. With reservation, the collection occurred before the first mark and reduced `VmSwap` by 138.45 MiB. Neither clean pass recorded a full GC. The setup-inclusive times show that the wait moved outside the stage measurements. One pair does not establish a latency improvement.
+
+The benchmark now reserves 2,048 Python markers per chunk before the timer starts and grows the list if required. It reports setup separately, the longest individual stream interval, host time between marks, time spent issuing the next mark and full GC activity. The clean pass uses the same GC observer without per-stage markers. The added diagnostics apply only to the profiler. These runs measure Prefill and provide no new end-to-end TTFT or Decode speedup claim.
+
+**Correctness.** All three processes matched the [HC flow archive](../benchmarks/results/2026-12-14/qwen4-hc-flow/varied-32768.json) for the first logits, 132 cache tensors and 160 ordered QSA selections during warmup. Each clean and traced run rechecked the logits and cache bits outside timing.
+
+**Reproduction.** Use the [native flags](#qwen4-gdn-q8-decode-profiling-and-weight-reads) and [gdn_flags](#gdn-prefill-state-traffic-on-gfx1151). Run each arm in a fresh process. The exact trigger depends on heap state and paging pressure.
+
+```bash
+gap_flags=("${gdn_flags[@]}" --prompt-tokens 32253 --context-tokens 32768 --rounds 1
+  --profile-prefill benchmarks/results/2026-12-14/qwen4-hc-flow/varied-32768.json)
+PYTHONPATH="$QWEN4_OVERLAY" uv run --locked --offline python benchmarks/run_qwen4_decode.py \
+  "${gap_flags[@]}" --profile-lazy-events --output /tmp/prefill-lazy.json
+PYTHONPATH="$QWEN4_OVERLAY" uv run --locked --offline python benchmarks/run_qwen4_decode.py \
+  "${gap_flags[@]}" --output /tmp/prefill-reserve.json
+```
 
 ### Qwen4 greedy suffix verification on gfx1151
 

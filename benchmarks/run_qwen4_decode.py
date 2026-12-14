@@ -310,6 +310,8 @@ def main() -> None:
     parser.add_argument("--trace-decode", type=Path)
     parser.add_argument("--profile-prefill", type=Path, metavar="AUDITED_JSON",
                         help="Profile full optimized Prefill against archived logits, cache and QSA indices")
+    parser.add_argument("--profile-lazy-events", action="store_true",
+                        help="Reproduce on-demand Python marker allocation during --profile-prefill")
     parser.add_argument("--profile-gdn-prefill", action="store_true", help="Compare GDN HIP event intervals without Decode")
     parser.add_argument("--profile-projection-traffic", action="store_true",
                         help="Run only isolated attention and resident MoE sweeps with synthetic activations")
@@ -363,6 +365,8 @@ def main() -> None:
         bool(args.compare_scalar_kernels), bool(args.compare_llama_history), bool(args.compare_prefill),
     )
     comparison = any(comparisons)
+    if args.profile_lazy_events and not args.profile_prefill:
+        parser.error("--profile-lazy-events requires --profile-prefill")
     if args.profile_prefill and (
         comparison or args.profile_projection_traffic or args.profile_qsa_steps or args.profile_gdn_prefill
         or args.replay_ids or args.llama_server or not args.indexed_qsa_prefill or not args.fused_hyper_connection
@@ -457,7 +461,8 @@ def main() -> None:
                 from profile_qwen4_breakdown import profile_prefill
 
                 baseline = json.loads(args.profile_prefill.read_text())
-                result = profile_prefill(model, prompt, baseline, args.rounds, capture_prefill)
+                result = profile_prefill(model, prompt, baseline, args.rounds, capture_prefill,
+                                         lazy_events=args.profile_lazy_events)
                 result.update(prompt_seed=args.prompt_seed, blas_policy=blas_policy, model=args.model.name,
                               context_tokens=args.context_tokens, baseline=args.profile_prefill.name)
                 args.output.write_text(json.dumps(result, indent=2) + "\n")

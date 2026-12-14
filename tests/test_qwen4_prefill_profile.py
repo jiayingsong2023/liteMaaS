@@ -1,5 +1,6 @@
 """Checks for the full Prefill profiler, independent of a resident checkpoint."""
 
+import gc
 from pathlib import Path
 from types import ModuleType, SimpleNamespace
 
@@ -24,17 +25,85 @@ def test_exclusive_timeline_does_not_count_parent_twice(profile: ModuleType) -> 
             return float(end.value - self.value)
 
     trace = profile.Timeline()
-    trace.events = [
+    stamps = [
         (0, "model.other", Stamp(0)), (0, "qsa.mask", Stamp(1)), (0, "qsa.topk", Stamp(3)),
         (0, "qsa.expand", Stamp(9)), (0, "residual.attention", Stamp(10)), (0, "", Stamp(11)),
         (1, "hc.norm_cast_scale", Stamp(14)), (1, "hc.norm_fp32", Stamp(15)),
         (1, "hc.norm_cast_scale", Stamp(18)), (1, "", Stamp(20)),
     ]
+    trace.events = [profile.Marker(stamp=stamp, chunk=chunk, zone=zone) for chunk, zone, stamp in stamps]
+    trace.used = len(stamps)
     report = trace.summary([2048, 1533])
     assert report["stream_ms"] == 17
     assert report["groups_ms"] == {"model": 1, "qsa": 9, "residual": 1, "hc": 6}
     assert report["chunks_ms"][1] == {"hc.norm_cast_scale": 3, "hc.norm_fp32": 3}
     assert report["exclusive_ms"]["qsa.topk"] == 6
+    assert report["longest_interval"]["zone"] == "qsa.topk"
+    assert report["longest_interval"]["events_recorded"] == 3
+
+
+@pytest.mark.parametrize("reserve", [False, True])
+def test_trace_marker_allocation_and_host_cost(
+    profile: ModuleType, monkeypatch: pytest.MonkeyPatch, reserve: bool,
+) -> None:
+    class Stamp:
+        created = 0
+
+        def __init__(self, *, enable_timing: bool) -> None:
+            assert enable_timing
+            Stamp.created += 1
+            self.recorded = False
+
+        def record(self) -> None:
+            assert not self.recorded
+            self.recorded = True
+
+        def elapsed_time(self, end: "Stamp") -> float:
+            assert self.recorded and end.recorded
+            return 10.0
+
+    times = iter([0, 1_000_000, 3_000_000, 12_000_000])
+    monkeypatch.setattr(profile, "perf_counter_ns", lambda: next(times))
+    monkeypatch.setattr(torch.cuda, "Event", Stamp)
+    trace = profile.Timeline()
+    if reserve:
+        trace.reserve(1)
+    before = Stamp.created
+    trace.chunk = 0
+    trace.mark("hc.mix")
+    trace.mark("hc.mix_fused")
+    assert Stamp.created - before == (0 if reserve else 2)
+    report = trace.summary([2048])
+    assert report["event_count"] == 2
+    assert report["exclusive_ms"] == {"hc.mix": 10.0}
+    assert report["longest_interval"] == {
+        "chunk": 1, "zone": "hc.mix", "next_zone": "hc.mix_fused", "events_recorded": 1,
+        "stream_ms": 10.0, "host_between_marks_ms": 2.0, "host_next_mark_ms": 9.0,
+    }
+
+
+def test_full_gc_observation_is_scoped(profile: ModuleType, monkeypatch: pytest.MonkeyPatch) -> None:
+    trace = profile.Timeline()
+    trace.phase, trace.chunk, trace.zone, trace.used = "prefill", 1, "hc.mix", 2010
+    callbacks = gc.callbacks.copy()
+    state = gc.isenabled(), gc.get_threshold()
+    swaps = iter([600_000, 460_000])
+    faults = iter([3, 13003])
+    monkeypatch.setattr(profile, "_swap_kib", lambda: next(swaps))
+    monkeypatch.setattr(profile, "getrusage", lambda _: SimpleNamespace(ru_majflt=next(faults)))
+    with pytest.raises(RuntimeError, match="abort"), trace.observe_gc():
+        record = gc.callbacks[-1]
+        record("start", {"generation": 0})
+        record("stop", {"generation": 0})
+        record("start", {"generation": 2})
+        record("stop", {"generation": 2, "collected": 0})
+        raise RuntimeError("abort")
+    assert callbacks == gc.callbacks and state == (gc.isenabled(), gc.get_threshold())
+    (collection,) = trace.collections
+    assert collection["phase"] == "prefill" and collection["chunk"] == 2
+    assert collection["events_recorded"] == 2010 and collection["zone"] == "hc.mix"
+    assert collection["major_faults"] == 13000
+    assert collection["swap_before_kib"] - collection["swap_after_kib"] == 140_000
 
 
 def test_snapshot_rejects_bit_changes_and_unordered_indices(profile: ModuleType) -> None:

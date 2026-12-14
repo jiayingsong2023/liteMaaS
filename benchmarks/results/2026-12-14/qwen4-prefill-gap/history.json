@@ -1,0 +1,83 @@
+[
+  {
+    "profile": "qwen4-prefill-breakdown/varied-32768.json",
+    "trace": 1,
+    "chunk": 4,
+    "zone": "moe.shared",
+    "time_ms": 689.527680516243,
+    "median_ms": 29.14196801185608,
+    "excess_ms": 660.3857125043869
+  },
+  {
+    "profile": "qwen4-prefill-breakdown/varied-32768.json",
+    "trace": 2,
+    "chunk": 10,
+    "zone": "qsa.topk",
+    "time_ms": 166.7440277338028,
+    "median_ms": 16.970884919166565,
+    "excess_ms": 149.77314281463623
+  },
+  {
+    "profile": "qwen4-prefill-breakdown/varied-32768.json",
+    "trace": 3,
+    "chunk": 15,
+    "zone": "qsa.scores",
+    "time_ms": 125.90523052215576,
+    "median_ms": 71.50586581230164,
+    "excess_ms": 54.399364709854126
+  },
+  {
+    "profile": "qwen4-hc-rms/stages.json",
+    "trace": 1,
+    "chunk": 2,
+    "zone": "hc.norm_fused",
+    "time_ms": 894.6383377313614,
+    "median_ms": 43.460434913635254,
+    "excess_ms": 851.1779028177261
+  },
+  {
+    "profile": "qwen4-hc-rms/repeat.json",
+    "trace": 1,
+    "chunk": 3,
+    "zone": "qsa.mask",
+    "time_ms": 887.0159136354923,
+    "median_ms": 13.379118859767914,
+    "excess_ms": 873.6367947757244
+  },
+  {
+    "profile": "qwen4-hc-rms/repeat.json",
+    "trace": 2,
+    "chunk": 11,
+    "zone": "hc.up",
+    "time_ms": 177.25580355525017,
+    "median_ms": 34.448742523789406,
+    "excess_ms": 142.80706103146076
+  },
+  {
+    "profile": "qwen4-hc-flow/stages.json",
+    "trace": 1,
+    "chunk": 2,
+    "zone": "hc.mix",
+    "time_ms": 813.4156886991113,
+    "median_ms": 0.9178609987720847,
+    "excess_ms": 812.4978277003393
+  },
+  {
+    "profile": "qwen4-hc-flow/repeat.json",
+    "trace": 1,
+    "chunk": 2,
+    "zone": "hc.mix",
+    "time_ms": 913.2598659230862,
+    "median_ms": 0.9624955010367557,
+    "excess_ms": 912.2973704220494
+  },
+  {
+    "profile": "qwen4-hc-flow/repeat.json",
+    "trace": 2,
+    "chunk": 11,
+    "zone": "hc.norm_fused",
+    "time_ms": 197.71249616146088,
+    "median_ms": 45.86497777700424,
+    "excess_ms": 151.84751838445663
+  }
+]

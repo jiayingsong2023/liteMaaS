@@ -3,11 +3,15 @@
 from collections import Counter, defaultdict
 from collections.abc import Callable, Iterator
 from contextlib import ExitStack, contextmanager
+from dataclasses import dataclass, field
 from functools import wraps
+import gc
 from hashlib import sha256
 import json
+from resource import RUSAGE_THREAD, getrusage
 from statistics import median
-from time import perf_counter_ns
+from threading import current_thread
+from time import perf_counter_ns, thread_time_ns
 from typing import Any
 from unittest.mock import patch
 
@@ -34,26 +38,102 @@ def check_audit(actual: dict[str, Any], expected: dict[str, Any], *, indices: bo
             raise RuntimeError(f"Prefill changed {name}")
 
 
+@dataclass(slots=True)
+class Marker:
+    stamp: torch.cuda.Event = field(default_factory=lambda: torch.cuda.Event(enable_timing=True))
+    chunk: int = -1
+    zone: str = ""
+    begin_ns: int = 0
+    end_ns: int = 0
+
+
+def _swap_kib() -> int | None:
+    try:
+        with open("/proc/self/status") as status:
+            for line in status:
+                if line.startswith("VmSwap:"):
+                    return int(line.split()[1])
+    except OSError:
+        pass
+    return None
+
+
 class Timeline:
-    """Each event ends the previous interval and begins one new, exclusive interval."""
+    """Exclusive stream intervals. Keep Python marker allocation out of the timed pass."""
 
     def __init__(self) -> None:
         self.chunk = -1
         self.zone = ""
-        self.events: list[tuple[int, str, torch.cuda.Event]] = []
+        self.events: list[Marker] = []
+        self.used = 0
         self.calls: Counter[str] = Counter()
+        self.phase = "setup"
+        self.collections: list[dict[str, Any]] = []
+
+    @contextmanager
+    def observe_gc(self) -> Iterator[None]:
+        """Measure full CPython collections without changing thresholds or forcing a sweep."""
+        begin = cpu = faults = 0
+        swap = None
+
+        def record(phase: str, info: dict[str, int]) -> None:
+            nonlocal begin, cpu, faults, swap
+            if info["generation"] != 2:
+                return
+            if phase == "start":
+                swap = _swap_kib()
+                faults = getrusage(RUSAGE_THREAD).ru_majflt
+                cpu = thread_time_ns()
+                begin = perf_counter_ns()
+            elif begin:
+                end = perf_counter_ns()
+                self.collections.append({
+                    "phase": self.phase, "chunk": self.chunk + 1 if self.chunk >= 0 else None,
+                    "zone": self.zone, "events_recorded": self.used, "thread": current_thread().name,
+                    "wall_ms": (end - begin) / 1e6, "thread_cpu_ms": (thread_time_ns() - cpu) / 1e6,
+                    "major_faults": getrusage(RUSAGE_THREAD).ru_majflt - faults,
+                    "swap_before_kib": swap, "swap_after_kib": _swap_kib(), "collected": info["collected"],
+                })
+                begin = 0
+
+        gc.callbacks.append(record)
+        try:
+            yield
+        finally:
+            gc.callbacks.remove(record)
+
+    def reserve(self, chunks: int) -> None:
+        # Current 40-layer, 2048-token trace needs 1718 marks per full chunk.
+        # Create Python wrappers only. Native HIP events still initialize on first record.
+        self.events = [Marker() for _ in range(2048 * chunks)]
 
     def mark(self, zone: str) -> None:
-        stamp = torch.cuda.Event(enable_timing=True)
-        stamp.record()
-        self.events.append((self.chunk, zone, stamp))
+        begin = perf_counter_ns()
+        if self.used == len(self.events):
+            self.events.append(Marker())
+        event = self.events[self.used]
+        event.chunk, event.zone, event.begin_ns = self.chunk, zone, begin
+        event.stamp.record()
+        event.end_ns = perf_counter_ns()
+        self.used += 1
         self.zone = zone
 
     def summary(self, lengths: list[int]) -> dict[str, Any]:
         rows: list[dict[str, float]] = [defaultdict(float) for _ in lengths]
-        for (i, zone, start), (_, _, end) in zip(self.events, self.events[1:]):
-            if zone:
-                rows[i][zone] += start.elapsed_time(end)
+        longest: dict[str, Any] = {}
+        for i in range(1, self.used):
+            start, end = self.events[i - 1], self.events[i]
+            if not start.zone:
+                continue
+            ms = start.stamp.elapsed_time(end.stamp)
+            rows[start.chunk][start.zone] += ms
+            if ms > longest.get("stream_ms", -1):
+                longest = {
+                    "chunk": start.chunk + 1, "zone": start.zone, "next_zone": end.zone,
+                    "events_recorded": i, "stream_ms": ms,
+                    "host_between_marks_ms": (end.begin_ns - start.end_ns) / 1e6,
+                    "host_next_mark_ms": (end.end_ns - end.begin_ns) / 1e6,
+                }
         totals: Counter[str] = Counter()
         for row in rows:
             totals.update(row)
@@ -63,6 +143,7 @@ class Timeline:
         return {
             "calls": dict(self.calls), "chunks_ms": rows, "exclusive_ms": dict(totals),
             "groups_ms": dict(groups), "stream_ms": sum(groups.values()),
+            "event_count": self.used, "longest_interval": longest,
         }
 
     @contextmanager
@@ -166,7 +247,7 @@ def check_counts(counts: dict[str, int], lengths: list[int]) -> None:
 @torch.inference_mode()
 def profile_prefill(
     model: qwen4.ReferenceModel, prompt: list[int], baseline: dict[str, Any], rounds: int,
-    capture: Callable[..., Any],
+    capture: Callable[..., Any], *, lazy_events: bool = False,
 ) -> dict[str, Any]:
     """Warm with an ordered-index audit, then alternate clean and instrumented passes."""
     from mini_pd_engine.qwen4_gdn import SingleTokenGatedDeltaNet
@@ -202,23 +283,31 @@ def profile_prefill(
         for traced in ((False, True) if pair % 2 == 0 else (True, False)):
             timeline = Timeline()
             with ExitStack() as stack:
+                stack.enter_context(timeline.observe_gc())
+                setup = perf_counter_ns()
                 if traced:
                     stack.enter_context(timeline.trace(model.model))
+                    if not lazy_events:
+                        timeline.phase = "reserve"
+                        timeline.reserve(len(lengths))
                 torch.cuda.synchronize()
+                timeline.phase = "prefill"
                 start = perf_counter_ns()
                 logits, cache = qwen4.prefill_prompt(model, ids, 2048)
                 torch.cuda.synchronize()
                 elapsed = (perf_counter_ns() - start) / 1e6
+                timeline.phase = "teardown"
             check_audit(snapshot(logits, cache), expected)
             del logits, cache
             trial: dict[str, Any] = {"pair": pair + 1, "traced": traced, "wall_ms": elapsed}
+            trial.update(setup_ms=(start - setup) / 1e6, full_gc=timeline.collections)
             if traced:
                 trial.update(timeline.summary(lengths))
                 check_counts(trial["calls"], lengths)
             trials.append(trial)
             print(f"Pair {pair + 1} traced={traced} {elapsed / 1000:.3f}s, cache and logits matched", flush=True)
     return {
-        "prompt_sha256_json": prompt_hash, "chunk_lengths": lengths, "audit": audit,
+        "lazy_events": lazy_events, "prompt_sha256_json": prompt_hash, "chunk_lengths": lengths, "audit": audit,
         "torch": str(torch.__version__), "device": torch.cuda.get_device_name(),
         "median_clean_ms": median(t["wall_ms"] for t in trials if not t["traced"]),
         "median_traced_ms": median(t["wall_ms"] for t in trials if t["traced"]), "trials": trials,
