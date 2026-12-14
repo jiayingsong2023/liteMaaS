@@ -6,6 +6,7 @@ from collections.abc import Mapping
 from dataclasses import dataclass
 from math import prod
 import mmap
+import os
 from pathlib import Path
 import re
 import struct
@@ -182,6 +183,8 @@ class GGUFShard:
     def __init__(self, path: str | Path) -> None:
         self.path = Path(path)
         with self.path.open("rb") as stream:
+            stat = os.fstat(stream.fileno())
+            self.file_identity = (stat.st_dev, stat.st_ino, stat.st_size, stat.st_mtime_ns, stat.st_ctime_ns)
             self.header = read_gguf_header(stream)
             stream.seek(0, 2)
             if stream.tell() < self.header.required_size:

@@ -213,13 +213,24 @@ class PackedExpertCache:
 
     def __init__(
         self, weights: GGUFWeights, capacity: int, slot_bytes: int, routes: int,
-        *, resident_experts: int = 0,
+        *, resident_experts: int = 0, shared_slab: torch.Tensor | None = None,
     ) -> None:
         if capacity < routes:
             raise ValueError("packed expert cache must fit one complete route set")
         self.weights = weights
         self.resident_experts = resident_experts
-        self.slab = torch.empty((capacity, slot_bytes), dtype=torch.uint8, device=weights.device)
+        shape = (capacity, slot_bytes)
+        self.imported = shared_slab is not None
+        self._staged_layers: set[int] = set()
+        if shared_slab is None:
+            self.slab = torch.empty(shape, dtype=torch.uint8, device=weights.device)
+        else:
+            if (resident_experts <= 0 or capacity % resident_experts or shared_slab.shape != shape
+                    or shared_slab.device != weights.device or shared_slab.dtype != torch.uint8
+                    or not shared_slab.is_contiguous() or shared_slab.storage_offset() != 0
+                    or shared_slab.untyped_storage().nbytes() != shared_slab.numel()):
+                raise ValueError("incompatible resident expert slab")
+            self.slab = shared_slab
         self.entries: OrderedDict[tuple[int, int], int] = OrderedDict()
         self._unused_slot = 0
         self._free_slots: list[int] = []
@@ -230,8 +241,16 @@ class PackedExpertCache:
     def bytes(self) -> int:
         return self.slab.numel()
 
+    @property
+    def can_export(self) -> bool:
+        return not self.imported and len(self._staged_layers) * self.resident_experts == self.slab.shape[0]
+
     def stage_layer(self, layer: int, parts: tuple[TensorRows, ...]) -> None:
         """Fill consecutive slots from expert-major GGUF projection ranges."""
+        if self.imported or layer in self._staged_layers:
+            raise RuntimeError("resident expert weights are read-only")
+        if not self.resident_experts or not 0 <= layer < self.slab.shape[0] // self.resident_experts:
+            raise ValueError("layer outside resident expert slab")
         base = layer * self.resident_experts
         start_byte = 0
         for part in parts:
@@ -245,6 +264,9 @@ class PackedExpertCache:
                 ).view(count, size)
                 self.slab[base + first:base + first + count, start_byte:start_byte + size].copy_(source)
             start_byte += size
+        if start_byte != self.slab.shape[1]:
+            raise ValueError("resident expert does not match slot size")
+        self._staged_layers.add(layer)
 
     def select(
         self, layer: int, experts: list[int], parts: tuple[TensorRows, ...],
@@ -444,6 +466,7 @@ def load_reference(
     fuse_gdn_output_norm: bool = False,
     sparse_qsa_capacity: int = 0,
     blas_policy: BLASPolicy = "inherit",
+    shared_experts: torch.Tensor | None = None,
 ) -> ReferenceModel:
     """Load weights. Pass the startup result of configure_qwen4_blas for pinned Prefill."""
     try:
@@ -515,6 +538,8 @@ def load_reference(
         raise ValueError("Decode segments require GPU resident expert routing and fused GDN")
     if packed_expert_prefill and resident_routing != "gpu":
         raise ValueError("packed expert Prefill requires GPU resident expert routing")
+    if shared_experts is not None and not resident_routing:
+        raise ValueError("shared experts require resident routing")
     weights = GGUFWeights(checkpoint, device, dtype)
     budget = expert_mib * 1024**2
     packed_decode = packed_decode or resident_routing is not None
@@ -544,6 +569,7 @@ def load_reference(
         packed = PackedExpertCache(
             weights, capacity, slot_bytes, cfg.num_experts_per_tok,
             resident_experts=cfg.num_experts if resident_routing else 0,
+            shared_slab=shared_experts,
         )
 
     pair_experts = bool(packed_expert_prefill and torch.version.hip and device.type == "cuda"
@@ -551,7 +577,7 @@ def load_reference(
     for layer, module in enumerate(model.model.layers):
         prefix = f"model.layers.{layer}.mlp.experts."
         gate, down = (plan.parameters[prefix + name] for name in ("gate_up_proj", "down_proj"))
-        if packed is not None and resident_routing:
+        if packed is not None and resident_routing and shared_experts is None:
             packed.stage_layer(layer, gate.parts + down.parts)
         module.mlp.experts = DiskExperts(
             layer, weights, experts, gate, down, packed, device_routing=resident_routing == "gpu", activation_bits=expert_activation,

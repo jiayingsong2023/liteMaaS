@@ -1,0 +1,364 @@
+"""Single-owner Qwen4 engine. One work item = one Prefill chunk or one Decode token."""
+
+from __future__ import annotations
+
+from collections import deque
+from collections.abc import Callable
+from dataclasses import dataclass, field
+from math import isfinite
+from threading import get_ident
+from time import monotonic, perf_counter_ns
+from typing import Any, Literal, Protocol
+from uuid import uuid4
+
+import torch
+
+from . import CapacityError
+from .cache import CacheManager, CacheRef
+from .qwen4 import ReferenceModel
+from .qwen4_graph import SegmentedDecode, ShortQSAWorkspace
+
+
+class StateConnector(Protocol):
+    """One outstanding handoff. Sender retains storage until release completes."""
+
+    def publish(self, cache: Any, history: list[int], first_token: int) -> int: ...
+    def receive(self) -> tuple[Any, list[int], int, int]: ...
+    def release(self) -> None: ...
+
+
+class LocalConnector:
+    """Transfer a versioned CacheRef, without copying tensors or using IPC."""
+
+    def __init__(self, manager: CacheManager, request_id: str, attempt_id: str) -> None:
+        self.manager = manager
+        self.request_id = request_id
+        self.attempt_id = attempt_id
+        self.ref: CacheRef | None = None
+        self._payload: tuple[list[int], int] | None = None
+        self._released = False
+
+    def publish(self, cache: Any, history: list[int], first_token: int) -> int:
+        if self.ref or self._released:
+            raise ValueError("handoff already published or released")
+        self.ref = self.manager.store(self.request_id, self.attempt_id, cache)
+        self._payload = history, first_token
+        return 0
+
+    def receive(self) -> tuple[Any, list[int], int, int]:
+        if self.ref is None or self._payload is None:
+            raise ValueError("handoff unavailable")
+        self.ref = self.manager.handoff(self.ref, transfer_id=self.ref.cache_id)
+        history, token = self._payload
+        self._payload = None
+        return self.manager.get(self.ref, owner="decode"), history, token, 0
+
+    def release(self) -> None:
+        if self.ref:
+            self.manager.release(self.ref)
+        self.ref = None
+        self._payload = None
+        self._released = True
+
+
+@dataclass(slots=True)
+class RequestState:
+    request_id: str
+    attempt_id: str
+    tenant: str
+    prompt: tuple[int, ...]
+    limit: int
+    ignore_eos: bool = False
+    deadline: float | None = None
+    on_prefill: Callable[[torch.Tensor, Any], None] | None = None
+    cache: Any = None
+    offset: int = 0
+    history: list[int] = field(default_factory=list)
+    output: list[int] = field(default_factory=list)
+    slot: int | None = None
+    connector: LocalConnector | None = None
+    segments: SegmentedDecode | None = None
+    options: dict[str, Any] = field(default_factory=dict)
+
+    @property
+    def reservation(self) -> int:
+        return len(self.prompt) + self.limit
+
+
+@dataclass(frozen=True, slots=True)
+class Event:
+    request_id: str
+    attempt_id: str
+    token_index: int
+    token_id: int | None
+    finish_reason: Literal["length", "stop", "timeout"] | None
+
+
+class PrefillExecutor:
+    def __init__(self, model: ReferenceModel, chunk_tokens: int) -> None:
+        if chunk_tokens < 1:
+            raise ValueError("invalid chunk size")
+        self.model = model
+        self.chunk_tokens = chunk_tokens
+
+    @torch.inference_mode()
+    def advance(self, state: RequestState) -> int | None:
+        """Append only unseen prompt IDs. T1 remains outside the committed cache."""
+        if state.offset >= len(state.prompt) or state.output:
+            raise ValueError("prefill already finished")
+        end = min(state.offset + self.chunk_tokens, len(state.prompt))
+        ids = torch.tensor([state.prompt[state.offset:end]], dtype=torch.long, device=self.model.weights.device)
+        kwargs = {"qsa_unpadded": True} if self.model.qsa_decode else {}
+        result = self.model.model(input_ids=ids, cache=state.cache, use_cache=True, logits_to_keep=1, **kwargs)
+        state.cache = getattr(result, "cache", None)
+        if state.cache is None:
+            state.cache = result.past_key_values
+        state.offset = end
+        if end < len(state.prompt):
+            if ids.is_cuda:
+                torch.cuda.current_stream(ids.device).synchronize()
+            return None
+        if state.on_prefill:
+            state.on_prefill(result.logits, state.cache)
+        return int(result.logits[:, -1].argmax(dim=-1).item())
+
+
+def _new_graph_slot(template: SegmentedDecode) -> SegmentedDecode:
+    """Share the model, never its captured mutable state or static input buffers."""
+    short = template.short
+    slot = SegmentedDecode(
+        template.model, template.experts, template.spans, replay=template.replay,
+        short=ShortQSAWorkspace(short.layers, short.capacity) if short else None,
+        fused_residuals=template.fused_residuals, sparse_capacity=template.sparse_capacity,
+    )
+    slot.optimize_state = template.optimize_state
+    slot.fuse_mlp_residuals = template.fuse_mlp_residuals
+    return slot
+
+
+class DecodeExecutor:
+    """Slots survive normal request completion. Failed slots are discarded."""
+
+    def __init__(self, model: ReferenceModel) -> None:
+        self.model = model
+        self.slots: dict[tuple[int, SegmentedDecode], SegmentedDecode] = {}
+
+    def discard(self, slot: int) -> None:
+        for key in list(self.slots):
+            if key[0] == slot:
+                del self.slots[key]
+
+    @torch.inference_mode()
+    def begin(self, state: RequestState, connector: StateConnector, slot: int) -> None:
+        if state.slot is not None or state.output or state.limit < 2:
+            raise ValueError("invalid Decode start")
+        cache, history, first, _ = connector.receive()
+        if tuple(history) != state.prompt or not 0 <= first < self.model.model.config.vocab_size:
+            raise ValueError("handoff does not match request")
+        state.cache, state.history, state.slot = cache, history, slot
+        state.output.append(first)
+        state.offset = len(history)
+        model = self.model
+        template = model.segments
+        short = model.short_segments
+        if short and short.short and state.reservation <= short.short.capacity:
+            template = short
+        if model.sparse_segments and model.sparse_segments.supports_sparse(state.offset, state.limit):
+            template = model.sparse_segments
+        if template is None:
+            return
+        key = slot, template
+        if key not in self.slots:
+            self.slots[key] = _new_graph_slot(template)
+        state.segments = self.slots[key]
+        state.segments.begin_request(cache)
+        if template.short is None and template is not model.sparse_segments:
+            if model.reserve_qsa_kv:
+                from .qwen4_qsa import ReservedQSAKV
+
+                state.options["qsa_decode_kv"] = ReservedQSAKV(state.reservation - 1)
+            if model.optimize_qsa_index:
+                from .qwen4_qsa import QSAIndexWorkspace
+
+                state.options["qsa_index_workspace"] = QSAIndexWorkspace(state.reservation - 1)
+
+    @torch.inference_mode()
+    def advance(self, state: RequestState) -> int:
+        if state.slot is None or len(state.output) >= state.limit:
+            raise ValueError("no pending Decode input")
+        token = state.output[-1]
+        ids = torch.tensor([[token]], dtype=torch.long, device=self.model.weights.device)
+        state.history.append(token)
+        if state.segments is not None:
+            logits = state.segments.step(
+                ids, state.cache, state.offset, qsa_unpadded=self.model.qsa_decode is not None,
+                ple_history=state.history if self.model.host_ple else None, **state.options,
+            )
+        else:
+            kwargs = {"qsa_unpadded": True} if self.model.qsa_decode else {}
+            result = self.model.model(input_ids=ids, cache=state.cache, use_cache=True, logits_to_keep=1, **kwargs)
+            state.cache = getattr(result, "cache", None)
+            if state.cache is None:
+                state.cache = result.past_key_values
+            logits = result.logits
+        state.offset += 1
+        value = int(logits[:, -1].argmax(dim=-1).item())
+        state.output.append(value)
+        return value
+
+
+class Qwen4Runtime:
+    """Drive from a single thread and stream. Admission counts pending requests, too."""
+
+    def __init__(
+        self, model: ReferenceModel, *, context_tokens: int, max_active: int = 2,
+        token_budget: int | None = None, chunk_tokens: int = 2048, decode_burst: int = 2,
+    ) -> None:
+        if not 1 <= context_tokens <= model.model.config.max_position_embeddings or min(max_active, decode_burst) < 1:
+            raise ValueError("invalid runtime limits")
+        self.model = model
+        self.context_tokens = context_tokens
+        self.budget = token_budget if token_budget is not None else context_tokens * max_active
+        if self.budget < 1:
+            raise ValueError("invalid token budget")
+        self.prefill = PrefillExecutor(model, chunk_tokens)
+        self.decode = DecodeExecutor(model)
+        self._owner = get_ident()
+        device = model.weights.device
+        self._stream = torch.cuda.current_stream(device) if device.type == "cuda" else None
+        self._running = False
+        self._manager = CacheManager("qwen4")
+        self._requests: dict[str, RequestState] = {}
+        self._free = list(reversed(range(max_active)))
+        self._max_active = max_active
+        self._prefill: deque[str] = deque()
+        self._decode: deque[str] = deque()
+        self._burst = 0
+        self._max_burst = decode_burst
+        self._reserved = self._handoffs = self._chunks = self._steps = 0
+        self._last_attempt: str | None = None
+        self._switches = self._switch_dispatch_ns = 0
+
+    def _check(self) -> None:
+        if self._running or get_ident() != self._owner:
+            raise RuntimeError("Qwen4Runtime requires a single non-reentrant owner")
+        if self._stream is not None and self._stream != torch.cuda.current_stream(self.model.weights.device):
+            raise RuntimeError("Qwen4Runtime must stay on its original stream")
+
+    def submit(
+        self, request_id: str, tokens: list[int], limit: int, *, tenant: str,
+        ignore_eos: bool = False, timeout_s: float | None = None,
+        on_prefill: Callable[[torch.Tensor, Any], None] | None = None,
+    ) -> str:
+        self._check()
+        if not request_id or not tenant or request_id in self._requests:
+            raise ValueError("missing tenant or invalid live request ID")
+        if timeout_s is not None and (not isfinite(timeout_s) or timeout_s <= 0):
+            raise ValueError("invalid timeout")
+        vocab = self.model.model.config.vocab_size
+        if (not tokens or type(limit) is not int or limit < 1 or len(tokens) + limit > self.context_tokens
+                or any(type(t) is not int or not 0 <= t < vocab for t in tokens)):
+            raise ValueError("invalid prompt IDs or context/output budget")
+        if len(self._requests) >= self._max_active or self._reserved + len(tokens) + limit > self.budget:
+            raise CapacityError("request slots or token budget exhausted")
+        deadline = monotonic() + timeout_s if timeout_s is not None else None
+        state = RequestState(request_id, uuid4().hex, tenant, tuple(tokens), limit, ignore_eos, deadline, on_prefill)
+        self._requests[request_id] = state
+        self._reserved += state.reservation
+        self._prefill.append(request_id)
+        return state.attempt_id
+
+    def stats(self) -> dict[str, int]:
+        return dict(active=len(self._requests), reserved_tokens=self._reserved, active_handles=self._manager.active_count,
+                    occupied_slots=self._max_active - len(self._free), retained_graphs=len(self.decode.slots),
+                    handoffs=self._handoffs, prefill_chunks=self._chunks, decode_steps=self._steps,
+                    switches=self._switches, switch_dispatch_ns=self._switch_dispatch_ns)
+
+    def _finish(self, state: RequestState, *, failed: bool = False) -> None:
+        if state.connector:
+            state.connector.release()
+        if state.slot is not None:
+            if failed:
+                self.decode.discard(state.slot)
+            self._free.append(state.slot)
+        del self._requests[state.request_id]
+        self._reserved -= state.reservation
+        if not self._requests:
+            self._last_attempt = None
+
+    def cancel(self, request_id: str, attempt_id: str) -> bool:
+        self._check()
+        state = self._requests.get(request_id)
+        if not state or state.attempt_id != attempt_id:
+            return False
+        (self._decode if state.slot is not None else self._prefill).remove(request_id)
+        self._finish(state)
+        return True
+
+    @property
+    def next_request(self) -> str | None:
+        if self._decode and (not self._prefill or self._burst < self._max_burst):
+            return self._decode[0]
+        return self._prefill[0] if self._prefill else None
+
+    def advance(self) -> Event | None:
+        self._check()
+        start = perf_counter_ns()
+        request_id = self.next_request
+        if request_id is None:
+            return None
+        state = self._requests[request_id]
+        decoding = state.slot is not None
+        (self._decode if decoding else self._prefill).popleft()
+        self._burst = self._burst + 1 if decoding else 0
+        # Host selection only. Each live request keeps its slot across turns.
+        if self._last_attempt is not None and self._last_attempt != state.attempt_id:
+            self._switches += 1
+            self._switch_dispatch_ns += perf_counter_ns() - start
+        self._last_attempt = state.attempt_id
+        self._running = True
+        try:
+            return self._execute(state, decoding)
+        except BaseException:
+            self._finish(state, failed=True)
+            raise
+        finally:
+            self._running = False
+
+    def _execute(self, state: RequestState, decoding: bool) -> Event | None:
+        index = len(state.output)
+        token: int | None = None
+        if state.deadline is None or monotonic() < state.deadline:
+            if decoding:
+                token = self.decode.advance(state)
+                self._steps += 1
+            else:
+                token = self.prefill.advance(state)
+                self._chunks += 1
+        reason: Literal["length", "stop", "timeout"] | None = None
+        if state.deadline is not None and monotonic() >= state.deadline:
+            reason, token = "timeout", None
+        elif token is None:
+            self._prefill.append(state.request_id)
+            return None
+        elif not state.ignore_eos and token in self.model.eos:
+            reason = "stop"
+        elif index + 1 == state.limit:
+            reason = "length"
+        if reason:
+            self._finish(state)
+        else:
+            if not decoding:
+                assert token is not None
+                state.connector = LocalConnector(self._manager, state.request_id, state.attempt_id)
+                state.connector.publish(state.cache, list(state.prompt), token)
+                slot = self._free[-1]
+                # begin() can fail before acquiring the slot (e.g. invalid handoff).
+                try:
+                    self.decode.begin(state, state.connector, slot)
+                finally:
+                    if state.slot is not None:
+                        self._free.pop()
+                self._handoffs += 1
+            self._decode.append(state.request_id)
+        return Event(state.request_id, state.attempt_id, index, token, reason)
