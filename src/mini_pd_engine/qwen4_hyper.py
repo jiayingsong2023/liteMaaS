@@ -1,4 +1,4 @@
-"""Fused pointwise stages for Qwen4 single-token Hyper-Connection."""
+"""Fused pointwise stages for Qwen4 Hyper-Connection."""
 
 import torch
 from torch import nn
@@ -116,13 +116,92 @@ def bf16_hyper_projection(x: torch.Tensor, weight: torch.Tensor) -> torch.Tensor
     return output
 
 
+@triton.jit
+def _hc_mean_square(X, Variance, tiles, EPS: tl.constexpr):
+    # X [token][4 branches][16 tiles x 32 lanes x 4 channels] -> [token][branch]
+    # One wave per branch. Keep four independent FP32 sums as in HIP Torch.
+    row = tl.program_id(0)
+    lane = tl.arange(0, 32)
+    a = tl.full((32,), 0.0, tl.float32)
+    b = tl.full((32,), 0.0, tl.float32)
+    c = tl.full((32,), 0.0, tl.float32)
+    d = tl.full((32,), 0.0, tl.float32)
+    # The runtime loop bound avoids fully unrolling 16 loads (72 VGPRs on gfx1151).
+    for i in tl.range(0, tiles, loop_unroll_factor=8):
+        x = tl.load(X + row * 2048 + i * 128 + tl.arange(0, 128)).to(tl.float32)
+        even, odd = tl.split(tl.reshape(x, (64, 2)))
+        x0, x2 = tl.split(tl.reshape(even, (32, 2)))
+        x1, x3 = tl.split(tl.reshape(odd, (32, 2)))
+        a += x0 * x0
+        b += x1 * x1
+        c += x2 * x2
+        d += x3 * x3
+    # Torch shuffles 1,2,4,8,16. Triton reduces 8,4,2,1,16 on this wave.
+    order = (lane & 16) | ((lane & 1) << 3) | ((lane & 2) << 1) | ((lane & 4) >> 1) | ((lane & 8) >> 3)
+    total = tl.sum(tl.gather(a + b + c + d, order, axis=0), 0)
+    tl.store(Variance + row, total * (1.0 / 2048.0) + EPS)
+
+
+@triton.jit
+def _hc_scale(X, Weight, Inv, Out):
+    # X, Out [token][4 branches][2048] and Weight [4][2048]. One CTA per 512 channels.
+    pos = tl.program_id(0) * 512 + tl.arange(0, 512)
+    x = tl.load(X + pos).to(tl.float32)
+    w = tl.load(Weight + pos % 8192).to(tl.float32)
+    inv = tl.load(Inv + pos // 2048)
+    tl.store(Out + pos, (x * inv) * (1.0 + w))
+
+
+def _hc_variance(x: torch.Tensor, eps: float) -> torch.Tensor:
+    rows = x.numel() // 2048
+    variance = x.new_empty(rows, dtype=torch.float32)
+    _hc_mean_square[(rows,)](x, variance, 16, eps, num_warps=1, enable_fp_fusion=False)
+    return variance
+
+
+class HyperPrefillNorm(nn.Module):
+    """Fuse only the grouped normalization inside the reference HC mixer on gfx1151."""
+
+    def __init__(self, reference: nn.Module) -> None:
+        super().__init__()
+        self.reference = reference
+        self.enabled = True
+
+    @property
+    def weight(self) -> torch.Tensor:
+        return self.reference.weight
+
+    @property
+    def eps(self) -> float:
+        return self.reference.eps
+
+    def _fused(self, x: torch.Tensor) -> torch.Tensor:
+        # Native Triton rsqrt can change the final BF16 rounding.
+        inv = torch.rsqrt(_hc_variance(x, self.eps))
+        out = torch.empty_like(x)
+        _hc_scale[(x.numel() // 512,)](x, self.weight, inv, out, num_warps=4, enable_fp_fusion=False)
+        return out
+
+    def forward(self, x: torch.Tensor) -> torch.Tensor:
+        # With fewer than 16 output rows HIP Torch uses a different reduction tree.
+        if (self.enabled and not self.training and not torch.is_grad_enabled()
+                and x.ndim == 3 and x.shape[0] == 1 and 4 <= x.shape[1] <= 2048 and x.shape[2] == 8192
+                and self.reference.group_size == 2048 and self.weight.shape == (8192,)
+                and x.is_cuda and x.device == self.weight.device and x.dtype == self.weight.dtype == torch.bfloat16
+                and x.is_contiguous() and self.weight.is_contiguous()):
+            return self._fused(x)
+        return self.reference(x)
+
+
 class FusedHyperConnection(nn.Module):
     """Share a projection for rank/injection and fuse the surrounding pointwise stages."""
 
-    def __init__(self, reference: nn.Module, *, bf16_gemv: bool = False) -> None:
+    def __init__(self, reference: nn.Module, *, bf16_gemv: bool = False, prefill_norm: bool = False) -> None:
         super().__init__()
         self.reference = reference
         self.bf16_gemv = bf16_gemv
+        if prefill_norm:
+            reference.hc_norm = HyperPrefillNorm(reference.hc_norm)
         down = reference.input_mix_weight_down
         from .qwen4_q8 import Q8Projection, join_projections
 

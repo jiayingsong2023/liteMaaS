@@ -65,6 +65,11 @@ def test_profile_validates_32k_coverage_and_final_mixer(profile: ModuleType) -> 
     for key in ("other", "qkv", "kv_append", "index_prepare", "scores", "mask", "topk", "search", "output"):
         counts["qsa." + key] = 160
     profile.check_counts(counts, lengths)
+    fused = dict(counts)
+    fused["hc.norm_fused"] = fused.pop("hc.norm_fp32")
+    profile.check_counts(fused, lengths)
+    with pytest.raises(RuntimeError, match="normalization"):
+        profile.check_counts({**counts, **fused}, lengths)
     for key in ("hc.other", "qsa.merge", "qsa.search", "gdn"):
         with pytest.raises(RuntimeError, match=key):
             profile.check_counts({**counts, key: counts[key] - 1}, lengths)

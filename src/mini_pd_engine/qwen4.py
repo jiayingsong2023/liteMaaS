@@ -661,12 +661,18 @@ def load_reference(
     if fused_hyper_connection:
         from .qwen4_hyper import FusedHyperConnection
 
+        prefill_norm = (
+            blas_policy == "rocblas" and torch.version.hip is not None and device.type == "cuda"
+            and torch.cuda.get_device_properties(device).gcnArchName.split(":")[0] == "gfx1151"
+        )
+
+        def wrap_mixer(module: nn.Module) -> FusedHyperConnection:
+            return FusedHyperConnection(module, bf16_gemv=bf16_hyper_gemv, prefill_norm=prefill_norm).eval()
+
         for layer in model.model.layers:
-            layer.attn_hyper_connection = FusedHyperConnection(layer.attn_hyper_connection, bf16_gemv=bf16_hyper_gemv).eval()
-            layer.mlp_hyper_connection = FusedHyperConnection(layer.mlp_hyper_connection, bf16_gemv=bf16_hyper_gemv).eval()
-        model.model.hyper_connection_mixer = FusedHyperConnection(
-            model.model.hyper_connection_mixer, bf16_gemv=bf16_hyper_gemv,
-        ).eval()
+            layer.attn_hyper_connection = wrap_mixer(layer.attn_hyper_connection)
+            layer.mlp_hyper_connection = wrap_mixer(layer.mlp_hyper_connection)
+        model.model.hyper_connection_mixer = wrap_mixer(model.model.hyper_connection_mixer)
     if expert_activation != "bf16":
         for layer in model.model.layers:
             layer.mlp.gate = SingleTokenRouter(layer.mlp.gate).eval()

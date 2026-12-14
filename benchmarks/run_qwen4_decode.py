@@ -20,6 +20,7 @@ from mini_pd_engine.qwen4 import (
     DiskExperts, ReferenceModel, configure_qwen4_blas, gdn_q8_cache_projections, generate, load_reference, prefill_prompt,
 )
 from mini_pd_engine.qwen4_gdn import SingleTokenGatedDeltaNet
+from mini_pd_engine.qwen4_hyper import HyperPrefillNorm
 from run_qwen4_comparison import PROMPTS, get_llama, sample_memory
 
 
@@ -94,6 +95,27 @@ def capture_prefill() -> Iterator[dict[str, Any]]:
 
     with patch.object(qwen4, "prefill_prompt", record), patch.object(qwen4_qsa, "indexed_prefill_attention", record_indices):
         yield result
+
+
+@contextmanager
+def audit_hc_norm(expected: int) -> Iterator[None]:
+    """Compare every fused BF16 activation against Torch outside timed trials."""
+    original = HyperPrefillNorm._fused
+    differences: list[torch.Tensor] = []
+
+    def checked(module: HyperPrefillNorm, x: torch.Tensor) -> torch.Tensor:
+        actual = original(module, x)
+        reference = module.reference(x)
+        differences.append((actual.view(torch.int16) != reference.view(torch.int16)).sum())
+        return actual
+
+    with patch.object(HyperPrefillNorm, "_fused", checked):
+        yield
+    if not differences or len(differences) != expected:
+        raise RuntimeError(f"expected {expected} HC norm calls, observed {len(differences)}")
+    mismatched = torch.stack(differences).sum().item()
+    if mismatched:
+        raise RuntimeError(f"HC normalization changed {mismatched} BF16 elements")
 
 
 def audit_drafts(expected: list[int]) -> Callable[[list[int], int], list[int]]:
@@ -225,8 +247,8 @@ def main() -> None:
     parser.add_argument("--compare-scalar-kernels", nargs="?", choices=("wave", "state", "traffic", "all"), const="all",
                         help="Compare wave Q8/MoE, GDN/QSA state, attention output and residual fusion, or all three")
     parser.add_argument("--compare-verify-tokens", type=int, choices=(4,))
-    parser.add_argument("--compare-prefill", nargs="?", const="experts", choices=("experts", "qsa", "split", "grouped", "gdn"),
-                        help="Compare expert pairs, QSA indexing, KV splits, grouped Q4_K or GDN with bitwise audits")
+    parser.add_argument("--compare-prefill", nargs="?", const="experts", choices=("experts", "qsa", "split", "grouped", "gdn", "hc"),
+                        help="Compare expert pairs, QSA indexing, KV splits, grouped Q4_K, GDN or HC normalization with bitwise audits")
     parser.add_argument("--reuse-prefill", action="store_true", help="Clone one Prefill cache per Decode trial. TTFT is invalid.")
     parser.add_argument("--short-qsa-graph", action="store_true")
     parser.add_argument("--fused-gdn-conv", action="store_true")
@@ -268,7 +290,7 @@ def main() -> None:
         parser.error("verification requires --sparse-qsa-graph")
     if args.compare_scalar_kernels and not (args.sparse_qsa_graph and args.integer_q8_projections):
         parser.error("scalar kernel comparison requires sparse graphs and integer Q8 projections")
-    if args.compare_prefill in ("qsa", "split") and not args.indexed_qsa_prefill:
+    if args.compare_prefill in ("qsa", "split", "hc") and not args.indexed_qsa_prefill:
         parser.error("QSA Prefill comparison requires --indexed-qsa-prefill")
     if args.compare_prefill and (
         not args.sparse_qsa_graph or not args.packed_expert_prefill or args.reuse_prefill
@@ -479,13 +501,13 @@ def main() -> None:
                 from mini_pd_engine.qwen4_qsa import SingleTokenQSA
 
                 qsa_modules = [m for m in model.model.modules() if isinstance(m, SingleTokenQSA) and m.indexed_prefill]
-                if args.compare_prefill in ("qsa", "split") and (
+                if args.compare_prefill in ("qsa", "split", "hc") and (
                     not qsa_modules or not all(m.optimize_prefill for m in qsa_modules)
                 ):
                     raise RuntimeError("no indexed QSA Prefill modules")
                 paired_modules = [m for m in model.model.modules() if isinstance(m, DiskExperts) and m.pair_experts]
                 dequant_modules = [m for m in model.model.modules() if isinstance(m, Q8Projection) and m.fused_prefill_dequant]
-                if args.compare_prefill in ("grouped", "gdn") and not all(m.grouped_prefill for m in paired_modules):
+                if args.compare_prefill in ("grouped", "gdn", "hc") and not all(m.grouped_prefill for m in paired_modules):
                     raise RuntimeError("grouped Prefill requires pinned rocBLAS")
                 from mini_pd_engine.qwen4_gdn_prefill import PairedPrefillScanGraph
 
@@ -494,25 +516,33 @@ def main() -> None:
                 ]
                 candidate_scan = gdn_modules[0].prefill_scan_graph if gdn_modules else None
                 control_scan = PairedPrefillScanGraph() if candidate_scan is not None else None
-                if args.compare_prefill == "gdn" and (candidate_scan is None or not candidate_scan.optimize):
+                if args.compare_prefill in ("gdn", "hc") and (candidate_scan is None or not candidate_scan.optimize):
                     raise RuntimeError("GDN comparison requires paired-updates-graph on gfx1151 with pinned rocBLAS")
+                hc_norms = [m for m in model.model.modules() if isinstance(m, HyperPrefillNorm)]
+                if args.compare_prefill == "hc":
+                    full, tail = divmod(len(prompt), args.prefill_chunk_tokens)
+                    hc_calls = len(hc_norms) * (full + int(tail >= 4))
+                    if not hc_calls or args.prefill_chunk_tokens < 4:
+                        raise RuntimeError("HC comparison requires optimized mixers and chunks of at least four tokens")
                 if not paired_modules:
                     raise RuntimeError("paired Prefill requires gfx1151 with packed GPU experts")
 
             def request(enabled: bool) -> dict[str, object]:
                 if args.compare_prefill:
-                    use_gdn = args.compare_prefill == "gdn" and enabled
+                    for norm in hc_norms:
+                        norm.enabled = args.compare_prefill == "hc" and enabled
+                    use_gdn = args.compare_prefill == "hc" or (args.compare_prefill == "gdn" and enabled)
                     for gdn_layer in gdn_modules:
                         gdn_layer.prefill_scan_graph = candidate_scan if use_gdn else control_scan
                     for expert in paired_modules:
-                        expert.grouped_prefill = args.compare_prefill == "gdn" or (
+                        expert.grouped_prefill = args.compare_prefill in ("gdn", "hc") or (
                             args.compare_prefill == "grouped" and enabled
                         )
                     for module in qsa_modules:
                         module.optimize_prefill = (
-                            args.compare_prefill in ("split", "grouped", "gdn") or (args.compare_prefill == "qsa" and enabled)
+                            args.compare_prefill in ("split", "grouped", "gdn", "hc") or (args.compare_prefill == "qsa" and enabled)
                         )
-                        vector = args.compare_prefill in ("grouped", "gdn") or (args.compare_prefill == "split" and enabled)
+                        vector = args.compare_prefill in ("grouped", "gdn", "hc") or (args.compare_prefill == "split" and enabled)
                         module.prefill_split_channels = 64 if vector else 32
                 if args.compare_prefill == "experts":
                     for expert in paired_modules:
@@ -556,9 +586,11 @@ def main() -> None:
                     from profile_qwen4_decode_stages import profile_qsa_decode
 
                     ordered: dict[str, str | int] = {}
-                    with capture_prefill() as audit, capture_logits(True) as logits, profile_qsa_decode(
+                    with ExitStack() as checks, capture_prefill() as audit, capture_logits(True) as logits, profile_qsa_decode(
                         len(prompt) + args.output_tokens, selections=ordered,
                     ):
+                        if args.compare_prefill == "hc" and enabled:
+                            checks.enter_context(audit_hc_norm(hc_calls))
                         warm = request(enabled)
                     audit.update(output_ids=warm["output_ids"], phases=warm["phases"],
                                  decode_logits=logits, decode_qsa=ordered)
@@ -594,7 +626,10 @@ def main() -> None:
                     if args.compare_prefill:
                         trial["optimized_qsa_prefill"] = bool(qsa_modules and qsa_modules[0].optimize_prefill)
                         trial["qsa_split_channels"] = qsa_modules[0].prefill_split_channels if qsa_modules else None
-                        trial["optimized_gdn_prefill"] = args.compare_prefill == "gdn" and enabled
+                        trial["optimized_gdn_prefill"] = bool(
+                            candidate_scan is not None and gdn_modules[0].prefill_scan_graph is candidate_scan
+                        )
+                        trial["fused_hc_prefill_norm"] = bool(hc_norms and hc_norms[0].enabled)
                         trial["grouped_prefill"] = paired_modules[0].grouped_prefill
                         trial["pair_experts"] = args.compare_prefill != "experts" or enabled
                         trial["fused_q8_prefill_dequant"] = trial["pair_experts"] and args.fused_q8_prefill_dequant
@@ -711,6 +746,8 @@ def main() -> None:
     if args.compare_prefill:
         report["compare_prefill"] = args.compare_prefill
         report["prefill_audits"] = prefill_audits
+        if args.compare_prefill == "hc":
+            report["hc_norm_audit"] = {"calls": hc_calls, "bf16_differences": 0}
     args.output.write_text(json.dumps(report, indent=2) + "\n")
     if history is not None:
         # The histories can diverge. Each arm must still reproduce its own predictions.

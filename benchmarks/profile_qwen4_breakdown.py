@@ -67,6 +67,7 @@ class Timeline:
 
     @contextmanager
     def trace(self, root: torch.nn.Module) -> Iterator[None]:
+        from mini_pd_engine.qwen4_hyper import HyperPrefillNorm
         from transformers.cache_utils import DynamicCache
         from transformers.models.qwen4_moe import modeling_qwen4_moe as hf
 
@@ -94,8 +95,12 @@ class Timeline:
             def hyper(module: torch.nn.Module) -> None:
                 ref = module.reference
                 wrap(module, "forward", "hc.other")
-                wrap(ref.hc_norm, "forward", "hc.norm_cast_scale")
-                wrap(ref.hc_norm, "_norm", "hc.norm_fp32")
+                norm = ref.hc_norm
+                if isinstance(norm, HyperPrefillNorm):
+                    wrap(norm, "_fused", "hc.norm_fused")
+                    norm = norm.reference
+                wrap(norm, "forward", "hc.norm_cast_scale")
+                wrap(norm, "_norm", "hc.norm_fp32")
                 wrap(ref.input_mix_weight_down, "forward", "hc.down", after="hc.rank_activation")
                 wrap(ref.input_mix_weight_up, "forward", "hc.up", after="hc.mix")
                 if ref.block_inject_weight is not None:
@@ -141,10 +146,12 @@ def check_counts(counts: dict[str, int], lengths: list[int]) -> None:
     tiles = 10 * sum((n + 511) // 512 for n in lengths)
     required = {
         "model.other": chunks, "model.layer_other": 40 * chunks, "moe.other": 40 * chunks,
-        "gdn": 30 * chunks, "hc.other": 81 * chunks, "hc.norm_fp32": 81 * chunks,
+        "gdn": 30 * chunks, "hc.other": 81 * chunks,
         "hc.mix_sigmoid": 81 * chunks, "hc.inject_projection": 80 * chunks,
         "qsa.split": tiles, "qsa.merge": tiles,
     }
+    if counts.get("hc.norm_fp32", 0) + counts.get("hc.norm_fused", 0) != 81 * chunks:
+        raise RuntimeError("incomplete HC normalization profile")
     for stage in ("other", "qkv", "kv_append", "index_prepare", "scores", "mask", "topk", "search", "output"):
         required["qsa." + stage] = 10 * chunks
     for label, n in required.items():

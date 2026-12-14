@@ -1379,6 +1379,53 @@ PYTHONPATH="$QWEN4_OVERLAY" uv run --locked --offline python benchmarks/run_qwen
 
 [32K and 4K profiles with per-chunk intervals, call counts and hashes](../benchmarks/results/2026-12-14/qwen4-prefill-breakdown/)
 
+### Hyper-Connection Prefill RMSNorm on gfx1151
+
+The [full Prefill profile](#full-prefill-breakdown-after-the-gdn-changes) measured 4.206 s in HC normalization. This change fuses the work on either side of PyTorch's FP32 reciprocal square root. The rank, mixing and injection projections, activation functions, branch combination and residual updates keep their original code.
+
+**Dispatch.** Loading with `--fused-hyper-connection` enables this optimization automatically on gfx1151 with pinned rocBLAS. It applies to contiguous batch-one BF16 inputs of 4–2,048 tokens and four 2,048-channel branches. Each decoder layer has two such mixers and there is one final mixer. Two- and three-token inputs use a different Torch reduction tree and retain the reference norm. Decode and verification retain their existing kernels.
+
+**Numerics.** One wave per token and branch converts BF16 inputs to FP32, squares them and accumulates four independent sums per lane across sixteen tiles. The kernel preserves the HIP Torch folding and lane order, adds epsilon and writes a single FP32 scalar per branch. A direct Triton reciprocal square root changed 22 BF16 elements in a synthetic 2,048-token probe. Keeping Torch's `rsqrt` on the small scalar buffer eliminated the differences. A second kernel rereads BF16 input tiles and applies normalization and learned scaling with one final BF16 cast. This avoids full-width FP32 intermediates.
+
+**End-to-end results.** The Radeon 8060S ran Qwen4-35B-A3B Q4_K_M on AC power with batch one, 2,048-token chunks and seeded synthetic prompt IDs. Each arm ran a full audited warmup. Every trial started with a fresh request cache and generated 512 tokens greedily without speculative decoding or history replay.
+
+| Input / output | Pairs | Median TTFT, control / new | Median paired reduction | Whole request, control / new | Decode tok/s, control / new |
+|---|---:|---:|---:|---:|---:|
+| 32,253 / 512 | 3 | 39.126 / 35.877 s | 7.54% | 54.20 / 51.19 s | 33.89 / 33.37 |
+| 3,583 / 512 | 1 | 4.142 / 3.893 s | 6.01% | 19.09 / 18.77 s | 34.19 / 34.34 |
+
+At 32K, control TTFTs were 38.805, 39.126 and 39.148 s. The corresponding candidate times were 35.877, 35.827 and 36.228 s, with execution order AB, BA, AB. The difference between arm medians was **3.248 s (8.30%)**. All three trials were above the proposed 35 s target. Decode throughput was lower in all three pairs, down 1.53% between medians, while median Decode P95 rose from 31.37 to 31.45 ms. The implementation leaves single-token math unchanged. These measurements do not establish the cause of the Decode difference. The 4K run is a single regression pair.
+
+**Stage measurements.** A separate profile and two repeats captured 1,296 fused calls each. The three normalization totals were 1.531, 0.679 and 0.678 s. The first pass included an 894.6 ms interval in chunk 2. In the repeats that chunk took 42.9 and 43.3 ms. All samples are retained. The cause of the spike is unknown. HIP event intervals can include scheduling gaps.
+
+| Stage | Earlier mean | Fused mean | Earlier median | Fused median |
+|---|---:|---:|---:|---:|
+| Grouped normalization | 4.206 s | 0.963 s | 4.204 s | 0.679 s |
+| HC modules including normalization | 7.782 s | 4.720 s | 7.783 s | 4.525 s |
+
+The earlier measurements come from the [three previous profiles](../benchmarks/results/2026-12-14/qwen4-prefill-breakdown/varied-32768.json). Both sets exclude residual injection from the HC module totals. Use the alternating A/B above for the overall request comparison.
+
+The isolated Torch and fused normalization medians were 3.229 and 0.614 ms for 2,048 tokens, 2.457 and 0.300 ms for 1,533 tokens, and 2.484 and 0.300 ms for 1,535 tokens. The synthetic probe used random BF16 inputs and weights, five warmups and 20 timed calls per implementation. Full unrolling used 72 VGPRs for the reduction. The selected eight-way unroll used 40 and the scaling kernel used 11, with zero spills.
+
+**Bitwise checks.** The candidate warmup also recomputes the reference normalization for each mixer on the same inputs. All 1,296 calls at 32K and 162 at 4K returned identical BF16 bits. Both arms matched the [previous GDN audits](../benchmarks/results/2026-12-14/qwen4-gdn-flow/) for first logits, 132 cache tensors, ordered Prefill QSA selections, 511 full Decode logit rows, 5,110 ordered Decode QSA selections, phase counters and 512 generated IDs. Timed trials recheck the counters and token IDs. These tests cover the recorded prompts and hardware.
+
+The locked suite passed 320 tests with eight skips. With the Qwen4 Transformers overlay, all 161 Qwen4 tests passed. Both suites reported PyTorch warnings about experimental AMD attention backends. Tests include FP32 variance bits, BF16 mixer outputs, a deliberate one-bit fault, empty and short inputs, exact maximum chunks, odd tails, strided fallback, and mixers with and without injection weights.
+
+**Reproduction.** Use the [native flags](#qwen4-gdn-q8-decode-profiling-and-weight-reads) and [gdn_flags](#gdn-prefill-state-traffic-on-gfx1151). The HC comparison keeps optimized GDN, grouped Q4_K experts, Q8 Prefill dequantization, indexed QSA with a 64-channel split and the same Decode configuration in both arms. Earlier Prefill comparisons disable HC norm fusion on both sides.
+
+```bash
+PYTHONPATH="$QWEN4_OVERLAY" uv run --locked --offline python benchmarks/run_qwen4_decode.py \
+  "${gdn_flags[@]}" --prompt-tokens 32253 --context-tokens 32768 --rounds 3 \
+  --compare-prefill hc --output /tmp/hc-32768.json
+PYTHONPATH="$QWEN4_OVERLAY" uv run --locked --offline python benchmarks/run_qwen4_decode.py \
+  "${gdn_flags[@]}" --prompt-tokens 3583 --context-tokens 4096 --rounds 1 \
+  --compare-prefill hc --output /tmp/hc-4096.json
+```
+
+For a separate stage profile, run the [full Prefill profile command](#full-prefill-breakdown-after-the-gdn-changes) at 32K with `--rounds 1` and repeat with `--rounds 2`.
+
+[Token timestamps, audit hashes, stage profile and normalization probes](../benchmarks/results/2026-12-14/qwen4-hc-rms/)
+
 ### Qwen4 greedy suffix verification on gfx1151
 
 The batch-one 32K Decode target was **40 tok/s** on the Radeon 8060S, starting from sparse graphs at commit `9e4e02c`. The throughput improvement depends on repeated output. The fixed benchmark cycles through just four IDs. A second 32K prompt produced 220 distinct output IDs.
