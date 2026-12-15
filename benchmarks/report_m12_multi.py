@@ -67,7 +67,7 @@ def overlap(stamps: dict[str, list[int]], start: int, stop: int) -> dict[str, An
                 tok_s=sum(counts.values())*1e9/(stop-start))
 
 
-def describe(row: dict[str, Any], slots: int) -> dict[str, Any]:
+def describe(row: dict[str, Any], slots: int, *, staggered: bool = False) -> dict[str, Any]:
     stamps = row["tokens_ns"]
     submit = row["submitted_ns"]
     turns = [turn[-1] for turn in row["prefill"]]
@@ -118,15 +118,20 @@ def describe(row: dict[str, Any], slots: int) -> dict[str, Any]:
         for i in range(len(stamps)//slots):
             keys = [f"{i}.{j}" for j in range(slots)]
             active = {k: stamps[k] for k in keys}
-            window = overlap(active, max(ts[0] for ts in active.values()), min(ts[-1] for ts in active.values()))
+            start, stop = max(ts[0] for ts in active.values()), min(ts[-1] for ts in active.values())
+            window = None if staggered and start >= stop else overlap(active, start, stop)
             mid = [s for s in row["samples"] if s["key"] in active and s["index"] == len(active[s["key"]])//2]
-            if (len(mid) != slots or {s["key"] for s in mid} != set(keys)
-                    or any(s["active"] != slots for s in mid)):
+            if len(mid) != slots or {s["key"] for s in mid} != set(keys):
+                raise ValueError("missing snapshots")
+            if any(s["active"] != slots for s in mid):
+                if staggered:
+                    waves.append(dict(window=window, mid_median=None))
+                    continue
                 raise ValueError("missing full-load snapshots")
             waves.append(dict(window=window, mid_median={k: median(s[k] for s in mid) for k in
                               ("allocated", "reserved", "device_used", "rss", "graphs", "pages", "tail_tokens")}))
         result["waves"] = waves
-        result["mid_span_bytes"] = {
+        result["mid_span_bytes"] = None if any(w["mid_median"] is None for w in waves) else {
             k: max(w["mid_median"][k] for w in waves)-min(w["mid_median"][k] for w in waves)
             for k in ("allocated", "reserved", "device_used", "rss")
         }

@@ -1,4 +1,4 @@
-"""Single-owner Qwen4 engine with scalar and paired generation."""
+"""Single-owner Qwen4 engine with scalar and joint generation."""
 
 from __future__ import annotations
 
@@ -180,15 +180,16 @@ class DecodeExecutor:
     def __init__(self, model: ReferenceModel) -> None:
         self.model = model
         self.slots: dict[tuple[int, SegmentedDecode], SegmentedDecode] = {}
-        # One binding per supported width. Never retain all slot combinations.
-        self.batches: dict[int, BatchedDecode] = {}
+        # The scheduler admits only all slots or all but one: at most N+1
+        # sets of Graphs. A reordered queue reuses its physical bindings.
+        self.batches: dict[tuple[int, ...], BatchedDecode] = {}
         self.pair_steps = self.pair_captures = 0
         self.wide_steps = self.wide_rows = self.wide_captures = 0
 
     def discard(self, slot: int) -> None:
-        for width, batch in list(self.batches.items()):
-            if any(seg in batch.segments for (owner, _), seg in self.slots.items() if owner == slot):
-                del self.batches[width]
+        for slots in list(self.batches):
+            if slot in slots:
+                del self.batches[slots]
         for key in list(self.slots):
             if key[0] == slot:
                 del self.slots[key]
@@ -268,11 +269,13 @@ class DecodeExecutor:
         if not self.can_batch(states):
             raise ValueError("incompatible Decode slots")
         width = len(states)
-        ordered = sorted(states, key=lambda s: s.lease.slot)
+        by_slot = {s.lease.slot: s for s in states if s.lease is not None}
+        slots = tuple(sorted(by_slot))
+        ordered = [by_slot[k] for k in slots]
         ids = torch.tensor([[self._prepare(s)] for s in ordered], dtype=torch.long, device=self.model.weights.device)
-        batch = self.batches.get(width)
+        batch = self.batches.get(slots)
         if batch is None or not batch.matches(ordered):
-            batch = self.batches[width] = BatchedDecode(ordered)
+            batch = self.batches[slots] = BatchedDecode(ordered)
             if width == 2:
                 self.pair_captures += 1
             else:
@@ -433,10 +436,10 @@ class Qwen4Runtime:
                     occupied_slots=len(self.memory.active) if self.memory else self._max_active - len(self._free),
                     retained_graphs=len(self.decode.slots), admission_rejections=self._rejections,
                     paired_steps=self.decode.pair_steps, paired_captures=self.decode.pair_captures,
-                    retained_pair_graphs=len(self.decode.batches[2].graphs) if 2 in self.decode.batches else 0,
+                    retained_pair_graphs=sum(len(b.graphs) for k, b in self.decode.batches.items() if len(k) == 2),
                     wide_steps=self.decode.wide_steps, wide_rows=self.decode.wide_rows,
                     wide_captures=self.decode.wide_captures,
-                    retained_wide_graphs=sum(len(b.graphs) for n, b in self.decode.batches.items() if n > 2),
+                    retained_wide_graphs=sum(len(b.graphs) for k, b in self.decode.batches.items() if len(k) > 2),
                     **(self.memory.stats() if self.memory else {}),
                     handoffs=self._handoffs, prefill_chunks=self._chunks, prefill_yields=self._yields,
                     decode_steps=self._steps,
@@ -520,7 +523,7 @@ class Qwen4Runtime:
             indices = [len(s.output) for s in states]
             self._decode.clear()
             self._pending_round.clear()
-            self._burst += len(states)
+            self._burst += 1 if len(states) == 2 else len(states)
             self._last_attempt = None
             try:
                 values = self.decode.advance_joint(states)

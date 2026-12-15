@@ -429,3 +429,35 @@ def test_fault_workload(mode: str, monkeypatch: pytest.MonkeyPatch) -> None:
     assert result["stats"]["admission_rejections"] == 1
     assert len(result["interrupted"]) == (4 if mode == "error" else 1)
     assert all(len(result["tokens_ns"][str(i)]) == 24 for i in range(4, 8))
+
+
+@pytest.mark.parametrize("width", [4, 8])
+def test_one_missing_slot_graphs_are_bounded(width: int, monkeypatch: pytest.MonkeyPatch) -> None:
+    class Batch:
+        def __init__(self, states: list[rt.RequestState]) -> None:
+            self.graphs = {0: None}
+            self.caches = [s.cache for s in states]
+
+        def matches(self, states: list[rt.RequestState]) -> bool:
+            return all(s.cache is c for s, c in zip(states, self.caches, strict=True))
+
+        def step(self, states: list[rt.RequestState], ids: torch.Tensor) -> torch.Tensor:
+            assert [s.slot for s in states] == sorted(s.slot for s in states)
+            return torch.nn.functional.one_hot(ids, 64).float()
+
+    monkeypatch.setattr(rt, "BatchedDecode", Batch)
+    decode = rt.DecodeExecutor(model())
+    monkeypatch.setattr(decode, "can_batch", lambda states: True)
+    monkeypatch.setattr(decode, "_prepare", lambda state: state.slot)
+    states = [rt.RequestState(str(i), str(i), "t", (0,), 24, cache=object(), slot=i,
+                              lease=SimpleNamespace(slot=i)) for i in range(width)]
+    for _ in range(2):
+        for skip in range(-1, width):
+            group = [s for s in reversed(states) if s.slot != skip]
+            assert decode.advance_joint(group) == [s.slot for s in group]
+        assert decode.wide_captures == width+1 == len(decode.batches)
+    decode.discard(0)
+    assert set(decode.batches) == {tuple(range(1, width))}
+    states[1].cache = object()
+    decode.advance_joint(states[1:])
+    assert decode.wide_captures == width+2

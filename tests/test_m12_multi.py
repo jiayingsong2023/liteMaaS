@@ -176,3 +176,42 @@ def test_policy_protocol(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Non
     assert len(result["rows"]) == 20 and sorted(f["mode"] for f in result["faults"]) == ["cancel", "error", "timeout"]
     assert policy.schedule("round", 1) == [(True, "single"), (True, "round")]
     assert policy.schedule("refill", 2) == [(False, "wide"), (False, "round")]
+
+
+def test_policy_archive_rejects_missing_audit_or_rows(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    import report_m12_policy as policy
+
+    source = ARCHIVE.parent / "policy" / "refill-4.json"
+    control = ARCHIVE / "controls.json"
+    copy = tmp_path / source.name
+    copy.write_bytes(source.read_bytes())
+    monkeypatch.setattr(sys, "argv", ["report", "--controls", str(control), str(copy)])
+    policy.main()
+    assert json.loads(copy.with_suffix(".report.json").read_text()) == json.loads(
+        source.with_suffix(".report.json").read_text())
+    trace = json.loads(copy.read_text())
+    trace["rows"][0]["observed_rows"] -= 1
+    with pytest.raises(ValueError, match="audit"):
+        policy.policy_report(trace, control)
+    trace["rows"][0]["observed_rows"] += 1
+    trace["rows"][-1]["batches"].pop()
+    with pytest.raises(ValueError, match="incomplete timing"):
+        policy.policy_report(trace, control)
+
+
+@pytest.mark.parametrize("name", ["round-4", "refill-cached-4", "endurance-8"])
+def test_policy_replay_and_drain(name: str) -> None:
+    from report_m12_policy import policy_report
+
+    source = ARCHIVE.parent / "policy" / f"{name}.json"
+    control = ARCHIVE / "controls.json"
+    trace = json.loads(source.read_text())
+    assert policy_report(trace, control) == json.loads(source.with_suffix(".report.json").read_text())
+    if name == "endurance-8":
+        trace["faults"][-1]["stats"]["reserved_tokens"] = 1
+        with pytest.raises(ValueError, match="not drained"):
+            policy_report(trace, control)
+    else:
+        trace["rows"].pop()
+        with pytest.raises(ValueError, match="unmatched arms"):
+            policy_report(trace, control)
