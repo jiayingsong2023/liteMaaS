@@ -1,0 +1,30 @@
+{
+  "read": {
+    "start": 74729416418893,
+    "end": 74736437073997,
+    "read_bytes": 1583769190400,
+    "write_bytes": 0,
+    "iterations": 2950
+  },
+  "copy": {
+    "start": 74743437231684,
+    "end": 74750454368579,
+    "read_bytes": 791884595200,
+    "write_bytes": 791884595200,
+    "iterations": 1475
+  },
+  "add": {
+    "start": 74757454475093,
+    "end": 74764609645817,
+    "read_bytes": 1073741824000,
+    "write_bytes": 536870912000,
+    "iterations": 1000
+  },
+  "write": {
+    "start": 74771609778432,
+    "end": 74778621534292,
+    "read_bytes": 0,
+    "write_bytes": 1610612736000,
+    "iterations": 3000
+  }
+}

@@ -1,11 +1,12 @@
 """M12 Decode under mixed arrivals and sustained FIFO replenishment."""
 
+from collections import deque
 from contextlib import nullcontext
 from hashlib import sha256
 import json
 import os
 from pathlib import Path
-from time import perf_counter_ns
+from time import perf_counter_ns, sleep
 from typing import Any
 from unittest.mock import patch
 
@@ -53,6 +54,15 @@ def run(runtime: Qwen4Runtime, refs: dict[str, Any], *, mixed: bool, waves: int,
     if mixed:
         jobs = {f"0.{i}": f"s{i}" for i in range(n-1)} | {"long": "long"}
     inputs = {k: make_prompt(*CASES[v]) for k, v in jobs.items()}
+    return execute(runtime, refs, jobs, inputs, {k: LIMIT for k in jobs}, mixed=mixed, audit=audit)
+
+
+def execute(runtime: Qwen4Runtime, refs: dict[str, Any], jobs: dict[str, str],
+            inputs: dict[str, list[int]], limits: dict[str, int], *, mixed: bool, audit: bool,
+            arrivals: dict[str, tuple[int, str]] | None = None) -> dict[str, Any]:
+    n = runtime._max_active
+    pending = deque(sorted(arrivals, key=lambda k: arrivals[k][0])) if arrivals else deque()
+    dispatches = []
     checks = {k: Audit() for k in jobs}
     ids: dict[str, list[int]] = {k: [] for k in jobs}
     stamps: dict[str, list[int]] = {k: [] for k in jobs}
@@ -87,14 +97,26 @@ def run(runtime: Qwen4Runtime, refs: dict[str, Any], *, mixed: bool, waves: int,
 
     def submit(key: str) -> None:
         submitted[key] = perf_counter_ns()-start
-        tenant = key.split(".")[-1]
-        attempts[key] = runtime.submit(key, inputs[key], LIMIT, tenant=tenant, ignore_eos=True,
+        tenant = arrivals[key][1] if arrivals else key.split(".")[-1]
+        attempts[key] = runtime.submit(key, inputs[key], limits[key], tenant=tenant, ignore_eos=True,
                                        on_prefill=checks[key].prefill if audit else None)
 
-    for key in jobs:
-        if key != "long":
-            submit(key)
-    while key := runtime.next_request:
+    if arrivals is None:
+        for key in jobs:
+            if key != "long":
+                submit(key)
+    while pending or runtime.next_request:
+        while pending and arrivals:
+            wait = arrivals[pending[0]][0]*1_000_000-(perf_counter_ns()-start)
+            if wait <= 0:
+                submit(pending.popleft())
+            elif runtime.next_request:
+                break
+            else:
+                sleep(wait/1e9)
+        key = runtime.next_request
+        if key is None:
+            raise RuntimeError("no dispatch after arrival")
         now = perf_counter_ns()-start
         if key not in first:
             first[key] = now
@@ -112,6 +134,8 @@ def run(runtime: Qwen4Runtime, refs: dict[str, Any], *, mixed: bool, waves: int,
         with capture:
             events = runtime.advance_batch()
         end = perf_counter_ns()-start
+        if arrivals is not None:
+            dispatches.append([now, end, width or int(decoding)])
         if not decoding:
             turns.append([key, offset, layer, now, end])
         if not events and not decoding:
@@ -124,23 +148,23 @@ def run(runtime: Qwen4Runtime, refs: dict[str, Any], *, mixed: bool, waves: int,
             name = event.request_id
             if (event.attempt_id != attempts[name] or event.token_id is None
                     or event.token_index != len(ids[name])
-                    or event.finish_reason != ("length" if event.token_index == LIMIT-1 else None)):
+                    or event.finish_reason != ("length" if event.token_index == limits[name]-1 else None)):
                 raise RuntimeError("wrong attempt, sequence or termination")
             stamps[name].append(end)
             ids[name].append(event.token_id)
-            if event.token_index in (0, LIMIT//2, LIMIT-1):
+            if event.token_index in (0, limits[name]//2, limits[name]-1):
                 samples.append(dict(key=name, index=event.token_index, ns=end, **memory(runtime)))
-        if mixed and "long" not in attempts and all(len(ids[k]) >= 8 for k in attempts):
+        if arrivals is None and mixed and "long" not in attempts and all(len(ids[k]) >= 8 for k in attempts):
             submit("long")
     stats = verify_drain(runtime)
     rows = sum(len(keys) for _, keys in batches)
     if (rows != stats["wide_rows"]-before["wide_rows"] or (audit and observed != rows)
             or bool(rows) != runtime.wide_decode):
         raise RuntimeError("incorrect wide Decode coverage")
-    if stats["decode_steps"]-before["decode_steps"] != len(jobs)*(LIMIT-1):
+    if stats["decode_steps"]-before["decode_steps"] != sum(limits.values())-len(jobs):
         raise RuntimeError("missing Decode steps")
     for key, recipe in jobs.items():
-        if ids[key] != refs[recipe]["output_ids"] or len(ids[key]) != LIMIT:
+        if ids[key] != refs[recipe]["output_ids"] or len(ids[key]) != limits[key]:
             raise RuntimeError(f"ID drift or incomplete output for {key}")
         if audit:
             check(checks[key].report(ids[key]), refs[recipe])
@@ -149,7 +173,10 @@ def run(runtime: Qwen4Runtime, refs: dict[str, Any], *, mixed: bool, waves: int,
                   widths={w: sum(len(keys) == w for _, keys in batches) for w in (n-1, n)},
                   elapsed_ns=max(ts[-1] for ts in stamps.values()),
                   drained=memory(runtime), yields=stats["prefill_yields"]-before["prefill_yields"])
-    if not audit:
+    if arrivals is not None:
+        result.update(start_ns=start, arrivals=arrivals, limits=limits, dispatches=dispatches,
+                      output_sha256={k: sha256(json.dumps(v).encode()).hexdigest() for k, v in ids.items()})
+    if not audit or arrivals is not None:
         result.update(submitted_ns=submitted, first_dispatch_ns=first, tokens_ns=stamps,
                       prefill=turns, samples=samples, batches=batches)
     return result
