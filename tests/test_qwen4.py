@@ -634,6 +634,28 @@ def test_segment_replay_restores_capture_state_and_rebinds_new_requests() -> Non
     assert segment.replay(x).tolist() == [62, 62]
     assert fixed.cumulative_length_linear.item() == 6
 
+    with pytest.raises(ValueError, match="capture stream"):
+        RecurrentSegmentGraph(x, cache, 1, 2, execute, experts, warmed=True)
+    stream = torch.cuda.Stream()
+    first = RecurrentSegmentGraph(x, cache, 1, 2, execute, experts, capture_stream=stream)
+    original = fixed
+    cache = cache_with(2)
+    fixed = cache.layers[1]
+    calls = []
+
+    def counted(value: torch.Tensor) -> torch.Tensor:
+        calls.append(1)
+        return execute(value)
+
+    second = RecurrentSegmentGraph(x, cache, 1, 2, counted, experts, capture_stream=stream, warmed=True)
+    assert len(calls) == 1
+    assert second.replay(x).tolist() == [26, 26]
+    assert original.cumulative_length_linear.item() == 6
+    first.replay(x)
+    assert original.cumulative_length_linear.item() == 7
+    assert fixed.cumulative_length_linear.item() == 3
+    assert experts.hits == 8
+
 
 @pytest.mark.skipif(not torch.cuda.is_available() or not torch.version.hip, reason="requires ROCm")
 def test_integer_expert_matches_dequantized_int8_reference() -> None:

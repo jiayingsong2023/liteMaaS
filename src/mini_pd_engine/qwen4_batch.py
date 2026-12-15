@@ -86,7 +86,10 @@ def _attention(x: torch.Tensor, layers: tuple[SparseQSAGraph, ...]) -> torch.Ten
 class BatchedDecode:
     """One bounded capture set. Rebind only to identical private state addresses."""
 
-    def __init__(self, states: list[RequestState]) -> None:
+    def __init__(self, states: list[RequestState], *, capture_stream: torch.cuda.Stream | None = None,
+                 warmed: bool = False) -> None:
+        self.capture_stream = capture_stream
+        self.warmed = warmed
         self.segments: tuple[SegmentedDecode, ...] = tuple(s.segments for s in states if s.segments is not None)
         if (not 2 <= len(states) <= 8 or len(self.segments) != len(states)
                 or len(set(self.segments)) != len(states) or len({id(s.cache) for s in states}) != len(states)):
@@ -145,12 +148,14 @@ class BatchedDecode:
                     sparse.indices.copy_(sparse.select(state.offset + 1))
                 if index not in self.graphs:
                     self.graphs[index] = RecurrentSegmentGraph(
-                        x, self.caches[0], index, index, partial(_attention, layers=layers), first.experts)
+                        x, self.caches[0], index, index, partial(_attention, layers=layers), first.experts,
+                        capture_stream=self.capture_stream, warmed=self.warmed)
                 stop = index + 1
             elif index not in self.graphs:
                 self.graphs[index] = RecurrentSegmentGraph(
                     x, self.caches[0], index, stop, partial(self._span, start=index, stop=stop),
-                    first.experts, extra_caches=self.caches[1:])
+                    first.experts, extra_caches=self.caches[1:],
+                    capture_stream=self.capture_stream, warmed=self.warmed)
             x = self.graphs[index].replay(x)
             index = stop
         first.experts.hits += len(states) * len(body.layers) * body.config.num_experts_per_tok

@@ -545,3 +545,35 @@ def test_adaptive_graph_limit_and_pair_accounting(monkeypatch: pytest.MonkeyPatc
     assert executor.wide_rows == 8 and executor.pair_steps == 0
     executor.discard(0)
     assert not executor.batches
+
+
+def test_graph_warmup_scoped_to_executor_and_width(monkeypatch: pytest.MonkeyPatch) -> None:
+    calls: list[tuple[int, bool, Any]] = []
+
+    class Batch:
+        def __init__(self, states: list[rt.RequestState], *, capture_stream: Any, warmed: bool) -> None:
+            calls.append((len(states), warmed, capture_stream))
+
+        def matches(self, states: list[rt.RequestState]) -> bool:
+            return True
+
+        def step(self, states: list[rt.RequestState], ids: torch.Tensor) -> torch.Tensor:
+            return torch.nn.functional.one_hot(ids, 64).float()
+
+    monkeypatch.setattr(rt, "BatchedDecode", Batch)
+    monkeypatch.setattr(torch.cuda, "Stream", lambda device: object())
+    executor = rt.DecodeExecutor(model(), multi_slot=True, reuse_graph_warmup=True)
+    monkeypatch.setattr(executor, "GROUP_LIMIT", 2)
+    monkeypatch.setattr(executor, "can_batch", lambda states: True)
+    monkeypatch.setattr(executor, "_prepare", lambda state: state.slot)
+    states = [rt.RequestState(str(i), str(i), "t", (0,), 24, cache=object(), slot=i,
+                              lease=SimpleNamespace(slot=i)) for i in range(4)]
+    for ids in ((0, 1), (2, 3), (0, 1, 2), (0, 1), (0, 1)):
+        assert executor.advance_joint([states[i] for i in ids]) == list(ids)
+    assert [c[:2] for c in calls] == [(2, False), (2, True), (3, False), (2, True)]
+    assert len({c[2] for c in calls}) == 1
+    assert executor.warmup_reuses == executor.evictions == 2
+    executor.discard(0)
+    assert not executor.warmed_widths
+    executor.advance_joint(states[:2])
+    assert not calls[-1][1]

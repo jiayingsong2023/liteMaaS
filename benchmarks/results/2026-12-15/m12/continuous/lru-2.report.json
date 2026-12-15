@@ -1,0 +1,223 @@
+{
+  "requests": 48,
+  "completed": 48,
+  "outcomes": {
+    "length": 48
+  },
+  "failures": 0,
+  "audited": 0,
+  "seconds": 293.523219095,
+  "saturated_s": 222.453881532,
+  "outputs": 5888,
+  "tok_s": 20.059741843095296,
+  "quarters": [
+    {
+      "outputs": 763,
+      "itl": {
+        "p50_ms": 148.763633,
+        "p95_ms": 677.376862,
+        "p99_ms": 1687.392427,
+        "p100_ms": 2004.4597
+      },
+      "samples": 1,
+      "full": 0,
+      "median_bytes": {
+        "allocated": 25473313280,
+        "reserved": 29244784640,
+        "device_used": 32977895424,
+        "rss": 20655222784
+      },
+      "full_bytes": {}
+    },
+    {
+      "outputs": 834,
+      "itl": {
+        "p50_ms": 318.618455,
+        "p95_ms": 726.76706,
+        "p99_ms": 1893.958756,
+        "p100_ms": 2090.017273
+      },
+      "samples": 10,
+      "full": 0,
+      "median_bytes": {
+        "allocated": 25523402496.0,
+        "reserved": 31945916416.0,
+        "device_used": 36063383552.0,
+        "rss": 21601087488.0
+      },
+      "full_bytes": {}
+    },
+    {
+      "outputs": 1296,
+      "itl": {
+        "p50_ms": 214.487391,
+        "p95_ms": 501.631577,
+        "p99_ms": 894.974366,
+        "p100_ms": 1044.674904
+      },
+      "samples": 10,
+      "full": 9,
+      "median_bytes": {
+        "allocated": 25530268160.0,
+        "reserved": 34181480448.0,
+        "device_used": 39109120000.0,
+        "rss": 23444211712.0
+      },
+      "full_bytes": {
+        "allocated": 25530763776,
+        "reserved": 34242297856,
+        "device_used": 39142305792,
+        "rss": 23444353024
+      }
+    },
+    {
+      "outputs": 1169,
+      "itl": {
+        "p50_ms": 321.124523,
+        "p95_ms": 600.435257,
+        "p99_ms": 769.946675,
+        "p100_ms": 892.857214
+      },
+      "samples": 11,
+      "full": 11,
+      "median_bytes": {
+        "allocated": 25542195712,
+        "reserved": 34231812096,
+        "device_used": 40337805312,
+        "rss": 23453384704
+      },
+      "full_bytes": {
+        "allocated": 25542195712,
+        "reserved": 34231812096,
+        "device_used": 40337805312,
+        "rss": 23453384704
+      }
+    }
+  ],
+  "saturated_outputs": 4062,
+  "saturated_tok_s": 18.259964591427824,
+  "saturated_completed": 32,
+  "itl": {
+    "p50_ms": 231.531199,
+    "p95_ms": 598.905446,
+    "p99_ms": 917.916689,
+    "p100_ms": 2090.017273
+  },
+  "live_itl": {
+    "p50_ms": 262.126854,
+    "p95_ms": 636.414783,
+    "p99_ms": 1177.674775,
+    "p100_ms": 2090.017273
+  },
+  "max_intervening_decodes": 7,
+  "max_prefill_turns": 2,
+  "multiple_prefill_turns": 2,
+  "worst": {
+    "ns": 2090017273,
+    "request": 5,
+    "previous_record": 417,
+    "record": 421,
+    "prefill_ns": 765774227,
+    "capture_dispatch_ns": 224251423
+  },
+  "intervals_with_capture": 373,
+  "itl_with_capture": {
+    "p50_ms": 640.69195,
+    "p95_ms": 1044.674904,
+    "p99_ms": 2045.604949,
+    "p100_ms": 2090.017273
+  },
+  "itl_without_capture": {
+    "p50_ms": 200.976997,
+    "p95_ms": 396.386062,
+    "p99_ms": 619.304697,
+    "p100_ms": 2004.4597
+  },
+  "queue": {
+    "p50_ms": 47219.771009,
+    "p95_ms": 83456.92023,
+    "p99_ms": 94059.573761,
+    "p100_ms": 94059.573761
+  },
+  "ttft": {
+    "p50_ms": 55181.853123,
+    "p95_ms": 98991.546891,
+    "p99_ms": 105532.877271,
+    "p100_ms": 105532.877271
+  },
+  "widths": {
+    "2": 104,
+    "3": 127,
+    "4": 97,
+    "5": 177,
+    "6": 327,
+    "7": 134,
+    "8": 55
+  },
+  "joint_rows": 5202,
+  "joint_pct": 89.07534246575342,
+  "unique_groups": 62,
+  "captures": 67,
+  "evictions": 43,
+  "invalidated": 0,
+  "warmup_reuses": 0,
+  "rejections": 1,
+  "recaptures": 5,
+  "hits_after_recapture": 60,
+  "cold": {
+    "p50_ms": 491.282639,
+    "p95_ms": 646.021304,
+    "p99_ms": 685.708064,
+    "p100_ms": 685.708064
+  },
+  "warm": {
+    "p50_ms": 108.905344,
+    "p95_ms": 143.630018,
+    "p99_ms": 152.043607,
+    "p100_ms": 245.576171
+  },
+  "cold_s": 32.026578134,
+  "peak_pages": 1465,
+  "free_pages": 3847,
+  "full_cache_samples": 20,
+  "full_cache_bytes": {
+    "allocated": [
+      25529772544,
+      25523862016,
+      25574706176,
+      25566198272
+    ],
+    "reserved": [
+      33550237696,
+      33512488960,
+      34588327936,
+      34231812096
+    ],
+    "rss": [
+      23276257280,
+      23276257280,
+      23461154816,
+      23461154816
+    ],
+    "device_used": [
+      38301839360,
+      38301839360,
+      40905490432,
+      40905490432
+    ]
+  },
+  "drained": {
+    "allocated": 25528822272,
+    "reserved": 33720107008,
+    "peak_allocated": 25981148160,
+    "peak_reserved": 34590425088,
+    "rss": 23483609088,
+    "device_used": 40537821184,
+    "active": 0,
+    "waiting": 0,
+    "pages": 0,
+    "tail_tokens": 0,
+    "caches": 8,
+    "graphs": 644
+  }
+}

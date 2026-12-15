@@ -180,9 +180,14 @@ class DecodeExecutor:
     # Bound physical combinations even under continuous replacement.
     GROUP_LIMIT = 24
 
-    def __init__(self, model: ReferenceModel, *, multi_slot: bool = False) -> None:
+    def __init__(self, model: ReferenceModel, *, multi_slot: bool = False,
+                 reuse_graph_warmup: bool = False) -> None:
         self.model = model
         self.multi_slot = multi_slot
+        self.reuse_graph_warmup = reuse_graph_warmup
+        self.capture_stream: torch.cuda.Stream | None = None
+        self.warmed_widths: set[int] = set()
+        self.warmup_reuses = 0
         self.slots: dict[tuple[int, SegmentedDecode], SegmentedDecode] = {}
         self.batches: OrderedDict[tuple[int, ...], BatchedDecode] = OrderedDict()
         self.evictions = 0
@@ -190,6 +195,7 @@ class DecodeExecutor:
         self.wide_steps = self.wide_rows = self.wide_captures = 0
 
     def discard(self, slot: int) -> None:
+        self.warmed_widths.clear()
         for slots in list(self.batches):
             if slot in slots:
                 del self.batches[slots]
@@ -282,7 +288,17 @@ class DecodeExecutor:
             if batch is None and len(self.batches) >= self.GROUP_LIMIT:
                 self.batches.popitem(last=False)
                 self.evictions += 1
-            batch = self.batches[slots] = BatchedDecode(ordered)
+            if self.reuse_graph_warmup and self.multi_slot:
+                if self.capture_stream is None:
+                    self.capture_stream = torch.cuda.Stream(device=ids.device)
+                # The model and sparse Graph template are fixed for this executor.
+                # Rebuild all bindings even when the stream has seen this shape.
+                warmed = width in self.warmed_widths
+                batch = BatchedDecode(ordered, capture_stream=self.capture_stream, warmed=warmed)
+                self.warmup_reuses += int(warmed)
+            else:
+                batch = BatchedDecode(ordered)
+            self.batches[slots] = batch
             if pair:
                 self.pair_captures += 1
             else:
@@ -290,6 +306,8 @@ class DecodeExecutor:
         self.batches.move_to_end(slots)
         logits = batch.step(ordered, ids)
         values = logits[:, -1].argmax(dim=-1).tolist()
+        if self.capture_stream is not None:
+            self.warmed_widths.add(width)
         if pair:
             self.pair_steps += 1
         else:
@@ -332,6 +350,7 @@ class Qwen4Runtime:
         workspace_bytes_per_slot: int = 512 << 20, max_waiting: int = 0,
         prefill_slice_layers: int = 0, slice_round: bool = False, wide_decode: bool = False,
         adaptive_decode: bool = False, chunk_round: bool = False, stable_slots: bool = False,
+        reuse_graph_warmup: bool = False,
     ) -> None:
         if not 1 <= context_tokens <= model.model.config.max_position_embeddings or min(max_active, decode_burst) < 1:
             raise ValueError("invalid runtime limits")
@@ -351,7 +370,7 @@ class Qwen4Runtime:
         self.stable_slots = stable_slots
         self._pending_round: set[str] = set()
         self._yields = 0
-        self.decode = DecodeExecutor(model, multi_slot=max_active > 2)
+        self.decode = DecodeExecutor(model, multi_slot=max_active > 2, reuse_graph_warmup=reuse_graph_warmup)
         self._owner = get_ident()
         device = model.weights.device
         if paged is None:
@@ -459,6 +478,7 @@ class Qwen4Runtime:
                     retained_wide_graphs=sum(len(b.graphs) for b in self.decode.batches.values())
                     if self._max_active > 2 else 0,
                     joint_groups=len(self.decode.batches), joint_evictions=self.decode.evictions,
+                    joint_warmup_reuses=self.decode.warmup_reuses,
                     **(self.memory.stats() if self.memory else {}),
                     handoffs=self._handoffs, prefill_chunks=self._chunks, prefill_yields=self._yields,
                     decode_steps=self._steps,

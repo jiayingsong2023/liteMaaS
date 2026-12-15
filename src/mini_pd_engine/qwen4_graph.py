@@ -75,7 +75,10 @@ class RecurrentSegmentGraph:
         self, x: torch.Tensor, cache: Any, start: int, stop: int,
         execute: Callable[[torch.Tensor], torch.Tensor], experts: "PackedExpertCache",
         *, static_kv_layers: frozenset[int] = frozenset(), extra_caches: tuple[Any, ...] = (),
+        capture_stream: torch.cuda.Stream | None = None, warmed: bool = False,
     ) -> None:
+        if warmed and capture_stream is None:
+            raise ValueError("warmup reuse requires the original capture stream")
         self.layers = tuple((i, cache.layers[i]) for i in range(start, stop) if i not in static_kv_layers)
         # Paired spans mutate both slots during warmup. Roll back every participant.
         states = tuple(state for owner in (cache, *extra_caches) for index, _ in self.layers
@@ -85,13 +88,14 @@ class RecurrentSegmentGraph:
         self.input = torch.zeros_like(x)
         self.graph = torch.cuda.CUDAGraph()
         current = torch.cuda.current_stream(x.device)
-        stream = torch.cuda.Stream(device=x.device)
+        stream = capture_stream if capture_stream is not None else torch.cuda.Stream(device=x.device)
         stream.wait_stream(current)
         try:
-            with torch.cuda.stream(stream):
-                for _ in range(2):
-                    execute(self.input)
-            current.wait_stream(stream)
+            if not warmed:
+                with torch.cuda.stream(stream):
+                    for _ in range(2):
+                        execute(self.input)
+                current.wait_stream(stream)
             with torch.cuda.graph(self.graph, stream=stream):
                 self.output = execute(self.input)
         finally:
