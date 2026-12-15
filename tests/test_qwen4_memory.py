@@ -270,13 +270,13 @@ def test_runtime_cancel_failure_and_cap(monkeypatch: pytest.MonkeyPatch) -> None
     runtime.submit("right", [2] * 16, 8, tenant="U")
     while runtime._prefill:
         runtime.advance()
-    monkeypatch.setattr(runtime.decode, "can_pair", lambda states: True)
+    monkeypatch.setattr(runtime.decode, "can_batch", lambda states: True)
 
     def fault(states: list[Any]) -> None:
         runtime.decode.advance(states[0])
         raise RuntimeError("failed nested GPU work")
 
-    monkeypatch.setattr(runtime.decode, "advance_pair", fault)
+    monkeypatch.setattr(runtime.decode, "advance_joint", fault)
     with pytest.raises(RuntimeError, match="nested GPU"):
         runtime.advance_batch()
     assert not runtime.memory.caches and not runtime.stats()["active_handles"]

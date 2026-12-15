@@ -18,7 +18,7 @@ CASES = {f"s{i}": (2113, 201+i) for i in range(8)} | {"long": (32253, 113)}
 LIMIT = 128
 
 
-def arguments(description: str, *, concurrent: bool = False) -> argparse.Namespace:
+def arguments(description: str, *, concurrent: bool = False, policy: bool = False) -> argparse.Namespace:
     parser = argparse.ArgumentParser(description=description)
     for key in ("model", "config", "output"):
         parser.add_argument("--"+key, required=True, type=Path)
@@ -27,8 +27,15 @@ def arguments(description: str, *, concurrent: bool = False) -> argparse.Namespa
         parser.add_argument("--slots", required=True, type=int, choices=(4, 8))
         parser.add_argument("--waves", type=int, default=4)
         parser.add_argument("--layers", type=int, default=4, choices=(0, 4))
+    if policy:
+        parser.add_argument("--experiment", choices=("round", "joint", "refill", "endurance"), required=True)
+        parser.add_argument("--pairs", type=int, default=3)
+        parser.add_argument("--seconds", type=int, default=3600)
+        parser.add_argument("--seed", type=int, default=1215)
     parser.set_defaults(context_tokens=32768)
     args = parser.parse_args()
+    if policy and args.pairs < 1:
+        parser.error("expected at least one pair")
     if concurrent and args.waves < 2:
         parser.error("continuous admission requires at least two waves")
     return args

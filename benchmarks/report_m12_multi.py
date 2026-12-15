@@ -13,16 +13,34 @@ from typing import Any
 from run_m12 import distribution
 
 
-def rotation(stamps: dict[str, list[int]], slots: int) -> int:
+def rotation(stamps: dict[str, list[int]], slots: int, batches: list[list[Any]] | None = None) -> int:
     """Rebuild the ready queue from T1 through retirement, independently of dispatch."""
     ready: deque[str] = deque()
     since: dict[str, int] = {}
     steps = most = 0
-    previous = -1
-    for t, key, i in sorted((t, k, i) for k, ts in stamps.items() for i, t in enumerate(ts)):
-        if t <= previous:
-            raise ValueError("non-monotonic or simultaneous scalar events")
-        previous = t
+    grouped = dict(batches or [])
+    if len(grouped) != len(batches or []):
+        raise ValueError("duplicate dispatch time")
+    events: dict[int, dict[str, int]] = {}
+    for k, ts in stamps.items():
+        if any(x >= y for x, y in pairwise(ts)):
+            raise ValueError("non-monotonic stream")
+        for i, t in enumerate(ts):
+            events.setdefault(t, {})[k] = i
+    ordered = []
+    for t, rows in sorted(events.items()):
+        if t in grouped:
+            keys = grouped.pop(t)
+            if len(keys) < 2 or len(keys) != len(rows) or set(keys) != set(rows) or not all(rows.values()):
+                raise ValueError("invalid joint dispatch")
+        elif len(rows) == 1:
+            keys = list(rows)
+        else:
+            raise ValueError("simultaneous scalar events")
+        ordered.extend((k, rows[k]) for k in keys)
+    if grouped:
+        raise ValueError("unmatched joint dispatch")
+    for key, i in ordered:
         if i:
             if not ready or ready.popleft() != key:
                 raise ValueError(f"rotation violation at {key} token {i}")
@@ -55,7 +73,7 @@ def describe(row: dict[str, Any], slots: int) -> dict[str, Any]:
     turns = [turn[-1] for turn in row["prefill"]]
     if turns != sorted(turns) or any(a >= b for *_, a, b in row["prefill"]):
         raise ValueError("invalid Prefill timestamps")
-    peers = rotation(stamps, slots)
+    peers = rotation(stamps, slots, row.get("batches"))
     requests = {}
     all_gaps = []
     blocked = []
@@ -88,12 +106,13 @@ def describe(row: dict[str, Any], slots: int) -> dict[str, Any]:
     if row["mixed"]:
         active = {k: v for k, v in stamps.items() if k != "long"}
         start, stop = submit["long"], stamps["long"][0]
-        result["while_long_prefills"] = overlap(active, start, stop)
+        first_done = min(ts[-1] for ts in active.values())
+        result["while_long_prefills"] = overlap(active, start, min(first_done, stop))
         gaps_by_key = {k: [b-a for a, b in pairwise(ts) if a < stop and b > start] for k, ts in active.items()}
         result["short_itl_during_long"] = distribution([gap for gaps in gaps_by_key.values() for gap in gaps])
         result["short_intervals"] = sum(map(len, gaps_by_key.values()))
         result["during_long_per_stream"] = {k: distribution(gaps) for k, gaps in gaps_by_key.items()}
-        result["common"] = overlap(stamps, stop, min(ts[-1] for ts in stamps.values()))
+        result["common"] = overlap(stamps, stop, min(ts[-1] for ts in stamps.values())) if stop < first_done else None
     else:
         waves = []
         for i in range(len(stamps)//slots):

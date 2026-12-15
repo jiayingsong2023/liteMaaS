@@ -236,7 +236,7 @@ def _two_ready(monkeypatch: pytest.MonkeyPatch) -> rt.Qwen4Runtime:
     runtime.advance_batch()
     runtime.advance_batch()
     assert len(runtime._decode) == 2 and not runtime.pair_ready()
-    monkeypatch.setattr(runtime.decode, "can_pair", lambda states: True)
+    monkeypatch.setattr(runtime.decode, "can_batch", lambda states: True)
     return runtime
 
 
@@ -252,7 +252,7 @@ def test_pair_eos_then_refill_and_timeout(monkeypatch: pytest.MonkeyPatch) -> No
         monkeypatch.setattr(rt, "monotonic", lambda: 3.0)
         return [63, 4]
 
-    monkeypatch.setattr(runtime.decode, "advance_pair", pair)
+    monkeypatch.setattr(runtime.decode, "advance_joint", pair)
     a, b = runtime.advance_batch()
     assert a.finish_reason == "stop" and a.token_index == 2
     assert b.token_id == 4 and b.finish_reason is None
@@ -271,7 +271,7 @@ def test_pair_partial_failure_releases_both_and_preserves_waiter(monkeypatch: py
         states[0].cache.append(99)
         raise RuntimeError("after first write")
 
-    monkeypatch.setattr(runtime.decode, "advance_pair", fail)
+    monkeypatch.setattr(runtime.decode, "advance_joint", fail)
     with pytest.raises(RuntimeError, match="after first write"):
         runtime.advance_batch()
     assert runtime.stats()["active_handles"] == 0 and runtime.stats()["reserved_tokens"] == 3
@@ -288,7 +288,7 @@ def test_pair_deadline_after_execution(monkeypatch: pytest.MonkeyPatch) -> None:
         monkeypatch.setattr(rt, "monotonic", lambda: 3.0)
         return values
 
-    monkeypatch.setattr(runtime.decode, "advance_pair", pair)
+    monkeypatch.setattr(runtime.decode, "advance_joint", pair)
     a, b = runtime.advance_batch()
     assert b.finish_reason == "timeout" and b.token_id is None and a.token_id == 4
     assert [runtime.advance().token_id for _ in range(5)] == [8, 16, 32, 0, 0]
@@ -348,3 +348,84 @@ def test_m12_trace_crosses_first_token(monkeypatch: pytest.MonkeyPatch) -> None:
     trial(runtime, {"a": [1], "b": [2]}, 5, batch=False, audit=False, trace=raw)
     assert [turn[:4] for turn in raw["prefill"]] == [["a", 0, 0, 4], ["b", 0, 0, 4]]
     assert summarize(raw)["a_decodes_before_b"] == 2
+
+
+@pytest.mark.parametrize("width", [4, 8])
+def test_wide_fifo_and_failed_group(width: int, monkeypatch: pytest.MonkeyPatch) -> None:
+    runtime = rt.Qwen4Runtime(model(), context_tokens=32, max_active=width, max_waiting=1,
+                              decode_burst=1, wide_decode=True, slice_round=True)
+    for i in range(width):
+        runtime.submit(str(i), [1], 24, tenant="a", ignore_eos=True)
+    while runtime._prefill:
+        runtime.advance()
+    runtime.submit("next", [3], 1, tenant="b")
+    assert not runtime.joint_width()
+    monkeypatch.setattr(runtime.decode, "can_batch", lambda states: True)
+    assert runtime.joint_width() == width
+    order = list(runtime._decode)
+    runtime._pending_round = {runtime._requests[key].attempt_id for key in order}
+    monkeypatch.setattr(runtime.decode, "advance_joint", lambda states: [runtime.decode.advance(s) for s in states])
+    assert [e.request_id for e in runtime.advance_batch()] == order
+    assert not runtime._pending_round and list(runtime._decode) == order
+    runtime._requests[order[1]].deadline = 0
+    assert runtime.joint_width() == 0
+    assert runtime.advance_batch()[0].request_id == order[0]
+    assert runtime.advance_batch()[0].finish_reason == "timeout"
+    assert runtime.next_request == "next" and runtime.advance_batch()[0].finish_reason == "length"
+    assert runtime.joint_width() == width-1
+
+    def fail(states: list[rt.RequestState]) -> list[int]:
+        runtime.decode.advance(states[0])
+        raise RuntimeError("failed group")
+
+    monkeypatch.setattr(runtime.decode, "advance_joint", fail)
+    with pytest.raises(RuntimeError, match="failed group"):
+        runtime.advance_batch()
+    assert not runtime.next_request and not runtime.stats()["active_handles"]
+
+
+def test_snapshot_removes_cancelled_attempts(monkeypatch: pytest.MonkeyPatch) -> None:
+    runtime = rt.Qwen4Runtime(model(), context_tokens=32, max_active=4, decode_burst=1, slice_round=True)
+    attempts = {k: runtime.submit(k, [1], 24, tenant="a", ignore_eos=True) for k in "abc"}
+    while runtime._prefill:
+        runtime.advance()
+    runtime.submit("p", [1], 1, tenant="p")
+    if runtime.next_request != "p":
+        runtime.advance()
+
+    def pause(state: rt.RequestState, *, layer_budget: int) -> None:
+        state.partial = object()
+
+    monkeypatch.setattr(runtime.prefill, "advance", pause)
+    assert runtime.advance() is None
+    order = list(runtime._decode)
+    assert runtime._pending_round == set(attempts.values())
+    assert runtime.advance().request_id == order[0]
+    assert runtime.cancel(order[1], attempts[order[1]])
+    runtime.submit(order[1], [3], 1, tenant="other")
+    assert runtime.advance().request_id == order[2]
+    assert not runtime._pending_round and runtime.next_request == "p"
+
+
+@pytest.mark.parametrize("mode", ["cancel", "timeout", "error"])
+def test_fault_workload(mode: str, monkeypatch: pytest.MonkeyPatch) -> None:
+    from pathlib import Path
+    from random import Random
+
+    monkeypatch.syspath_prepend(str(Path(__file__).resolve().parents[1] / "benchmarks"))
+    import m12_faults as faults
+    from run_m9 import drained
+
+    runtime = rt.Qwen4Runtime(model(), context_tokens=32, max_active=4, max_waiting=4)
+    monkeypatch.setattr(faults, "LIMIT", 24)
+    monkeypatch.setattr(faults, "make_prompt", lambda *a: [0])
+    monkeypatch.setattr(faults, "memory", lambda r: {})
+    monkeypatch.setattr(faults, "verify_drain", lambda r, **kw: drained(r))
+    monkeypatch.setattr(torch.cuda, "reset_peak_memory_stats", lambda: None)
+    monkeypatch.setattr(runtime.decode, "can_batch", lambda states: True)
+    monkeypatch.setattr(faults.BatchedDecode, "step", lambda states: [runtime.decode.advance(s) for s in states])
+    monkeypatch.setattr(runtime.decode, "advance_joint", lambda states: faults.BatchedDecode.step(states))
+    result = faults.interrupt(runtime, {k: {"output_ids": [0]*24} for k in faults.CASES}, mode, Random(1215))
+    assert result["stats"]["admission_rejections"] == 1
+    assert len(result["interrupted"]) == (4 if mode == "error" else 1)
+    assert all(len(result["tokens_ns"][str(i)]) == 24 for i in range(4, 8))

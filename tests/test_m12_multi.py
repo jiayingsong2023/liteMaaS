@@ -138,3 +138,41 @@ def test_benchmark_entry_points(tmp_path: Path, monkeypatch: pytest.MonkeyPatch)
     monkeypatch.setattr(sys, "argv", args+["--waves", "1"])
     with pytest.raises(SystemExit):
         multi.main()
+
+
+def test_replay_wide_joint_order_and_no_common_window() -> None:
+    from report_m12_multi import describe, rotation
+
+    stamps = {"b": [1, 3, 4], "a": [2, 3, 4], "long": [5, 6, 7]}
+    batches = [[3, ["b", "a"]], [4, ["b", "a"]]]
+    assert rotation(stamps, 3, batches) == 1
+    with pytest.raises(ValueError, match="rotation"):
+        rotation(stamps, 3, [[3, ["a", "b"]], batches[1]])
+    with pytest.raises(ValueError, match="invalid joint"):
+        rotation(stamps, 3, [[3, ["a", "a"]], batches[1]])
+    row = dict(mixed=True, tokens_ns=stamps, batches=batches, prefill=[], elapsed_ns=7,
+               submitted_ns={"b": 0, "a": 0, "long": 2}, first_dispatch_ns={"b": 0, "a": 1, "long": 2})
+    metrics = describe(row, 3)
+    assert metrics["common"] is None
+    assert metrics["while_long_prefills"]["counts"] == {"a": 2, "b": 2}
+
+
+def test_policy_protocol(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    import run_m12_policy as policy
+
+    path = tmp_path / "result"
+    controls = tmp_path / "control"
+    controls.write_text('{"controls": {}, "environment": {}}')
+    monkeypatch.setattr(sys, "argv", ["policy", "--slots", "8", "--controls", str(controls), "--model", "fake",
+                                     "--config", "fake", "--experiment", "endurance", "--output", str(path)])
+    monkeypatch.setattr(policy, "metadata", lambda _: {})
+    monkeypatch.setattr(policy, "load_model", lambda _: nullcontext(None))
+    monkeypatch.setattr(policy, "Qwen4Runtime", lambda *args, **kw: SimpleNamespace())
+    monkeypatch.setattr(policy, "run", lambda *args, **kw: dict(elapsed_ns=10**9, yields=1, widths={}, captures=1))
+    monkeypatch.setattr(policy, "interrupt", lambda e, c, mode, rng: dict(mode=mode, elapsed_ns=1200*10**9, drained={}))
+    policy.main()
+    result = json.loads(path.read_text())
+    assert result["active_ns"] == 3615*10**9
+    assert len(result["rows"]) == 20 and sorted(f["mode"] for f in result["faults"]) == ["cancel", "error", "timeout"]
+    assert policy.schedule("round", 1) == [(True, "single"), (True, "round")]
+    assert policy.schedule("refill", 2) == [(False, "wide"), (False, "round")]

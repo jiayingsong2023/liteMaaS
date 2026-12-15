@@ -13,7 +13,7 @@ import torch
 
 from m9_baseline import Audit, CHUNK, LENGTHS, _raw, check, load_model, make_prompt
 from run_m9 import drained, expected
-from mini_pd_engine.qwen4_batch import PairedDecode
+from mini_pd_engine.qwen4_batch import BatchedDecode
 from mini_pd_engine.qwen4_graph import _state_tensors
 from mini_pd_engine.qwen4_runtime import Qwen4Runtime, RequestState
 
@@ -49,9 +49,9 @@ def trial(
     snapshots = {}
     before = runtime.stats()
     observed = 0
-    original = PairedDecode.step
+    original = BatchedDecode.step
 
-    def record(pair: PairedDecode, states: list[RequestState], ids: torch.Tensor) -> torch.Tensor:
+    def record(pair: BatchedDecode, states: list[RequestState], ids: torch.Tensor) -> torch.Tensor:
         nonlocal observed
         logits = original(pair, states, ids)
         if logits.shape[:2] != (2, 1):
@@ -78,7 +78,7 @@ def trial(
         raise RuntimeError("expected one queued arrival")
     cancelled = False
     pairs = 0
-    with patch.object(PairedDecode, "step", record) if audit else nullcontext():
+    with patch.object(BatchedDecode, "step", record) if audit else nullcontext():
         while name := runtime.next_request:
             first.setdefault(name, perf_counter_ns() - start)
             paired = batch and runtime.pair_ready()

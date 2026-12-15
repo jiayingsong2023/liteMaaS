@@ -1,6 +1,6 @@
-"""Two independent paged Decode streams in one set of HIP Graphs.
+"""Independent paged Decode streams in one set of HIP Graphs.
 
-Row i is slot i in this capture. Only stateless operators share a launch.
+Rows follow sorted physical slots. Only stateless operators share a launch.
 Q8's verify flag selects the existing row-preserving integer projection.
 No temporal verification, draft tokens or shared recurrence are involved.
 """
@@ -83,13 +83,14 @@ def _attention(x: torch.Tensor, layers: tuple[SparseQSAGraph, ...]) -> torch.Ten
     return _finish(first.layer, block, x, torch.cat([s.inject for s in layers]))
 
 
-class PairedDecode:
+class BatchedDecode:
     """One bounded capture set. Rebind only to identical private state addresses."""
 
     def __init__(self, states: list[RequestState]) -> None:
         self.segments: tuple[SegmentedDecode, ...] = tuple(s.segments for s in states if s.segments is not None)
-        if len(states) != 2 or len(self.segments) != 2 or self.segments[0] is self.segments[1]:
-            raise ValueError("expected two private sparse Graph slots")
+        if (len(states) not in (2, 3, 4, 7, 8) or len(self.segments) != len(states)
+                or len(set(self.segments)) != len(states) or len({id(s.cache) for s in states}) != len(states)):
+            raise ValueError("expected private sparse Graph slots")
         self.caches = tuple(s.cache for s in states)
         self.graphs: dict[int, RecurrentSegmentGraph] = {}
         self.addresses = self._addresses()

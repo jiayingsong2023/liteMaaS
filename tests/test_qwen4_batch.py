@@ -8,15 +8,17 @@ from mini_pd_engine.qwen4_qsa import indexed_attention
 
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="GPU")
 @pytest.mark.parametrize("selection", [1, 2051])
-def test_heterogeneous_attention(selection: int) -> None:
+@pytest.mark.parametrize("width", [2, 3, 4, 7, 8])
+def test_heterogeneous_attention(selection: int, width: int) -> None:
     rng = torch.Generator(device="cuda").manual_seed(702)
     arena = torch.randn((2, 1, 2, 128, 256), generator=rng, device="cuda", dtype=torch.bfloat16)
-    q = torch.randn((2, 16, 1, 256), generator=rng, device="cuda", dtype=torch.bfloat16)
-    table = torch.tensor([[6, 0, -1, -1], [3, 1, 5, 2]], device="cuda", dtype=torch.int32)
-    positions = torch.tensor([16, 52], device="cuda")
-    ids = torch.arange(selection, device="cuda", dtype=torch.int32).repeat(2, 1)
+    q = torch.randn((width, 16, 1, 256), generator=rng, device="cuda", dtype=torch.bfloat16)
+    table = torch.tensor([[6, 0, -1, -1], [3, 1, 5, 2]]*4, device="cuda", dtype=torch.int32)[:width]
+    lengths = (17, 53, 30, 60, 20, 50, 31, 64)[:width]
+    positions = torch.tensor(lengths, device="cuda")-1
+    ids = torch.arange(selection, device="cuda", dtype=torch.int32).repeat(width, 1)
     actual = indexed_attention(q, *arena, ids, 0.0625, position=positions, page_table=table, logical_length=64)
-    for i, length in enumerate((17, 53)):
+    for i, length in enumerate(lengths):
         expected = indexed_attention(q[i:i+1], *arena, ids[i], 0.0625, position=positions[i:i+1],
                                      page_table=table[i], logical_length=64)
         assert torch.equal(actual[i:i+1].view(torch.int16), expected.view(torch.int16))
@@ -54,7 +56,7 @@ def test_joint_expert_routes() -> None:
 
 
 def test_reject_invalid_groups_and_graph_shape() -> None:
-    from mini_pd_engine.qwen4_batch import PairedDecode, routed_projections
+    from mini_pd_engine.qwen4_batch import BatchedDecode, routed_projections
     from mini_pd_engine.qwen4_int8 import integer_projection
 
     with pytest.raises(ValueError, match="route groups"):
@@ -62,7 +64,7 @@ def test_reject_invalid_groups_and_graph_shape() -> None:
     with pytest.raises(ValueError, match="eight resident routes"):
         routed_projections(torch.empty(2, 2048), torch.empty(0), torch.empty(2, 4), False)
     with pytest.raises(ValueError, match="private"):
-        PairedDecode([])
+        BatchedDecode([])
     with pytest.raises(ValueError, match="per-request"):
         indexed_attention(torch.empty(2, 16, 1, 256), *torch.empty(2, 1, 2, 16, 256), None, 1.0)
 

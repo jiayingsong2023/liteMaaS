@@ -1,4 +1,4 @@
-"""M12 scalar round robin under mixed arrivals and sustained FIFO replenishment."""
+"""M12 Decode under mixed arrivals and sustained FIFO replenishment."""
 
 from contextlib import nullcontext
 from hashlib import sha256
@@ -7,13 +7,15 @@ import os
 from pathlib import Path
 from time import perf_counter_ns
 from typing import Any
+from unittest.mock import patch
 
 import torch
 
 from m9_baseline import Audit, check, load_model, make_prompt
 from m12_controls import CASES, LIMIT, arguments, metadata
 from run_m9 import drained
-from mini_pd_engine.qwen4_runtime import Qwen4Runtime
+from mini_pd_engine.qwen4_batch import BatchedDecode
+from mini_pd_engine.qwen4_runtime import Qwen4Runtime, RequestState
 
 
 def memory(runtime: Qwen4Runtime) -> dict[str, int]:
@@ -28,14 +30,15 @@ def memory(runtime: Qwen4Runtime) -> dict[str, int]:
                 rss=rss*os.sysconf("SC_PAGE_SIZE"), device_used=vram,
                 active=len(pool.active), waiting=len(runtime._waiting),
                 pages=pool.capacity-len(pool.free), tail_tokens=pool.tail_tokens(), caches=len(pool.caches),
-                graphs=sum(len(x.graphs)+len(x.sparse) for x in slots))
+                graphs=sum(len(x.graphs)+len(x.sparse) for x in slots)
+                + sum(len(batch.graphs) for batch in runtime.decode.batches.values()))
 
 
-def verify_drain(runtime: Qwen4Runtime) -> dict[str, int]:
+def verify_drain(runtime: Qwen4Runtime, *, rejections: int = 0) -> dict[str, int]:
     stats = drained(runtime)
     pool = runtime.memory
-    if (pool is None or stats["waiting"] or stats["state_slots"] or stats["paired_steps"]
-            or stats["admission_rejections"] or stats["page_failures"]
+    if (pool is None or stats["waiting"] or stats["state_slots"] or stats["paired_steps"] or runtime._pending_round
+            or stats["admission_rejections"] != rejections or stats["page_failures"]
             or sorted(pool.free) != list(range(pool.capacity))
             or sorted(pool.slots) != list(range(runtime._max_active))
             or pool.tables.ne(-1).any().item()):
@@ -58,6 +61,23 @@ def run(runtime: Qwen4Runtime, refs: dict[str, Any], *, mixed: bool, waves: int,
     submitted: dict[str, int] = {}
     turns = []
     samples = []
+    batches = []
+    observed = 0
+    step = BatchedDecode.step
+
+    def record(batch: BatchedDecode, states: list[RequestState], tokens: torch.Tensor) -> torch.Tensor:
+        nonlocal observed
+        logits = step(batch, states, tokens)
+        if logits.shape[:2] != (len(states), 1):
+            raise RuntimeError("missing joint logits")
+        for i, state in enumerate(states):
+            checker = checks[state.request_id]
+            for sparse in batch.segments[i].sparse.values():
+                checker.selection(sparse.indices)
+            checker.logits(logits[i:i+1])
+        observed += len(states)
+        return logits
+
     slots: dict[str, int] = {}
     torch.cuda.synchronize()
     torch.cuda.reset_peak_memory_stats()
@@ -85,27 +105,38 @@ def run(runtime: Qwen4Runtime, refs: dict[str, Any], *, mixed: bool, waves: int,
             offset = state.offset
             layer = state.partial.layer if state.partial else 0
             del state
-        with checks[key].capture() if audit else nullcontext():
+        width = runtime.joint_width() if decoding else 0
+        capture = nullcontext()
+        if audit:
+            capture = patch.object(BatchedDecode, "step", record) if width else checks[key].capture()
+        with capture:
             events = runtime.advance_batch()
         end = perf_counter_ns()-start
         if not decoding:
             turns.append([key, offset, layer, now, end])
         if not events and not decoding:
             continue
-        if len(events) != 1:
-            raise RuntimeError("expected a single row")
-        event, = events
-        if (event.request_id != key or event.attempt_id != attempts[key] or event.token_id is None
-                or event.token_index != len(ids[key])
-                or event.finish_reason != ("length" if event.token_index == LIMIT-1 else None)):
-            raise RuntimeError("wrong row, attempt, sequence or termination")
-        stamps[key].append(end)
-        ids[key].append(event.token_id)
-        if event.token_index in (0, LIMIT//2, LIMIT-1):
-            samples.append(dict(key=key, index=event.token_index, ns=end, **memory(runtime)))
+        if len(events) != (width or 1) or events[0].request_id != key:
+            raise RuntimeError("unexpected Decode group")
+        if width:
+            batches.append([end, [e.request_id for e in events]])
+        for event in events:
+            name = event.request_id
+            if (event.attempt_id != attempts[name] or event.token_id is None
+                    or event.token_index != len(ids[name])
+                    or event.finish_reason != ("length" if event.token_index == LIMIT-1 else None)):
+                raise RuntimeError("wrong attempt, sequence or termination")
+            stamps[name].append(end)
+            ids[name].append(event.token_id)
+            if event.token_index in (0, LIMIT//2, LIMIT-1):
+                samples.append(dict(key=name, index=event.token_index, ns=end, **memory(runtime)))
         if mixed and "long" not in attempts and all(len(ids[k]) >= 8 for k in attempts):
             submit("long")
     stats = verify_drain(runtime)
+    rows = sum(len(keys) for _, keys in batches)
+    if (rows != stats["wide_rows"]-before["wide_rows"] or (audit and observed != rows)
+            or bool(rows) != runtime.wide_decode):
+        raise RuntimeError("incorrect wide Decode coverage")
     if stats["decode_steps"]-before["decode_steps"] != len(jobs)*(LIMIT-1):
         raise RuntimeError("missing Decode steps")
     for key, recipe in jobs.items():
@@ -114,11 +145,13 @@ def run(runtime: Qwen4Runtime, refs: dict[str, Any], *, mixed: bool, waves: int,
         if audit:
             check(checks[key].report(ids[key]), refs[recipe])
     result = dict(mixed=mixed, audit=audit, jobs=jobs, slots=slots, stats=stats, initial=initial,
+                  joint_rows=rows, observed_rows=observed, captures=stats["wide_captures"]-before["wide_captures"],
+                  widths={w: sum(len(keys) == w for _, keys in batches) for w in (n-1, n)},
                   elapsed_ns=max(ts[-1] for ts in stamps.values()),
                   drained=memory(runtime), yields=stats["prefill_yields"]-before["prefill_yields"])
     if not audit:
         result.update(submitted_ns=submitted, first_dispatch_ns=first, tokens_ns=stamps,
-                      prefill=turns, samples=samples)
+                      prefill=turns, samples=samples, batches=batches)
     return result
 
 
