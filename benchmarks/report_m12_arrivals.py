@@ -1,7 +1,8 @@
 """Validate fixed arrivals, replay FIFO and align dispatch windows with APU samples."""
 
 import argparse
-from collections import Counter, defaultdict
+from bisect import bisect_right
+from collections import Counter, OrderedDict, defaultdict
 from hashlib import sha256
 from itertools import pairwise
 import json
@@ -35,9 +36,11 @@ def verify(row: dict[str, Any], slots: int, refs: dict[str, Any]) -> None:
     dispatches = row["dispatches"]
     widths = Counter(len(keys) for _, keys in row["batches"])
     joint = sum(k*v for k, v in widths.items())
-    if (not widths.keys() <= {slots-1, slots} or bool(widths) != row["wide"]
+    adaptive = row.get("arm") in ("adaptive", "boundary")
+    allowed = range(2, slots+1) if adaptive else (slots-1, slots)
+    if (not widths.keys() <= set(allowed) or bool(widths) != row["wide"]
             or joint != row["joint_rows"] or (row["audit"] and row["observed_rows"] != joint)
-            or row["widths"] != {str(w): widths[w] for w in (slots-1, slots)}):
+            or row["widths"] != {str(w): widths[w] for w in allowed}):
         raise ValueError("joint execution does not match policy")
     if (not dispatches or any(a >= b for a, b, _ in dispatches)
             or any(a[1] > b[0] for a, b in pairwise(dispatches))
@@ -66,6 +69,55 @@ def gap_breakdown(row: dict[str, Any]) -> dict[str, Any]:
     return result
 
 
+def replay_groups(rows: list[dict[str, Any]], slots: int, capacity: int, *, stable: bool) -> dict[str, int]:
+    """Replay the same dispatches with a physical-slot permutation after each drain.
+
+    This estimates misses only. Each recorded workload fills all slots before
+    its first completion and never drains again until the end of the trial.
+    """
+    groups: OrderedDict[tuple[int, ...], None] = OrderedDict()
+    order = list(range(slots))
+    hits = misses = evicted = warm_misses = 0
+    for row in rows:
+        assigned = row["slots"]
+        arrivals = list(row["arrivals"])
+        if ([assigned[k] for k in arrivals[:slots]] != list(range(slots))
+                or max(row["submitted_ns"][k] for k in arrivals[:slots])
+                >= min(ts[-1] for ts in row["tokens_ns"].values())):
+            raise ValueError("expected a full initial cohort")
+        before = misses
+        for _, keys in row["batches"]:
+            group = tuple(sorted(order[assigned[k]] for k in keys))
+            if len(set(group)) != len(keys):
+                raise ValueError("aliased physical slot")
+            if group in groups:
+                hits += 1
+                groups.move_to_end(group)
+            else:
+                misses += 1
+                if len(groups) == capacity:
+                    groups.popitem(last=False)
+                    evicted += 1
+                groups[group] = None
+        if not row["audit"]:
+            warm_misses += misses-before
+        if stable:
+            if (row["captures"] != misses-before or row["stats"]["joint_groups"] != len(groups)
+                    or row["stats"]["joint_evictions"] != evicted):
+                raise ValueError("physical Graph accounting mismatch")
+        else:
+            # A replacement in the same slot supersedes the earlier release.
+            ties = {t: members for t, members in row["batches"]}
+            released = {}
+            for key, ts in row["tokens_ns"].items():
+                last = ts[-1]
+                when = (last, ties.get(last, [key]).index(key))
+                slot = order[assigned[key]]
+                released[slot] = max(when, released.get(slot, (0, 0)))
+            order = sorted(released, key=released.__getitem__, reverse=True)
+    return dict(hits=hits, misses=misses, timed_misses=warm_misses, evictions=evicted, retained=len(groups))
+
+
 def metrics(row: dict[str, Any], meter: Meter) -> dict[str, Any]:
     stamps = row["tokens_ns"]
     arrivals = {k: ms*10**6 for k, (ms, _) in row["arrivals"].items()}
@@ -78,7 +130,7 @@ def metrics(row: dict[str, Any], meter: Meter) -> dict[str, Any]:
         durations["prefill" if not w else "scalar" if w == 1 else "joint"] += b-a
         if w == 1:
             ready = [k for k, ts in stamps.items() if ts[0] <= a < ts[-1]]
-            if len(ready) < slots-1:
+            if len(ready) < min(map(int, row["widths"])):
                 scalar["below_width"] += 1
             elif "chat" in ready:
                 scalar["with_short_prompt"] += 1
@@ -101,6 +153,13 @@ def metrics(row: dict[str, Any], meter: Meter) -> dict[str, Any]:
         result["joint_ms_per_row"] = 1e3*result["joint_s"]/row["joint_rows"]
     result.update(meter.window(start, start+end))
     result["gb_per_output"] = result["total_gbs"]/result["tok_s"]
+    if "arm" in row:
+        turns = [step[-1] for step in row["prefill"]]
+        counts = [bisect_right(turns, y)-bisect_right(turns, x) for ts in stamps.values()
+                  for x, y in pairwise(ts)]
+        result.update(multiple_turns=sum(c > 1 for c in counts), max_turns=max(counts),
+                      peak_reserved_gib=row["drained"]["peak_reserved"]/2**30,
+                      groups=row["stats"]["joint_groups"], evictions=row["stats"]["joint_evictions"])
     # A contiguous endpoint with no remaining Prefill. Skip three filter time constants.
     tail = row["prefill"][-1][-1]+3_000_000_000
     if end-tail > 1_000_000_000:
@@ -152,6 +211,14 @@ def report(source: Path, controls: Path, extra: Path) -> dict[str, Any]:
     expected = [(i, scenario, wide) for i in range(data["pairs"]+1) for scenario in data["scenarios"]
                 for wide in ([False, True] if i%2 else [True, False])]
     rows = data["rows"]
+    adaptive = data.get("experiment") == "adaptive"
+    if adaptive:
+        names = ["adaptive", "boundary", "wide"]
+        arms = [names[(i+j)%3] for i in range(data["pairs"]+1) for _ in data["scenarios"] for j in range(3)]
+        expected = [(i, scenario, True) for i in range(data["pairs"]+1) for scenario in data["scenarios"]
+                    for _ in range(3)]
+        if not data["stable_slots"] or [r["arm"] for r in rows] != arms:
+            raise ValueError("unexpected adaptive trial order")
     if (not rows or data["pairs"] < 1 or data["layers"] != 4
             or [(r["trial"], r["scenario"], r["wide"]) for r in rows] != expected
             or any(r["audit"] != (r["trial"] == 0) for r in rows)
@@ -166,12 +233,16 @@ def report(source: Path, controls: Path, extra: Path) -> dict[str, Any]:
         if row["stats"]["decode_steps"] != steps:
             raise ValueError("Decode step count mismatch")
         if not row["audit"]:
-            key = row["scenario"]+("/wide" if row["wide"] else "/round")
+            key = row["scenario"]+"/"+(row["arm"] if adaptive else "wide" if row["wide"] else "round")
             trials[key].append(metrics(row, meter))
             gaps[key].append(gap_breakdown(row))
     medians = {key: {k: median(r[k] for r in series) for k in series[0] if all(k in r for r in series)}
                for key, series in trials.items()}
-    return dict(slots=n, meter=meter.summary(), medians=medians, trials=trials, gaps=gaps,
+    detail = {}
+    if adaptive:
+        detail["groups"] = dict(stable=replay_groups(rows, n, 24, stable=True),
+                                simulated_lifo=replay_groups(rows, n, 24, stable=False))
+    return dict(slots=n, meter=meter.summary(), medians=medians, trials=trials, gaps=gaps, **detail,
                 audited=sum(len(r["jobs"]) for r in rows if r["audit"]),
                 timed=sum(len(r["jobs"]) for r in rows if not r["audit"]),
                 timed_outputs=sum(sum(r["limits"].values()) for r in rows if not r["audit"]))
@@ -180,11 +251,13 @@ def report(source: Path, controls: Path, extra: Path) -> dict[str, Any]:
 def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--controls", type=Path, required=True)
+    parser.add_argument("--arrival-dir", type=Path, help="original controls and APU calibration directory")
     parser.add_argument("traces", nargs="+", type=Path)
     args = parser.parse_args()
     for path in args.traces:
-        calibration(path.parent/"calibration.json")
-        result = report(path, args.controls, path.parent/"extra.json")
+        base = args.arrival_dir or path.parent
+        calibration(base/"calibration.json")
+        result = report(path, args.controls, base/"extra.json")
         path.with_suffix(".report.json").write_text(json.dumps(result, indent=2)+"\n")
         print(path, result["meter"], result["timed_outputs"])
 

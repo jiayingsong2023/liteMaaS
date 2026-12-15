@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from collections import deque
+from collections import OrderedDict, deque
 from collections.abc import Callable
 from dataclasses import dataclass, field
 from math import isfinite
@@ -177,12 +177,15 @@ def _new_graph_slot(template: SegmentedDecode) -> SegmentedDecode:
 class DecodeExecutor:
     """Slots survive normal request completion. Failed slots are discarded."""
 
-    def __init__(self, model: ReferenceModel) -> None:
+    # Bound physical combinations even under continuous replacement.
+    GROUP_LIMIT = 24
+
+    def __init__(self, model: ReferenceModel, *, multi_slot: bool = False) -> None:
         self.model = model
+        self.multi_slot = multi_slot
         self.slots: dict[tuple[int, SegmentedDecode], SegmentedDecode] = {}
-        # The scheduler admits only all slots or all but one: at most N+1
-        # sets of Graphs. A reordered queue reuses its physical bindings.
-        self.batches: dict[tuple[int, ...], BatchedDecode] = {}
+        self.batches: OrderedDict[tuple[int, ...], BatchedDecode] = OrderedDict()
+        self.evictions = 0
         self.pair_steps = self.pair_captures = 0
         self.wide_steps = self.wide_rows = self.wide_captures = 0
 
@@ -249,7 +252,7 @@ class DecodeExecutor:
         return token
 
     def can_batch(self, states: list[RequestState]) -> bool:
-        if len(states) not in (2, 3, 4, 7, 8) or not self.model.supports_verification or not self.model.host_ple:
+        if not 2 <= len(states) <= 8 or not self.model.supports_verification or not self.model.host_ple:
             return False
         cfg = self.model.model.config
         if (cfg.hidden_size, cfg.hc_count, cfg.num_experts_per_tok) != (2048, 4, 8):
@@ -274,15 +277,20 @@ class DecodeExecutor:
         ordered = [by_slot[k] for k in slots]
         ids = torch.tensor([[self._prepare(s)] for s in ordered], dtype=torch.long, device=self.model.weights.device)
         batch = self.batches.get(slots)
+        pair = width == 2 and not self.multi_slot
         if batch is None or not batch.matches(ordered):
+            if batch is None and len(self.batches) >= self.GROUP_LIMIT:
+                self.batches.popitem(last=False)
+                self.evictions += 1
             batch = self.batches[slots] = BatchedDecode(ordered)
-            if width == 2:
+            if pair:
                 self.pair_captures += 1
             else:
                 self.wide_captures += 1
+        self.batches.move_to_end(slots)
         logits = batch.step(ordered, ids)
         values = logits[:, -1].argmax(dim=-1).tolist()
-        if width == 2:
+        if pair:
             self.pair_steps += 1
         else:
             self.wide_steps += 1
@@ -323,6 +331,7 @@ class Qwen4Runtime:
         paged: bool | None = None, page_size: int = 16, memory_budget_bytes: int | None = None,
         workspace_bytes_per_slot: int = 512 << 20, max_waiting: int = 0,
         prefill_slice_layers: int = 0, slice_round: bool = False, wide_decode: bool = False,
+        adaptive_decode: bool = False, chunk_round: bool = False, stable_slots: bool = False,
     ) -> None:
         if not 1 <= context_tokens <= model.model.config.max_position_embeddings or min(max_active, decode_burst) < 1:
             raise ValueError("invalid runtime limits")
@@ -336,10 +345,13 @@ class Qwen4Runtime:
             raise ValueError("invalid Prefill layer budget")
         self.prefill_slice_layers = prefill_slice_layers
         self.slice_round = slice_round
-        self.wide_decode = wide_decode
+        self.wide_decode = wide_decode or adaptive_decode
+        self.adaptive_decode = adaptive_decode
+        self.chunk_round = chunk_round
+        self.stable_slots = stable_slots
         self._pending_round: set[str] = set()
         self._yields = 0
-        self.decode = DecodeExecutor(model)
+        self.decode = DecodeExecutor(model, multi_slot=max_active > 2)
         self._owner = get_ident()
         device = model.weights.device
         if paged is None:
@@ -417,6 +429,10 @@ class Qwen4Runtime:
 
     def _activate(self, state: RequestState) -> None:
         if self.memory is not None:
+            # Repeated bursts should bind the same cohorts to the same Graphs.
+            # Never reorder an occupied slot or alter the page free list.
+            if self.stable_slots and not self._requests:
+                self.memory.slots.sort(reverse=True)
             state.lease = self.memory.reserve(state.reservation)
         self._requests[state.request_id] = state
         self._reserved += state.reservation
@@ -436,10 +452,13 @@ class Qwen4Runtime:
                     occupied_slots=len(self.memory.active) if self.memory else self._max_active - len(self._free),
                     retained_graphs=len(self.decode.slots), admission_rejections=self._rejections,
                     paired_steps=self.decode.pair_steps, paired_captures=self.decode.pair_captures,
-                    retained_pair_graphs=sum(len(b.graphs) for k, b in self.decode.batches.items() if len(k) == 2),
+                    retained_pair_graphs=sum(len(b.graphs) for b in self.decode.batches.values())
+                    if self._max_active == 2 else 0,
                     wide_steps=self.decode.wide_steps, wide_rows=self.decode.wide_rows,
                     wide_captures=self.decode.wide_captures,
-                    retained_wide_graphs=sum(len(b.graphs) for k, b in self.decode.batches.items() if len(k) > 2),
+                    retained_wide_graphs=sum(len(b.graphs) for b in self.decode.batches.values())
+                    if self._max_active > 2 else 0,
+                    joint_groups=len(self.decode.batches), joint_evictions=self.decode.evictions,
                     **(self.memory.stats() if self.memory else {}),
                     handoffs=self._handoffs, prefill_chunks=self._chunks, prefill_yields=self._yields,
                     decode_steps=self._steps,
@@ -498,8 +517,25 @@ class Qwen4Runtime:
         if width < 2 or self.next_request != self._decode[0]:
             return 0
         if self._max_active != 2:
-            if (not self.wide_decode or self._max_active not in (4, 8)
-                    or width < self._max_active-1):
+            if not self.wide_decode or self._max_active not in (4, 8):
+                return 0
+            if self.adaptive_decode:
+                if self._prefill and not self._pending_round:
+                    return 0
+                # Only consume the contiguous eligible FIFO prefix. A short
+                # stream, expired head or already served attempt ends the group.
+                prefix: list[RequestState] = []
+                for key in self._decode:
+                    state = self._requests[key]
+                    if ((self._pending_round and state.attempt_id not in self._pending_round)
+                            or (state.deadline is not None and monotonic() >= state.deadline)):
+                        break
+                    prefix.append(state)
+                    if len(prefix) >= 2 and not self.decode.can_batch(prefix):
+                        prefix.pop()
+                        break
+                return len(prefix) if len(prefix) >= 2 else 0
+            if width < self._max_active-1:
                 return 0
             # Ordinary chunk boundaries keep their scalar burst. A slice round
             # can serve all pending rows at once, without crossing its boundary.
@@ -517,13 +553,12 @@ class Qwen4Runtime:
     def advance_batch(self) -> tuple[Event, ...]:
         """One Prefill turn, singleton or joint Decode. Partial chunks emit no events."""
         self._check()
-        if self.joint_width():
-            states = [self._requests[key] for key in self._decode]
+        if width := self.joint_width():
+            states = [self._requests[self._decode.popleft()] for _ in range(width)]
             self._running = True
             indices = [len(s.output) for s in states]
-            self._decode.clear()
-            self._pending_round.clear()
-            self._burst += 1 if len(states) == 2 else len(states)
+            self._pending_round.difference_update(s.attempt_id for s in states)
+            self._burst += 1 if self._max_active == 2 else width
             self._last_attempt = None
             try:
                 values = self.decode.advance_joint(states)
@@ -596,7 +631,14 @@ class Qwen4Runtime:
                         self._burst = self._max_burst
                     else:
                         self._burst = self._max_burst - 1
-        return self._emit(state, index, token, decoding)
+        event = self._emit(state, index, token, decoding)
+        if (not decoding and self.chunk_round and self.slice_round and self.prefill_slice_layers
+                and self.memory is not None and state.partial is None and self._prefill and self._decode):
+            # Include a just-emitted T1. Allow one complete round before the
+            # next chunk, even when that chunk belongs to another request.
+            self._pending_round = {self._requests[k].attempt_id for k in self._decode}
+            self._burst = self._max_burst
+        return event
 
     def _emit(self, state: RequestState, index: int, token: int | None, decoding: bool) -> Event | None:
         reason: Literal["length", "stop", "timeout"] | None = None

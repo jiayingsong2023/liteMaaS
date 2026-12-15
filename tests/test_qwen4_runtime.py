@@ -461,3 +461,87 @@ def test_one_missing_slot_graphs_are_bounded(width: int, monkeypatch: pytest.Mon
     states[1].cache = object()
     decode.advance_joint(states[1:])
     assert decode.wide_captures == width+2
+
+
+@pytest.mark.parametrize("width", range(2, 9))
+def test_adaptive_prefix_and_snapshot(width: int, monkeypatch: pytest.MonkeyPatch) -> None:
+    runtime = rt.Qwen4Runtime(model(), context_tokens=32, max_active=8, decode_burst=1,
+                              adaptive_decode=True, slice_round=True)
+    for i in range(8):
+        runtime.submit(str(i), [1], 24, tenant="a", ignore_eos=True)
+    while runtime._prefill:
+        runtime.advance()
+    order = list(runtime._decode)
+    stop = order[width] if width < 8 else None
+    monkeypatch.setattr(runtime.decode, "can_batch", lambda states: all(s.request_id != stop for s in states))
+    monkeypatch.setattr(runtime.decode, "advance_joint", lambda states: [runtime.decode.advance(s) for s in states])
+    runtime._pending_round = {runtime._requests[k].attempt_id for k in order}
+    assert runtime.joint_width() == width
+    assert [e.request_id for e in runtime.advance_batch()] == order[:width]
+    assert list(runtime._decode) == order[width:]+order[:width]
+    assert runtime._pending_round == {runtime._requests[k].attempt_id for k in order[width:]}
+    if stop is not None:
+        assert not runtime.joint_width()
+        assert runtime.advance_batch()[0].request_id == stop
+        left = 7-width
+        if left:
+            assert [e.request_id for e in runtime.advance_batch()] == order[width+1:]
+    assert not runtime._pending_round
+    assert list(runtime._decode) == order
+
+
+def test_adaptive_failed_prefix_preserves_rest(monkeypatch: pytest.MonkeyPatch) -> None:
+    runtime = rt.Qwen4Runtime(model(), context_tokens=32, max_active=8, adaptive_decode=True)
+    for i in range(6):
+        runtime.submit(str(i), [1], 24, tenant="a", ignore_eos=True)
+    while runtime._prefill:
+        runtime.advance()
+    order = list(runtime._decode)
+    runtime._requests[order[3]].deadline = 0
+    monkeypatch.setattr(runtime.decode, "can_batch", lambda states: True)
+    assert runtime.joint_width() == 3
+
+    def fail(states: list[rt.RequestState]) -> list[int]:
+        runtime.decode.advance(states[0])
+        raise RuntimeError("aborted prefix")
+
+    monkeypatch.setattr(runtime.decode, "advance_joint", fail)
+    with pytest.raises(RuntimeError, match="aborted prefix"):
+        runtime.advance_batch()
+    assert list(runtime._decode) == order[3:]
+    assert runtime.advance_batch()[0].finish_reason == "timeout"
+    assert runtime.joint_width() == 2
+    next_index = {key: len(runtime._requests[key].output) for key in order[4:]}
+    while runtime.next_request:
+        event = runtime.advance()
+        assert event and event.token_index == next_index[event.request_id]
+        next_index[event.request_id] += 1
+    assert set(next_index.values()) == {24}
+    assert not runtime.stats()["active_handles"]
+
+
+def test_adaptive_graph_limit_and_pair_accounting(monkeypatch: pytest.MonkeyPatch) -> None:
+    class Batch:
+        def __init__(self, states: list[rt.RequestState]) -> None:
+            self.graphs = {0: None}
+
+        def matches(self, states: list[rt.RequestState]) -> bool:
+            return True
+
+        def step(self, states: list[rt.RequestState], ids: torch.Tensor) -> torch.Tensor:
+            return torch.nn.functional.one_hot(ids, 64).float()
+
+    monkeypatch.setattr(rt, "BatchedDecode", Batch)
+    executor = rt.DecodeExecutor(model(), multi_slot=True)
+    monkeypatch.setattr(executor, "GROUP_LIMIT", 2)
+    monkeypatch.setattr(executor, "can_batch", lambda states: True)
+    monkeypatch.setattr(executor, "_prepare", lambda state: state.slot)
+    states = [rt.RequestState(str(i), str(i), "t", (0,), 24, cache=object(), slot=i,
+                              lease=SimpleNamespace(slot=i)) for i in range(4)]
+    for i in (1, 2, 1, 3):
+        assert executor.advance_joint([states[i], states[0]]) == [i, 0]
+    assert list(executor.batches) == [(0, 1), (0, 3)]
+    assert executor.evictions == 1 and executor.wide_captures == 3
+    assert executor.wide_rows == 8 and executor.pair_steps == 0
+    executor.discard(0)
+    assert not executor.batches

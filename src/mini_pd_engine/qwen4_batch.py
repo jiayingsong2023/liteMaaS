@@ -88,7 +88,7 @@ class BatchedDecode:
 
     def __init__(self, states: list[RequestState]) -> None:
         self.segments: tuple[SegmentedDecode, ...] = tuple(s.segments for s in states if s.segments is not None)
-        if (len(states) not in (2, 3, 4, 7, 8) or len(self.segments) != len(states)
+        if (not 2 <= len(states) <= 8 or len(self.segments) != len(states)
                 or len(set(self.segments)) != len(states) or len({id(s.cache) for s in states}) != len(states)):
             raise ValueError("expected private sparse Graph slots")
         self.caches = tuple(s.cache for s in states)

@@ -91,6 +91,7 @@ def test_submit_all_due_and_wait_for_idle(monkeypatch: pytest.MonkeyPatch) -> No
         _max_active = 4
         _requests: dict[str, Any] = {}
         wide_decode = False
+        adaptive_decode = False
         steps = 0
 
         @property
@@ -169,3 +170,24 @@ def test_arrival_report_and_corruption(slots: int) -> None:
     row["output_sha256"]["chat"] = "invalid"
     with pytest.raises(ValueError, match="output"):
         verify(row, slots, refs)
+
+
+@pytest.mark.parametrize("slots", [4, 8])
+def test_adaptive_trace_replay(slots: int) -> None:
+    from report_m12_arrivals import replay_groups, report
+
+    source = ARCHIVE.parent/"adaptive"/f"slots-{slots}.json"
+    result = report(source, ARCHIVE.parent/"multi/controls.json", ARCHIVE/"extra.json")
+    assert result == json.loads(source.with_suffix(".report.json").read_text())
+    assert result["audited"] == 3*(10+slots)
+    assert result["timed_outputs"] == 9*(1248+128*slots)
+    for scenario in ("burst", "late"):
+        series = result["trials"][scenario+"/boundary"]
+        assert len(series) == 3
+        assert all(r["multiple_turns"] == 0 and r["max_turns"] == 1 for r in series)
+    rows = json.loads(source.read_text())["rows"]
+    assert {int(k) for r in rows if r["audit"] for k, v in r["widths"].items() if v} == set(range(2, slots+1))
+    assert result["groups"]["stable"]["retained"] <= 24
+    rows[0]["captures"] += 1
+    with pytest.raises(ValueError, match="accounting"):
+        replay_groups(rows, slots, 24, stable=True)

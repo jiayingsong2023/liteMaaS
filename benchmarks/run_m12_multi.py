@@ -170,7 +170,8 @@ def execute(runtime: Qwen4Runtime, refs: dict[str, Any], jobs: dict[str, str],
             check(checks[key].report(ids[key]), refs[recipe])
     result = dict(mixed=mixed, audit=audit, jobs=jobs, slots=slots, stats=stats, initial=initial,
                   joint_rows=rows, observed_rows=observed, captures=stats["wide_captures"]-before["wide_captures"],
-                  widths={w: sum(len(keys) == w for _, keys in batches) for w in (n-1, n)},
+                  widths={w: sum(len(keys) == w for _, keys in batches)
+                          for w in (range(2, n+1) if runtime.adaptive_decode else (n-1, n))},
                   elapsed_ns=max(ts[-1] for ts in stamps.values()),
                   drained=memory(runtime), yields=stats["prefill_yields"]-before["prefill_yields"])
     if arrivals is not None:

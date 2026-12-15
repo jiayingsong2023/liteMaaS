@@ -8,7 +8,7 @@ from mini_pd_engine.qwen4_qsa import indexed_attention
 
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="GPU")
 @pytest.mark.parametrize("selection", [1, 2051])
-@pytest.mark.parametrize("width", [2, 3, 4, 7, 8])
+@pytest.mark.parametrize("width", range(2, 9))
 def test_heterogeneous_attention(selection: int, width: int) -> None:
     rng = torch.Generator(device="cuda").manual_seed(702)
     arena = torch.randn((2, 1, 2, 128, 256), generator=rng, device="cuda", dtype=torch.bfloat16)
