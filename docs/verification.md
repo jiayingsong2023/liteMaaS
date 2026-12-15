@@ -1833,3 +1833,61 @@ The strongest benefit was in GDN projections. Identical and disjoint experts had
 ### Regression coverage
 
 The locked suite passed 380 tests with 12 Qwen4 overlay-dependent skips. The Qwen4 overlay suite passed 225 tests. Both suites reported two warnings from the PyTorch SDPA reference for experimental AMD attention backends. Model loading retained M10's CK warning and reference convolution fallback. GPU tests cover differing positions, invalid pages, noncontiguous KV, overlapping and disjoint routes, comparisons against PyTorch and captured operator parity. Scheduler tests cover early EOS, the scalar fallback, deadlines during a pair and in the queue, cancellation, slot and page credits, and an injected partial write. Both changed rows are retired on failure and a waiting request can progress. The EOS and fault cases use controlled fixtures. The real model trials fix output lengths and ignore EOS.
+
+## M12 Prefill slicing
+
+### Scope and reproduction
+
+This first M12 experiment isolates GPU scheduling on one Radeon 8060S. Use the same Qwen4-35B-A3B Q4_K_M checkpoint, Transformers overlay and environment variables as [M11](#m11-batched-decode). Both arms use the same resident model, paged arena, two-slot joint Decode, greedy generation and no cross-request reuse. Submit A (3,583 prompt IDs) then B (32,253) before the first dispatch, under different tenants. Both synthetic prompts use seed 113, so A is a prefix of B. Each request generates 512 IDs, ignoring EOS.
+
+```bash
+out=$(mktemp -d)
+PYTHONPATH="$QWEN4_OVERLAY" uv run --locked --offline python -u benchmarks/run_m12.py \
+  --model "$MODEL" --config "$CONFIG" --layers 4 --pairs 3 --output "$out/ab-32768.json"
+PYTHONPATH="$QWEN4_OVERLAY" uv run --locked --offline python benchmarks/check_m12.py \
+  --model "$MODEL" --config "$CONFIG" --output "$out/interruptions.json"
+env -u PYTHONPATH uv run --locked --offline pytest -q -rs
+PYTHONPATH="$QWEN4_OVERLAY" uv run --locked --offline pytest -q -rs tests/test_qwen4*.py tests/test_m9_baseline.py
+```
+
+### Scheduling and state ownership
+
+A reaches its first token after three complete Prefill turns (A, B, A). B still has 15 chunks left. In M11 each such turn occupies the stream for all 40 layers. In timed control 1, the gap between A's 29th and 30th tokens was 2,336.91 ms. The dispatch for B at zero-based offset 28,672 took 2,303.70 ms inside that gap. This includes host and device work through stream synchronization.
+
+The only scheduling parameter varied was `prefill_slice_layers`. Zero keeps M11. Four preserves the same 2,048-token chunk shapes, position IDs, masks, PLE inputs, operator order and final mixer. Under contention the engine pauses after each group of four layers, runs one waiting Decode step and resumes the same chunk first. The regular burst of two Decode steps applies at whole chunk boundaries. The partially processed chunk finishes in one turn if the peer has left. This is cooperative scheduling on one stream. It cannot preempt a running kernel or guarantee a deadline.
+
+Each paused request retains its own activations, rotary embeddings, masks and next layer. Only one chunk can be suspended. The full BF16 hidden tensor occupies 32 MiB (2,048 × 2,048 × 4 × 2 bytes) within the existing workspace estimate. Page allocation advances once per chunk. The committed offset and exportable full pages stay at the previous boundary until the final layer and output projection finish. The runtime refuses to rebind, export or hand off a partial cache. Aborting a paused request retires its cache and affected graph bindings before slot reuse.
+
+### Audit and timing protocol
+
+Both arms ran the M9 bit audit before timing. Each request matched its independent archive for first logits, all 132 logical Prefill tensors, ordered Prefill and Decode QSA indices, 511 full-vocabulary Decode rows and all 512 output IDs. The [raw trials](../benchmarks/results/2026-12-15/m12/ab-32768.json) include SHA-256 digests of the sorted JSON audit objects from M9. Sliced execution added 15 × 9 = 135 intermediate yields. A advanced 165 Decode steps before B's first token, up from 30. The remaining joint steps fell from 481 to 346. Both paths completed 18 Prefill chunks and 1,022 Decode rows.
+
+Timed runs alternate control/sliced, sliced/control and control/sliced. They check ordered IDs, attempt IDs, terminal events and resource release. Each trace stores per-request token delivery times in nanoseconds since before submission. Each Prefill record contains request ID, zero-based prompt offset, first layer, exclusive stop layer, start ns and end ns. The contention window includes every A interval starting before B's first token, including the interval crossing that event. Whole-stream distributions use all 511 intervals per request. TPOT divides time after the first token by 511. Percentiles use nearest rank within each trial. The three paired runs are a screening experiment. They provide no service-level tail guarantee.
+
+### Paired results
+
+Each column shows the median of three trials. The short stream has 31 intervals in the contention window under M11 and 166 with slicing. Its full distribution has identical sample size in both arms.
+
+| Metric | Whole chunks | Four layers |
+|---|---:|---:|
+| Contended Prefill dispatches | 15 | 150 |
+| Contended turn P50 / P95 / maximum, ms | 2,208 / 2,294 / 2,294 | 210 / 286 / 300 |
+| A interval P50 / P95 / P99 during contention, ms | 32.5 / 2,294.1 / 2,327.3 | 240.7 / 319.4 / 328.5 |
+| A interval P50 / P95 / P99 over all 511 intervals, ms | 49.9 / 52.2 / 2,269.8 | 50.4 / 256.0 / 322.7 |
+| A longest interval, ms | 2,327.3 | 335.7 |
+| A TTFT / completion, s | 5.991 / 63.325 | 5.956 / 60.656 |
+| B TTFT / completion, s | 39.645 / 64.209 | 43.604 / 65.734 |
+| A / B TPOT, ms | 112.26 / 48.28 | 107.06 / 43.73 |
+| B interval P99, ms | 52.3 | 51.6 |
+| Aggregate output including Prefill, tok/s | 15.95 | 15.58 |
+| Peak PyTorch allocated memory including model, GiB | 22.749 | 22.741 |
+
+The short stream's maximum gap fell in every pair (2,337 → 356, 2,327 → 336 and 2,295 → 328 ms). The median maximum fell 85.6% and A finished 2.67 s sooner. The control concentrated the stalls in 15 of 511 intervals, below the 5% cutoff. Spreading the work across 150 intervals raised A's overall P95. B waited 3.96 s longer for its first token (+10.0%). More singleton steps left less joint work and aggregate throughput dropped 2.3%. Use four layers when avoiding long pauses matters most. Keep the default whole chunks for throughput and long-prompt TTFT.
+
+All eight runs returned all 2,305 pages and drained requests, handles, reservations and state slots. The shared pool reached 2,302 assigned pages and 30 unused tail positions across the session. Pool high-water marks accumulate across arms. The PyTorch peak was reset per run and excludes external allocations. The allocator numbers alone do not establish a memory saving.
+
+### Interrupted Prefill
+
+The [separate GPU audit](../benchmarks/results/2026-12-15/m12/interruptions.json) admitted three 32,253-token attempts under the same ID after a 3,583-token request emitted eight tokens. Each occupied slot 1. The first was cancelled after four layers. The second had its deadline explicitly expired after 36 layers. In the second chunk of the third attempt, the test injected an application exception after resuming from layer 12 and writing four more layers. The runtime rejected three excess submissions and stale cancellations. Each interruption released the affected cache and left one active handle. The survivor passed all M9 comparisons through 512 IDs. A third tenant reused the ID and slot for a one-token generation with matching Prefill tensors, indices, logits and first ID. All 2,305 pages returned.
+
+The locked suite passed 383 tests with 18 overlay-dependent skips. With the Qwen4 overlay, 234 tests passed. Both suites reported two experimental AMD SDPA warnings. The model runs retained the CK backend warning and reference convolution fallback seen in M11. The initial M12 measurements cover two slots and deterministic interruptions. Broader concurrency, sustained randomized load, device utilization and bandwidth measurements remain open.

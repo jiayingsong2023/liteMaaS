@@ -257,7 +257,7 @@ uv run --locked --offline python benchmarks/run_shared_weights.py \
 
 ## M9 Qwen4 Shared Runtime
 
-Use the [Qwen4 overlay and model](#qwen4-q4_k_m-text-reference) below. The Qwen4 runtime is a Python API for a resident model. Each call to `advance()` runs one Prefill chunk or one Decode token. Drive it from the creating thread on the same GPU stream. Keep the checkpoint open for the lifetime of the model.
+Use the [Qwen4 overlay and model](#qwen4-q4_k_m-text-reference) below. The Qwen4 runtime is a Python API for a resident model. Each call to `advance()` runs one Prefill turn or one Decode token. Drive it from the creating thread on the same GPU stream. Keep the checkpoint open for the lifetime of the model.
 
 ```python
 from mini_pd_engine.qwen4_runtime import Qwen4Runtime
@@ -285,7 +285,7 @@ The [M9 reproduction guide and measurements](docs/verification.md#m9-qwen4-runti
 
 ### M11 batched Decode
 
-Use `advance_batch()` on the same owner thread to run one Prefill chunk, one scalar step or one joint Decode step. Consume all returned events before the next dispatch. An unfinished prompt chunk returns an empty tuple. Use `next_request` to tell when the runtime is idle. The scalar `advance()` API remains available for comparison.
+Use `advance_batch()` on the same owner thread to run one Prefill turn, one scalar step or one joint Decode step. Consume all returned events before the next dispatch. An unfinished prompt chunk returns an empty tuple. Use `next_request` to tell when the runtime is idle. The scalar `advance()` API remains available for comparison.
 
 ```python
 # Same loaded model and settings as benchmarks/m9_baseline.py.
@@ -300,6 +300,19 @@ while runtime.next_request is not None:
 The validated joint path requires two active slots and two eligible sparse requests on the paged Qwen4-35B-A3B Q4_K_M configuration. With a 2,048-token index budget and compression ratio four, each prompt needs at least 2,051 tokens and the full generation must fit the Graph. Short or incompatible requests run on the scalar path. No speculative decoding or prefix sharing is enabled.
 
 New arrivals can be submitted between dispatches. By default a full runtime raises `CapacityError`. Set `max_waiting` to allow bounded FIFO queueing without reserving GPU pages for waiters. A request that cannot fit even on an idle runtime is rejected. The timeout includes queue time. A new occupant can enter after a finish or cancellation. `stats()["paired_steps"]` counts successful two-row steps. See [measurements and limitations](docs/verification.md#m11-batched-decode).
+
+### M12 streaming during long Prefill
+
+For a live stream sharing the GPU with a long prompt, enable layer slicing on the paged Qwen4 runtime.
+
+```python
+runtime = Qwen4Runtime(model, context_tokens=32768, token_budget=36864,
+                        max_active=2, chunk_tokens=2048, prefill_slice_layers=4)
+```
+
+Keep driving `advance_batch()` as above. While Decode is ready, a Prefill turn runs up to four complete layers. Each intermediate pause gives Decode one step. At whole chunk boundaries the normal `decode_burst` applies. Without a waiting Decode the model runs through the rest of the chunk. `stats()["prefill_yields"]` counts intermediate pauses separately from completed chunks. A turn has no hard time limit.
+
+The [mixed 4K and 32K measurements](docs/verification.md#m12-prefill-slicing) show shorter worst-case gaps and a higher whole-stream P95. The long prompt reaches its first token later. The default `prefill_slice_layers=0` retains M11 scheduling for throughput and TTFT. Unpaged requests always run whole chunks.
 
 ## Qwen4 Q4_K_M text reference
 
