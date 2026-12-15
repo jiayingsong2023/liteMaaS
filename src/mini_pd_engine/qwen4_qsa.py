@@ -45,11 +45,17 @@ def _indexed_split(
     QH: tl.constexpr, QD: tl.constexpr, key_head_stride, KT: tl.constexpr, KD: tl.constexpr,
     value_head_stride, VT: tl.constexpr, VD: tl.constexpr, GROUP: tl.constexpr,
     DIM: tl.constexpr, TILE: tl.constexpr, INDEXED: tl.constexpr, SINGLE: tl.constexpr,
-    STATIC_KV: tl.constexpr,
+    STATIC_KV: tl.constexpr, BATCH_HEADS: tl.constexpr,
 ):
     # K/V [KV head][physical token][channel]. A CTA handles one query head
     # and a tile of logical tokens, mapped to physical slots through Indices.
     head = tl.program_id(0)
+    # Flatten [request][head] for split and merge. K/V are one shared arena.
+    if BATCH_HEADS:
+        request = head // BATCH_HEADS
+        Table += request * PAGES
+        Position += request
+        Indices += request * selected
     split = tl.program_id(1)
     logical = split * TILE + tl.arange(0, TILE)
     dim = tl.arange(0, DIM)
@@ -62,7 +68,7 @@ def _indexed_split(
     live = (logical < selected) & (physical >= 0) & (physical < length)
     if PAGES:
         physical, live = _page_rows(Table, physical, live, capacity, PAGES, BLOCK)
-    kv_head = head // GROUP
+    kv_head = (head % BATCH_HEADS if BATCH_HEADS else head) // GROUP
 
     q = tl.load(Q + head * QH + dim * QD).to(tl.float32)
     k = tl.load(K + kv_head * key_head_stride + physical[:, None] * KT + dim[None, :] * KD, live[:, None], 0)
@@ -89,35 +95,44 @@ def indexed_attention(
     page_size: int = 16, logical_length: int | None = None,
 ) -> torch.Tensor:
     """Read logical token indices from a contiguous or paged KV cache."""
-    if (query.ndim != 4 or query.shape[0] != 1 or query.shape[2:] != (1, 256)
+    if (query.ndim != 4 or not query.shape[0] or not query.shape[1] or query.shape[2:] != (1, 256)
             or key.ndim != 4 or key.shape != value.shape or key.shape[0] != 1 or key.shape[-1] != 256
             or not key.shape[1] or query.shape[1] % key.shape[1]
             or key.device != query.device or value.device != query.device
             or any(t is not None and (t.device != query.device or t.dtype not in (torch.int32, torch.int64))
                    for t in (indices, position))
-            or (position is not None and position.numel() != 1)):
-        raise ValueError("expected a single QSA query and matching grouped 256-channel KV")
+            or (position is not None and position.numel() != query.size(0))):
+        raise ValueError("expected one QSA query per row and matching grouped 256-channel KV")
+    batch = query.shape[0]
+    if batch > 1:
+        if (page_table is None or page_table.ndim != 2 or page_table.shape[0] != batch
+                or not page_table.is_contiguous() or position is None or not position.is_contiguous()
+                or indices is None or indices.ndim < 2 or indices.shape[0] != batch):
+            raise ValueError("batched QSA requires per-request tables, positions and indices")
+        query = query.contiguous()
     heads, dim = query.shape[1], query.shape[3]
-    pages, length = _page_count(page_table, page_size, key, logical_length)
-    selected = length if indices is None else indices.numel()
-    output = query.new_empty((1, 1, heads, dim))
+    pages, length = _page_count(page_table[0] if batch > 1 else page_table, page_size, key, logical_length)
+    selected = length if indices is None else indices.numel() // batch
+    output = query.new_empty((batch, 1, heads, dim))
     if selected == 0:
         return output.zero_()
     tile = 16
     splits = triton.cdiv(selected, tile)
-    partial = output if splits == 1 else torch.empty((heads, splits, dim + 1), device=query.device, dtype=torch.float32)
-    _indexed_split[(heads, splits)](
+    total = batch * heads
+    partial = output if splits == 1 else torch.empty((total, splits, dim + 1), device=query.device, dtype=torch.float32)
+    _indexed_split[(total, splits)](
         query, key, value, query if indices is None else indices.contiguous(),
         query if position is None else position, partial, output,
         length, selected, splits, scale * log2(e),
         page_table, key.shape[-2], pages, page_size,
-        query.stride(1), query.stride(3), *key.stride()[1:], *value.stride()[1:],
-        heads // key.shape[1], dim, tile, indices is not None, splits == 1, position is not None, num_warps=8,
+        dim if batch > 1 else query.stride(1), query.stride(3), *key.stride()[1:], *value.stride()[1:],
+        heads // key.shape[1], dim, tile, indices is not None, splits == 1, position is not None,
+        heads if batch > 1 else 0, num_warps=8,
     )
     if splits > 1:
         split_tile = triton.next_power_of_2(splits)
         channels = 8 if split_tile >= 256 else 16
-        _merge_splits[(heads, dim // channels)](partial, output, splits, split_tile, dim, channels, num_warps=4)
+        _merge_splits[(total, dim // channels)](partial, output, splits, split_tile, dim, channels, num_warps=4)
     return output
 
 

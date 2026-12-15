@@ -74,10 +74,12 @@ class RecurrentSegmentGraph:
     def __init__(
         self, x: torch.Tensor, cache: Any, start: int, stop: int,
         execute: Callable[[torch.Tensor], torch.Tensor], experts: "PackedExpertCache",
-        *, static_kv_layers: frozenset[int] = frozenset(),
+        *, static_kv_layers: frozenset[int] = frozenset(), extra_caches: tuple[Any, ...] = (),
     ) -> None:
         self.layers = tuple((i, cache.layers[i]) for i in range(start, stop) if i not in static_kv_layers)
-        states = tuple(state for _, layer in self.layers for state in _state_tensors(layer))
+        # Paired spans mutate both slots during warmup. Roll back every participant.
+        states = tuple(state for owner in (cache, *extra_caches) for index, _ in self.layers
+                       for state in _state_tensors(owner.layers[index]))
         snapshots = tuple(state.clone() for state in states)
         hits = experts.hits
         self.input = torch.zeros_like(x)
@@ -255,6 +257,60 @@ class SegmentedDecode:
         hidden, residual, weights = layer.mlp_hyper_connection(hidden)
         return inject_residual(layer.mlp(hidden), residual, weights)
 
+    def stage_sparse(
+        self, ids: torch.Tensor, cache: Any, x: torch.Tensor, position: int, ple_history: list[int] | None,
+    ) -> None:
+        body = self.model.model
+        width = ids.shape[1]
+        if width != (4 if self.source is not None else 1):
+            raise ValueError("sparse Decode graph requires fixed token width")
+        if position < 0 or position + width > self.sparse_capacity:
+            raise ValueError("position outside sparse QSA storage")
+        if self.sparse_position is None:
+            self.sparse_position = torch.empty(width, device=ids.device, dtype=torch.long)
+        if width == 1:
+            self.sparse_position.fill_(position)
+        else:
+            torch.arange(position, position + width, out=self.sparse_position)
+        for index in self.ple_layers:
+            embed = body.layers[index].ple.ple_embedding
+            if width == 1:
+                embedding = embed(ids, cache, ple_history=ple_history)
+            else:
+                assert ple_history is not None
+                embedding = torch.cat([
+                    embed(ids[:, i:i + 1], cache, ple_history=ple_history[:len(ple_history) - width + i + 1])
+                    for i in range(width)
+                ], 1)
+            if index in self.ple_staged:
+                self.ple_staged[index].copy_(embedding)
+            else:
+                self.ple_staged[index] = embedding
+        rotary = body.rotary_emb(x, self.sparse_position.view(1, 1, width).expand(3, 1, width))
+        if self.sparse_rotary is None:
+            self.sparse_rotary = rotary
+        else:
+            for dst, src in zip(self.sparse_rotary, rotary, strict=True):
+                dst.copy_(src)
+
+    def sparse_layer(self, index: int, cache: Any, x: torch.Tensor) -> "SparseQSAGraph":
+        body = self.model.model
+        if index not in self.sparse:
+            from .qwen4_sparse_graph import SparseQSAGraph
+
+            assert self.sparse_position is not None and self.sparse_rotary is not None
+            hits = self.experts.hits
+            try:
+                self.sparse[index] = SparseQSAGraph(
+                    body.layers[index], cache.layers[index], self.sparse_capacity, x,
+                    self.sparse_position, self.sparse_rotary,
+                    source=self.source[index] if self.source is not None else None,
+                    ordered_rms=self.optimize_state, fuse_mlp_residuals=self.fuse_mlp_residuals,
+                )
+            finally:
+                self.experts.hits = hits
+        return self.sparse[index]
+
     def step(
         self, ids: torch.Tensor, cache: Any, position: int, *, qsa_unpadded: bool,
         ple_history: list[int] | None = None, qsa_decode_kv: "ReservedQSAKV | None" = None,
@@ -265,37 +321,8 @@ class SegmentedDecode:
         body = self.model.model
         x = body.embed_tokens(ids)
         if self.sparse_capacity:
-            width = ids.shape[1]
-            if width != (4 if self.source is not None else 1):
-                raise ValueError("sparse Decode graph requires fixed token width")
-            if position < 0 or position + width > self.sparse_capacity:
-                raise ValueError("position outside sparse QSA storage")
-            if self.sparse_position is None:
-                self.sparse_position = torch.empty(width, device=ids.device, dtype=torch.long)
-            if width == 1:
-                self.sparse_position.fill_(position)
-            else:
-                torch.arange(position, position + width, out=self.sparse_position)
-            for index in self.ple_layers:
-                embed = body.layers[index].ple.ple_embedding
-                if width == 1:
-                    embedding = embed(ids, cache, ple_history=ple_history)
-                else:
-                    assert ple_history is not None
-                    embedding = torch.cat([
-                        embed(ids[:, i:i + 1], cache, ple_history=ple_history[:len(ple_history) - width + i + 1])
-                        for i in range(width)
-                    ], 1)
-                if index in self.ple_staged:
-                    self.ple_staged[index].copy_(embedding)
-                else:
-                    self.ple_staged[index] = embedding
-            rotary = body.rotary_emb(x, self.sparse_position.view(1, 1, width).expand(3, 1, width))
-            if self.sparse_rotary is None:
-                self.sparse_rotary = rotary
-            else:
-                for dst, src in zip(self.sparse_rotary, rotary, strict=True):
-                    dst.copy_(src)
+            self.stage_sparse(ids, cache, x, position, ple_history)
+            rotary = self.sparse_rotary
             attention_mask = None
         elif self.short is None:
             pos = torch.full((3, 1, 1), position, device=ids.device, dtype=torch.long)
@@ -315,21 +342,7 @@ class SegmentedDecode:
         while index < len(body.layers):
             stop = self.spans.get(index)
             if self.sparse_capacity and hasattr(body.layers[index], "self_attn"):
-                if index not in self.sparse:
-                    from .qwen4_sparse_graph import SparseQSAGraph
-
-                    assert self.sparse_position is not None and self.sparse_rotary is not None
-                    hits = self.experts.hits
-                    try:
-                        self.sparse[index] = SparseQSAGraph(
-                            body.layers[index], cache.layers[index], self.sparse_capacity, x,
-                            self.sparse_position, self.sparse_rotary,
-                            source=self.source[index] if self.source is not None else None,
-                            ordered_rms=self.optimize_state, fuse_mlp_residuals=self.fuse_mlp_residuals,
-                        )
-                    finally:
-                        self.experts.hits = hits
-                x = self.sparse[index].replay(x, position + 1)
+                x = self.sparse_layer(index, cache, x).replay(x, position + 1)
                 self.experts.hits += ids.shape[1] * body.config.num_experts_per_tok
                 self.sparse_replays += 1
                 index += 1

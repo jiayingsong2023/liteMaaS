@@ -82,6 +82,14 @@ class Audit:
             raise RuntimeError("multiple final Prefill events for one request")
         self._prefill = snapshot(logits, cache)
 
+    def selection(self, indices: torch.Tensor) -> None:
+        self._decode.update(_raw(indices))
+        self._selections += 1
+
+    def logits(self, logits: torch.Tensor) -> None:
+        self._logits.update(_raw(logits))
+        self._rows += logits.shape[1]
+
     @contextmanager
     def capture(self) -> Iterator[None]:
         attention = qwen4_qsa.indexed_prefill_attention
@@ -96,14 +104,12 @@ class Audit:
 
         def rank(*args: Any, **kwargs: Any) -> torch.Tensor:
             indices = select(*args, **kwargs)
-            self._decode.update(_raw(indices))
-            self._selections += 1
+            self.selection(indices)
             return indices
 
         def row(*args: Any, **kwargs: Any) -> torch.Tensor:
             logits = step(*args, **kwargs)
-            self._logits.update(_raw(logits))
-            self._rows += logits.shape[1]
+            self.logits(logits)
             return logits
 
         with (

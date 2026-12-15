@@ -196,3 +196,118 @@ def test_reject_invalid_handoff_history() -> None:
         rt.DecodeExecutor(model()).begin(state, connector, 0)
     connector.release()
     assert not manager.active_count
+
+
+def test_waiter_expires_before_admission(monkeypatch: pytest.MonkeyPatch) -> None:
+    runtime = rt.Qwen4Runtime(model(), context_tokens=8, max_active=1, max_waiting=2)
+    monkeypatch.setattr(rt, "monotonic", lambda: 1.0)
+    runtime.submit("active", [2], 3, tenant="t")
+    runtime.submit("pending", [3], 1, tenant="t")
+    attempt = runtime.submit("expires", [4], 1, tenant="t", timeout_s=1.0)
+    monkeypatch.setattr(rt, "monotonic", lambda: 2.0)
+    assert runtime.advance_batch() == (rt.Event("expires", attempt, 0, None, "timeout"),)
+    assert runtime.stats()["waiting"] == 1 and runtime.stats()["reserved_tokens"] == 4
+    assert drain(runtime) == {"active": [2, 4, 8], "pending": [3]}
+
+
+def test_waiting_queue_fifo_cancel_and_token_credit() -> None:
+    runtime = rt.Qwen4Runtime(model(), context_tokens=12, token_budget=8, max_waiting=2)
+    runtime.submit("a", [1], 5, tenant="t")
+    old = runtime.submit("b", [2], 2, tenant="t")
+    runtime.submit("c", [3], 1, tenant="t")
+    assert runtime.stats()["waiting"] == 2 and runtime.stats()["reserved_tokens"] == 6
+    with pytest.raises(CapacityError):
+        runtime.submit("overflow", [1], 1, tenant="t")
+    with pytest.raises(ValueError):
+        runtime.submit("c", [2], 1, tenant="t")
+    assert not runtime.cancel("b", "stale")
+    assert runtime.cancel("b", old)
+    assert runtime.stats()["waiting"] == 0 and runtime.stats()["reserved_tokens"] == 8
+    with pytest.raises(CapacityError):
+        runtime.submit("impossible", [1], 8, tenant="t")
+    assert drain(runtime) == {"a": [1, 2, 4, 8, 16], "c": [3]}
+
+
+def _two_ready(monkeypatch: pytest.MonkeyPatch) -> rt.Qwen4Runtime:
+    runtime = rt.Qwen4Runtime(model(), context_tokens=16, max_waiting=2, decode_burst=1)
+    runtime.submit("a", [1], 8, tenant="t")
+    assert runtime.advance_batch()[0].token_id == 1
+    runtime.submit("b", [2], 5, tenant="t")
+    runtime.advance_batch()
+    runtime.advance_batch()
+    assert len(runtime._decode) == 2 and not runtime.pair_ready()
+    monkeypatch.setattr(runtime.decode, "can_pair", lambda states: True)
+    return runtime
+
+
+def test_pair_eos_then_refill_and_timeout(monkeypatch: pytest.MonkeyPatch) -> None:
+    runtime = _two_ready(monkeypatch)
+    monkeypatch.setattr(rt, "monotonic", lambda: 1.0)
+    runtime.submit("c", [4], 2, tenant="t", timeout_s=1.0)
+
+    def pair(states: list[rt.RequestState]) -> list[int]:
+        assert [s.request_id for s in states] == ["a", "b"]
+        for s, token in zip(states, (63, 4), strict=True):
+            s.output.append(token)
+        monkeypatch.setattr(rt, "monotonic", lambda: 3.0)
+        return [63, 4]
+
+    monkeypatch.setattr(runtime.decode, "advance_pair", pair)
+    a, b = runtime.advance_batch()
+    assert a.finish_reason == "stop" and a.token_index == 2
+    assert b.token_id == 4 and b.finish_reason is None
+    assert not runtime.stats()["waiting"]
+    expired, = runtime.advance_batch()
+    assert expired.request_id == "c" and expired.finish_reason == "timeout"
+    assert runtime.cancel("b", b.attempt_id)
+    assert runtime.advance_batch() == () and not runtime.stats()["active_handles"]
+
+
+def test_pair_partial_failure_releases_both_and_preserves_waiter(monkeypatch: pytest.MonkeyPatch) -> None:
+    runtime = _two_ready(monkeypatch)
+    runtime.submit("c", [4], 2, tenant="t")
+
+    def fail(states: list[rt.RequestState]) -> list[int]:
+        states[0].cache.append(99)
+        raise RuntimeError("after first write")
+
+    monkeypatch.setattr(runtime.decode, "advance_pair", fail)
+    with pytest.raises(RuntimeError, match="after first write"):
+        runtime.advance_batch()
+    assert runtime.stats()["active_handles"] == 0 and runtime.stats()["reserved_tokens"] == 3
+    assert drain(runtime) == {"c": [4, 8]}
+
+
+def test_pair_deadline_after_execution(monkeypatch: pytest.MonkeyPatch) -> None:
+    runtime = _two_ready(monkeypatch)
+    monkeypatch.setattr(rt, "monotonic", lambda: 1.0)
+    runtime._requests["b"].deadline = 2.0
+
+    def pair(states: list[rt.RequestState]) -> list[int]:
+        values = [runtime.decode.advance(s) for s in states]
+        monkeypatch.setattr(rt, "monotonic", lambda: 3.0)
+        return values
+
+    monkeypatch.setattr(runtime.decode, "advance_pair", pair)
+    a, b = runtime.advance_batch()
+    assert b.finish_reason == "timeout" and b.token_id is None and a.token_id == 4
+    assert [runtime.advance().token_id for _ in range(5)] == [8, 16, 32, 0, 0]
+    assert runtime.next_request is None and runtime.stats()["active_handles"] == 0
+
+
+def test_batch_benchmark_fails_closed(monkeypatch: pytest.MonkeyPatch) -> None:
+    from pathlib import Path
+
+    monkeypatch.syspath_prepend(str(Path(__file__).resolve().parents[1] / "benchmarks"))
+    from run_m11 import trial
+
+    runtime = rt.Qwen4Runtime(model(), context_tokens=16)
+    prompts = {"a": [1], "b": [2]}
+    reference = {"a": {"output_ids": [1, 2, 4]}, "b": {"output_ids": [2, 4, 8]}}
+    row, _ = trial(runtime, prompts, 3, batch=False, audit=False, references=reference)
+    assert row["scalar_steps"] == 4 and row["paired_steps"] == 0 and row["throughput_tok_s"] > 0
+    with pytest.raises(RuntimeError, match="paired execution"):
+        trial(runtime, prompts, 3, batch=True, audit=False)
+    reference["a"]["output_ids"][2] = 99
+    with pytest.raises(RuntimeError, match="ID drift"):
+        trial(runtime, prompts, 3, batch=False, audit=False, references=reference)

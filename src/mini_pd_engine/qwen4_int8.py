@@ -41,7 +41,7 @@ def _quantize32(
 def _integer_matvec(
     Factors, Words, Metadata, Routing, Codes, Scales, Sums, Output,
     SLOT_BYTES: tl.constexpr, OFFSET: tl.constexpr, K: tl.constexpr, N: tl.constexpr,
-    ROWS: tl.constexpr, PAIRS: tl.constexpr, SHARED: tl.constexpr, FULL_ROWS: tl.constexpr = False,
+    ROWS: tl.constexpr, PAIRS: tl.constexpr, ROUTES_PER_ROW: tl.constexpr, FULL_ROWS: tl.constexpr = False,
 ):
     # Expert slot [N][Q4_K block]. A block contains four low/high nibble pairs.
     # CTA [row tile][paired groups][8 words]; each weight word serves both dots.
@@ -54,7 +54,8 @@ def _integer_matvec(
     valid = row[:, None] < N
     row_mask = None if FULL_ROWS else valid
     fill = None if FULL_ROWS else 0
-    x_base = 0 if SHARED else expert * (K // 32)
+    # Gate/up: [request][sorted route] -> [request]. Down: one input per route.
+    x_base = (expert // ROUTES_PER_ROW) * (K // 32)
     acc = tl.full((ROWS, PAIRS), 0.0, tl.float32)
     for start in range(0, K // 64, PAIRS):
         p = start + pair
@@ -100,6 +101,8 @@ def integer_projection(
     experts = hidden.numel() // hidden.shape[-1]
     width = hidden.shape[-1] // 2 if fused_swiglu else hidden.shape[-1]
     routes, rows = output.shape
+    if experts < 1 or routes < 1 or routes % experts or (not shared and experts != routes):
+        raise ValueError("expected complete route groups for every input row")
     codes = torch.empty((experts, width // 4), dtype=torch.uint32, device=hidden.device)
     scales = torch.empty((experts, width // 32), dtype=torch.float32, device=hidden.device)
     sums = torch.empty_like(scales)
@@ -111,7 +114,7 @@ def integer_projection(
     full_rows = tune_rows and (gate_up or down) and rows % tile_rows == 0
     _integer_matvec[(triton.cdiv(rows, tile_rows), routes)](
         slab.view(torch.float16), slab.view(torch.uint32), slab.view(torch.uint16),
-        routing, codes, scales, sums, output, slab.shape[1], offset, width, rows, tile_rows, pairs, shared,
+        routing, codes, scales, sums, output, slab.shape[1], offset, width, rows, tile_rows, pairs, routes // experts,
         FULL_ROWS=full_rows, num_warps=4,
     )
     return codes, scales

@@ -205,7 +205,7 @@ def test_overlay_index_tail_and_private_writes() -> None:
     c.release()
 
 
-def test_runtime_cancel_failure_and_cap() -> None:
+def test_runtime_cancel_failure_and_cap(monkeypatch: pytest.MonkeyPatch) -> None:
     config = _config()
 
     class FakeModel:
@@ -253,3 +253,30 @@ def test_runtime_cancel_failure_and_cap() -> None:
     limited.submit("fits", [1] * 15, 1, tenant="T")
     assert limited.advance().finish_reason == "length"
     assert limited.stats()["free_pages"] == 1
+
+    # Both requests fit the token budget, but only one page can be live.
+    queued = Qwen4Runtime(model, context_tokens=32, paged=True, memory_budget_bytes=cap, max_waiting=1)
+    queued.submit("first", [1] * 15, 1, tenant="T")
+    queued.submit("next", [2], 2, tenant="U")
+    assert queued.stats()["waiting"] == 1 and queued.stats()["reserved_pages"] == 1
+    assert queued.advance().request_id == "first"
+    assert not queued.stats()["waiting"] and queued.stats()["reserved_pages"] == 1
+    while queued.next_request:
+        queued.advance_batch()
+    assert queued.stats()["free_pages"] == 1
+
+    runtime.submit("left", [1] * 13, 8, tenant="T")
+    runtime.submit("right", [2] * 16, 8, tenant="U")
+    while runtime._prefill:
+        runtime.advance()
+    monkeypatch.setattr(runtime.decode, "can_pair", lambda states: True)
+
+    def fault(states: list[Any]) -> None:
+        runtime.decode.advance(states[0])
+        raise RuntimeError("failed nested GPU work")
+
+    monkeypatch.setattr(runtime.decode, "advance_pair", fault)
+    with pytest.raises(RuntimeError, match="nested GPU"):
+        runtime.advance_batch()
+    assert not runtime.memory.caches and not runtime.stats()["active_handles"]
+    assert runtime.stats()["free_pages"] == stats["total_pages"]

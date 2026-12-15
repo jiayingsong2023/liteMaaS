@@ -1,4 +1,4 @@
-"""Single-owner Qwen4 engine. One work item = one Prefill chunk or one Decode token."""
+"""Single-owner Qwen4 engine with scalar and paired generation."""
 
 from __future__ import annotations
 
@@ -16,6 +16,7 @@ import torch
 from . import CapacityError
 from .cache import CacheManager, CacheRef
 from .qwen4 import ReferenceModel
+from .qwen4_batch import PairedDecode
 from .qwen4_graph import SegmentedDecode, ShortQSAWorkspace
 from .qwen4_memory import Layout, Lease, Qwen4Memory
 
@@ -157,8 +158,11 @@ class DecodeExecutor:
     def __init__(self, model: ReferenceModel) -> None:
         self.model = model
         self.slots: dict[tuple[int, SegmentedDecode], SegmentedDecode] = {}
+        self.pair: PairedDecode | None = None
+        self.pair_steps = self.pair_captures = 0
 
     def discard(self, slot: int) -> None:
+        self.pair = None
         for key in list(self.slots):
             if key[0] == slot:
                 del self.slots[key]
@@ -203,8 +207,7 @@ class DecodeExecutor:
 
                 state.options["qsa_index_workspace"] = QSAIndexWorkspace(state.reservation - 1)
 
-    @torch.inference_mode()
-    def advance(self, state: RequestState) -> int:
+    def _prepare(self, state: RequestState) -> int:
         if state.slot is None or len(state.output) >= state.limit:
             raise ValueError("no pending Decode input")
         token = state.output[-1]
@@ -215,8 +218,48 @@ class DecodeExecutor:
             position = lease.pool.positions[lease.slot]
             position.fill_(lease.pages[page] * lease.pool.page_size + offset)
             lease.append_rows = position
-        ids = torch.tensor([[token]], dtype=torch.long, device=self.model.weights.device)
         state.history.append(token)
+        return token
+
+    def can_pair(self, states: list[RequestState]) -> bool:
+        # Only the pinned integer, resident, sparse shape has a two-row bit audit.
+        if len(states) != 2 or not self.model.supports_verification or not self.model.host_ple:
+            return False
+        cfg = self.model.model.config
+        if (cfg.hidden_size, cfg.hc_count, cfg.num_experts_per_tok) != (2048, 4, 8):
+            return False
+        left, right = states
+        if left.lease is None or right.lease is None or left.lease.pool is not right.lease.pool:
+            return False
+        return left.slot == left.lease.slot and right.slot == right.lease.slot and left.slot != right.slot and all(
+            s.segments is not None and s.segments.sparse_capacity and s.segments.fuse_mlp_residuals
+            for s in states
+        )
+
+    @torch.inference_mode()
+    def advance_pair(self, states: list[RequestState]) -> list[int]:
+        # A reversed queue can reuse the original Graph. Return events in queue order.
+        if not self.can_pair(states):
+            raise ValueError("incompatible Decode slots")
+        left, right = states
+        assert left.slot is not None and right.slot is not None
+        ordered = states if left.slot < right.slot else [right, left]
+        ids = torch.tensor([[self._prepare(s)] for s in ordered], dtype=torch.long, device=self.model.weights.device)
+        if self.pair is None or not self.pair.matches(ordered):
+            self.pair = PairedDecode(ordered)
+            self.pair_captures += 1
+        logits = self.pair.step(ordered, ids)
+        values = logits[:, -1].argmax(dim=-1).tolist()
+        self.pair_steps += 1
+        for state, value in zip(ordered, values, strict=True):
+            state.offset += 1
+            state.output.append(value)
+        return [state.output[-1] for state in states]
+
+    @torch.inference_mode()
+    def advance(self, state: RequestState) -> int:
+        token = self._prepare(state)
+        ids = torch.tensor([[token]], dtype=torch.long, device=self.model.weights.device)
         if state.segments is not None:
             logits = state.segments.step(
                 ids, state.cache, state.offset, qsa_unpadded=self.model.qsa_decode is not None,
@@ -236,20 +279,20 @@ class DecodeExecutor:
 
 
 class Qwen4Runtime:
-    """Drive from a single thread and stream. Admission counts pending requests, too."""
+    """Drive on one stream. Optional FIFO overflow holds only host request metadata."""
 
     def __init__(
         self, model: ReferenceModel, *, context_tokens: int, max_active: int = 2,
         token_budget: int | None = None, chunk_tokens: int = 2048, decode_burst: int = 2,
         paged: bool | None = None, page_size: int = 16, memory_budget_bytes: int | None = None,
-        workspace_bytes_per_slot: int = 512 << 20,
+        workspace_bytes_per_slot: int = 512 << 20, max_waiting: int = 0,
     ) -> None:
         if not 1 <= context_tokens <= model.model.config.max_position_embeddings or min(max_active, decode_burst) < 1:
             raise ValueError("invalid runtime limits")
         self.model = model
         self.context_tokens = context_tokens
         self.budget = token_budget if token_budget is not None else context_tokens * max_active
-        if self.budget < 1:
+        if self.budget < 1 or max_waiting < 0:
             raise ValueError("invalid token budget")
         self.prefill = PrefillExecutor(model, chunk_tokens)
         self.decode = DecodeExecutor(model)
@@ -275,6 +318,8 @@ class Qwen4Runtime:
         self._running = False
         self._manager = CacheManager("qwen4")
         self._requests: dict[str, RequestState] = {}
+        self._waiting: dict[str, RequestState] = {}
+        self._max_waiting = max_waiting
         self._free = list(reversed(range(max_active)))
         self._max_active = max_active
         self._prefill: deque[str] = deque()
@@ -297,7 +342,7 @@ class Qwen4Runtime:
         on_prefill: Callable[[torch.Tensor, Any], None] | None = None,
     ) -> str:
         self._check()
-        if not request_id or not tenant or request_id in self._requests:
+        if not request_id or not tenant or request_id in self._requests or request_id in self._waiting:
             raise ValueError("missing tenant or invalid live request ID")
         if timeout_s is not None and (not isfinite(timeout_s) or timeout_s <= 0):
             raise ValueError("invalid timeout")
@@ -305,26 +350,49 @@ class Qwen4Runtime:
         if (not tokens or type(limit) is not int or limit < 1 or len(tokens) + limit > self.context_tokens
                 or any(type(t) is not int or not 0 <= t < vocab for t in tokens)):
             raise ValueError("invalid prompt IDs or context/output budget")
-        if len(self._requests) >= self._max_active or self._reserved + len(tokens) + limit > self.budget:
-            self._rejections += 1
-            raise CapacityError("request slots or token budget exhausted")
         deadline = monotonic() + timeout_s if timeout_s is not None else None
         state = RequestState(request_id, uuid4().hex, tenant, tuple(tokens), limit, ignore_eos, deadline, on_prefill)
-        if self.memory is not None:
-            try:
-                state.lease = self.memory.reserve(state.reservation)
-            except CapacityError:
-                self._rejections += 1
-                raise
-        self._requests[request_id] = state
-        self._reserved += state.reservation
-        self._prefill.append(request_id)
+        if self._waiting or not self._fits(state):
+            possible = state.reservation <= self.budget and (
+                self.memory is None or self.memory.blocks(state.reservation) <= self.memory.capacity
+            )
+            if possible and len(self._waiting) < self._max_waiting:
+                self._waiting[request_id] = state
+                return state.attempt_id
+            self._rejections += 1
+            if self.memory and self.memory.blocks(state.reservation) > self.memory.capacity - self.memory.reserved:
+                self.memory.failures += 1
+            raise CapacityError("request slots, page budget or waiting queue exhausted")
+        self._activate(state)
         return state.attempt_id
 
+    def _fits(self, state: RequestState) -> bool:
+        return (len(self._requests) < self._max_active and self._reserved + state.reservation <= self.budget
+                and (self.memory is None or self.memory.blocks(state.reservation)
+                     <= self.memory.capacity - self.memory.reserved))
+
+    def _activate(self, state: RequestState) -> None:
+        if self.memory is not None:
+            state.lease = self.memory.reserve(state.reservation)
+        self._requests[state.request_id] = state
+        self._reserved += state.reservation
+        self._prefill.append(state.request_id)
+
+    def _refill(self) -> None:
+        while self._waiting:
+            state = next(iter(self._waiting.values()))
+            if not self._fits(state):
+                break
+            self._activate(state)
+            del self._waiting[state.request_id]
+
     def stats(self) -> dict[str, int]:
-        return dict(active=len(self._requests), reserved_tokens=self._reserved, active_handles=self._manager.active_count,
+        return dict(active=len(self._requests), waiting=len(self._waiting),
+                    reserved_tokens=self._reserved, active_handles=self._manager.active_count,
                     occupied_slots=len(self.memory.active) if self.memory else self._max_active - len(self._free),
                     retained_graphs=len(self.decode.slots), admission_rejections=self._rejections,
+                    paired_steps=self.decode.pair_steps, paired_captures=self.decode.pair_captures,
+                    retained_pair_graphs=len(self.decode.pair.graphs) if self.decode.pair else 0,
                     **(self.memory.stats() if self.memory else {}),
                     handoffs=self._handoffs, prefill_chunks=self._chunks, decode_steps=self._steps,
                     switches=self._switches, switch_dispatch_ns=self._switch_dispatch_ns)
@@ -344,9 +412,14 @@ class Qwen4Runtime:
         self._reserved -= state.reservation
         if not self._requests:
             self._last_attempt = None
+        self._refill()
 
     def cancel(self, request_id: str, attempt_id: str) -> bool:
         self._check()
+        if request_id in self._waiting and self._waiting[request_id].attempt_id == attempt_id:
+            del self._waiting[request_id]
+            self._refill()
+            return True
         state = self._requests.get(request_id)
         if not state or state.attempt_id != attempt_id:
             return False
@@ -356,9 +429,54 @@ class Qwen4Runtime:
 
     @property
     def next_request(self) -> str | None:
+        for state in self._waiting.values():
+            if state.deadline is not None and monotonic() >= state.deadline:
+                return state.request_id
         if self._decode and (not self._prefill or self._burst < self._max_burst):
             return self._decode[0]
         return self._prefill[0] if self._prefill else None
+
+    def pair_ready(self) -> bool:
+        # A single pair of stable slots bounds graph residency and avoids recapture on every rotation.
+        if self._max_active != 2 or len(self._decode) < 2 or self.next_request != self._decode[0]:
+            return False
+        states = [self._requests[self._decode[i]] for i in range(2)]
+        return self.decode.can_pair(states) and all(
+            s.deadline is None or monotonic() < s.deadline for s in states
+        )
+
+    def advance_batch(self) -> tuple[Event, ...]:
+        """One chunk, singleton Decode or a two-row Decode. An unfinished chunk emits no events."""
+        self._check()
+        if self.pair_ready():
+            states = [self._requests[self._decode[i]] for i in range(2)]
+            self._running = True
+            indices = [len(s.output) for s in states]
+            self._decode.popleft()
+            self._decode.popleft()
+            self._burst += 1
+            self._last_attempt = None
+            try:
+                values = self.decode.advance_pair(states)
+                self._steps += len(states)
+                events = []
+                for state, index, token in zip(states, indices, values, strict=True):
+                    event = self._emit(state, index, token, True)
+                    assert event is not None
+                    events.append(event)
+                return tuple(events)
+            except BaseException:
+                # Neither mutated row can safely resume after partial execution.
+                for state in states:
+                    if state.request_id in self._requests:
+                        if state.request_id in self._decode:
+                            self._decode.remove(state.request_id)
+                        self._finish(state, failed=True)
+                raise
+            finally:
+                self._running = False
+        event = self.advance()
+        return (event,) if event else ()
 
     def advance(self) -> Event | None:
         self._check()
@@ -366,6 +484,10 @@ class Qwen4Runtime:
         request_id = self.next_request
         if request_id is None:
             return None
+        if request_id in self._waiting:
+            expired = self._waiting.pop(request_id)
+            self._refill()
+            return Event(request_id, expired.attempt_id, 0, None, "timeout")
         state = self._requests[request_id]
         decoding = state.slot is not None
         (self._decode if decoding else self._prefill).popleft()
@@ -394,6 +516,9 @@ class Qwen4Runtime:
             else:
                 token = self.prefill.advance(state)
                 self._chunks += 1
+        return self._emit(state, index, token, decoding)
+
+    def _emit(self, state: RequestState, index: int, token: int | None, decoding: bool) -> Event | None:
         reason: Literal["length", "stop", "timeout"] | None = None
         if state.deadline is not None and monotonic() >= state.deadline:
             reason, token = "timeout", None
