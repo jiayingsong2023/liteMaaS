@@ -314,6 +314,8 @@ Keep driving `advance_batch()` as above. While Decode is ready, a Prefill turn r
 
 The [mixed 4K and 32K measurements](docs/verification.md#m12-prefill-slicing) show shorter worst-case gaps and a higher whole-stream P95. The long prompt reaches its first token later. The default `prefill_slice_layers=0` retains M11 scheduling for throughput and TTFT. Unpaged requests always run whole chunks.
 
+At four or eight slots the engine currently rotates scalar Decode steps. The [multi-stream benchmark](docs/verification.md#m12-multi-stream-decode) replays the ready queue, measures gaps during a delayed 32K arrival and tracks memory under continuous FIFO refill. The eight-slot run sustained similar aggregate throughput to four slots with longer per-stream waits.
+
 ## Qwen4 Q4_K_M text reference
 
 The experimental single-process runner accepts the `ggml-org/Qwen4-35B-A3B-GGUF` Q4_K_M split set and raw text token IDs. It uses its own GGUF reader and Torch dequantization with the Transformers Qwen4 forward. It memory-maps PLE and reads the requested rows. Routed experts are decoded on demand and held in a bounded device cache. Non-expert tensors are dequantized during loading. The runner supports text-only greedy generation up to 4,096 tokens.

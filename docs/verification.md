@@ -1891,3 +1891,83 @@ All eight runs returned all 2,305 pages and drained requests, handles, reservati
 The [separate GPU audit](../benchmarks/results/2026-12-15/m12/interruptions.json) admitted three 32,253-token attempts under the same ID after a 3,583-token request emitted eight tokens. Each occupied slot 1. The first was cancelled after four layers. The second had its deadline explicitly expired after 36 layers. In the second chunk of the third attempt, the test injected an application exception after resuming from layer 12 and writing four more layers. The runtime rejected three excess submissions and stale cancellations. Each interruption released the affected cache and left one active handle. The survivor passed all M9 comparisons through 512 IDs. A third tenant reused the ID and slot for a one-token generation with matching Prefill tensors, indices, logits and first ID. All 2,305 pages returned.
 
 The locked suite passed 383 tests with 18 overlay-dependent skips. With the Qwen4 overlay, 234 tests passed. Both suites reported two experimental AMD SDPA warnings. The model runs retained the CK backend warning and reference convolution fallback seen in M11. The initial M12 measurements cover two slots and deterministic interruptions. Broader concurrency, sustained randomized load, device utilization and bandwidth measurements remain open.
+
+## M12 multi-stream Decode
+
+### Workloads and correctness
+
+The [4-slot trace](../benchmarks/results/2026-12-15/m12/multi/slots-4.json) and [8-slot trace](../benchmarks/results/2026-12-15/m12/multi/slots-8.json) use the same Radeon 8060S and Qwen4-35B-A3B Q4_K_M settings as the [two-slot experiment](#m12-prefill-slicing). Each configuration runs in its own process with one resident model. Each uses four-layer Prefill slices, 2,048-token chunks, a Decode burst of two, 16-token pages and a token budget of 32,768 plus 4,096 per additional slot. The current joint path requires exactly two configured slots. Both larger configurations run scalar Decode in FIFO rotation, even when only two requests remain. Paired steps, speculative decoding and cross-request KV reuse were all zero.
+
+- **Mixed arrival.** Start three or seven short prompts together. As soon as each has emitted at least eight IDs, submit the 32,253-token prompt under a separate tenant. The trigger is based on output progress so both configurations have live streams at arrival. Measure the long TTFT from its own submission.
+- **Sustained backlog.** Submit four times as many short requests as slots, all at the start. The first group enters immediately. Three groups wait in FIFO order and replenish individual slots as soon as capacity opens. Group labels describe submission order. There is no drain or barrier between groups. Tenant IDs follow the column within each group. Seeds rotate across columns each group. Queue delay includes the time before the first dispatch, and TTFT includes that delay.
+- **Controls.** A separate process generated [nine single-request references](../benchmarks/results/2026-12-15/m12/multi/controls.json) without paging. Short prompts have 2,113 IDs and seeds 201–208. The long prompt has seed 113. Each generates 128 greedy IDs with EOS ignored. This exercises sparse QSA on every Decode step.
+
+At each capacity, run a full mixed audit and a two-group refill audit before the two timed runs. The 36 concurrent audit requests matched their controls for first logits, all 132 logical Prefill tensors, 20 or 160 Prefill QSA selections, 127 full Decode logit rows, 1,270 ordered Decode QSA selections and 128 IDs each. The 60 timed requests also checked all 7,680 IDs, event order, attempts, termination and resource release. The last two groups of the timed backlog have ID checks only. This is one timed trace per workload and capacity. It measures these request schedules and does not establish a production percentile or a speedup over whole chunks.
+
+### Reproduction
+
+Use the overlay, model and config from the preceding section. Run the GPU jobs sequentially. The final command replays saved event times offline. Each Prefill record gives request ID, zero-based chunk offset, first layer, dispatch start and dispatch end. Times are in nanoseconds relative to the start of that run.
+
+```bash
+out=$(mktemp -d)
+export PYTHONPATH="$QWEN4_OVERLAY"
+uv run --locked --offline python benchmarks/m12_controls.py \
+  --model "$MODEL" --config "$CONFIG" --output "$out/controls.json"
+for n in 4 8; do
+  uv run --locked --offline python -u benchmarks/run_m12_multi.py \
+    --model "$MODEL" --config "$CONFIG" --slots "$n" --layers 4 --waves 4 \
+    --controls "$out/controls.json" --output "$out/slots-$n.json"
+done
+uv run --locked --offline python benchmarks/report_m12_multi.py "$out"
+env -u PYTHONPATH uv run --locked --offline pytest -q -rs
+uv run --locked --offline pytest -q -rs tests/test_qwen4*.py tests/test_m9_baseline.py tests/test_m12_multi.py
+```
+
+### Fairness and latency
+
+The [4-slot report](../benchmarks/results/2026-12-15/m12/multi/report-4.json) and [8-slot report](../benchmarks/results/2026-12-15/m12/multi/report-8.json) include per-request metrics. Offline replay enqueues a stream after T1, checks that every later event serves the head and rotates it until completion. All 7,620 timed Decode events followed this order. The maximum number of other Decode steps between two outputs was three and seven respectively. This service-order bound excludes Prefill time.
+
+For a common window, count tokens delivered strictly after the start through the end and compute Jain's index as the squared sum of counts divided by the number of streams times the sum of squared counts. A value of one means equal service. Use only periods when the chosen streams were all ready. Comparing final counts would guarantee a tie by construction. All interval distributions below use nearest rank across individual adjacent token pairs, never across request boundaries.
+
+| Delayed 32K arrival | 4 slots | 8 slots |
+|---|---:|---:|
+| Active short streams | 3 | 7 |
+| Short Decode steps per stream before long T1, from submission | 58 each | 24–25 |
+| Jain's index during long Prefill | 1.00000 | 0.99980 |
+| Long TTFT, s | 39.14 | 39.56 |
+| Short intervals overlapping long Prefill, count | 177 | 181 |
+| Short interval P50 / P95 / P99 / max, ms | 697 / 790 / 827 / 830 | 1,564 / 1,745 / 1,804 / 1,805 |
+| Whole mixed run P99 without intervening Prefill, ms | 125 | 248 |
+| All streams ready, from last T1 to first completion, tok/s | 33.19 | 32.99 |
+
+The long Prefill window includes intervals crossing either boundary. At eight slots the 1,805.21 ms gap after output 45 of request `0.1` contained seven four-layer Prefill dispatches at offset 26,624 totaling 1,577.18 ms (87.4%). At four slots the analogous worst gap contained three dispatches totaling 735.26 of 829.59 ms. With one Decode step per intermediate yield, the same total of 174 short Decode steps was divided among more streams. Fair rotation still leaves long wall-clock gaps.
+
+| Sustained FIFO backlog | 4 slots | 8 slots |
+|---|---:|---:|
+| Timed requests / adjacent token pairs | 16 / 2,032 | 32 / 4,064 |
+| Elapsed, s | 98.78 | 201.69 |
+| Total output including queueing and Prefill, tok/s | 20.73 | 20.31 |
+| Queue P95 / TTFT P95, s | 82.74 / 85.73 | 168.19 / 171.25 |
+| Full interval P50 / P95 / P99 / max, ms | 120 / 492 / 705 / 844 | 243 / 1,167 / 1,649 / 1,809 |
+| Intervals containing Prefill | 306 | 687 |
+| P99 without intervening Prefill, ms | 125 | 249 |
+| Lowest Jain's index in the four common group windows | 0.99997 | 0.99997 |
+
+Groups had at most one token of service skew during each common window. The backlog doubles with capacity in this experiment, so queue percentiles include the effect of doubling submitted work. Eight slots showed no aggregate throughput advantage on this scalar path. A future test can give every ready stream a Decode turn between Prefill slices and check the extra cost to long TTFT against these traces.
+
+### Memory stability
+
+No allocator flush, model reload or graph discard occurred between runs at a given capacity. The benchmark samples memory at outputs 1, 65 and 128 and checks the pool after each drain. The table uses GiB and includes resident weights in PyTorch totals.
+
+| Measure | 4 slots | 8 slots |
+|---|---:|---:|
+| Allocated after each of four drains | 22.555 | 23.482 |
+| Peak allocated in timed mixed / backlog | 23.176 / 22.968 | 24.103 / 23.894 |
+| Reserved after audits → timed mixed → backlog | 24.561 → 25.873 → 25.873 | 26.479 → 27.791 → 27.791 |
+| Retained slot caches / Graph segments | 4 / 80 | 8 / 160 |
+| Peak assigned pages / capacity | 2,438 / 2,819 | 2,995 / 3,847 |
+| Peak unused tail positions | 53 | 87 |
+
+All 48 backlog samples at output 65 had the same allocated and reserved byte counts within their respective capacity. The allocator retained 1.3125 GiB more after the timed mixed run than after the audits, then held steady through the backlog. Device-wide VRAM usage and process RSS are recorded separately in the traces. All eight drains returned every page and every slot exactly once, cleared page tables, live handles, queues and reservations. Peak page and tail counts accumulate over the lifetime of each pool. These minute-scale tests found no ongoing allocation growth during replenishment. They do not establish stability over hours, with arbitrary cancellations or across different Graph templates.
+
+The locked test suite passed 387 tests and skipped 19 overlay-dependent cases. The Qwen4 overlay suite passed 239 tests, including replay of both archives, a synthetic out-of-order stream, an invalid control digest, a corrupted free list and an incomplete event stream. Both suites retained two AMD SDPA experimental backend warnings. The GPU runs retained the earlier CK backend warning and reference convolution fallback.
