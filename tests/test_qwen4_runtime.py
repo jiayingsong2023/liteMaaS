@@ -311,3 +311,40 @@ def test_batch_benchmark_fails_closed(monkeypatch: pytest.MonkeyPatch) -> None:
     reference["a"]["output_ids"][2] = 99
     with pytest.raises(RuntimeError, match="ID drift"):
         trial(runtime, prompts, 3, batch=False, audit=False, references=reference)
+
+
+def test_prefill_budget_and_unpaged_fallback() -> None:
+    for invalid in (-1, 1.5, True):
+        with pytest.raises(ValueError, match="layer budget"):
+            rt.Qwen4Runtime(model(), context_tokens=16, prefill_slice_layers=invalid)
+    runtime = rt.Qwen4Runtime(model(), context_tokens=16, prefill_slice_layers=4)
+    runtime.submit("a", [1], 5, tenant="A")
+    runtime.submit("b", [2], 3, tenant="B")
+    assert drain(runtime) == {"a": [1, 2, 4, 8, 16], "b": [2, 4, 8]}
+    assert runtime.stats()["prefill_yields"] == 0
+
+
+def test_m12_trace_crosses_first_token(monkeypatch: pytest.MonkeyPatch) -> None:
+    from pathlib import Path
+
+    monkeypatch.syspath_prepend(str(Path(__file__).resolve().parents[1] / "benchmarks"))
+    from run_m11 import trial
+    from run_m12 import distribution, summarize
+
+    ms = 10**6
+    trace = dict(tokens_ns={"a": [n*ms for n in (4, 5, 8, 20, 21)], "b": [15*ms, 21*ms]},
+                 prefill=[["b", 0, 0, 40, 0, ms], ["a", 0, 0, 40, ms, 4*ms],
+                          ["b", 1, 0, 4, 5*ms, 7*ms], ["b", 1, 4, 40, 8*ms, 15*ms]])
+    metrics = summarize(trace)
+    assert metrics["contended_prefill_turns"] == metrics["a_decodes_before_b"] == 2
+    assert metrics["a_gap_during_prefill"]["p100_ms"] == 12
+    assert metrics["turn"]["p95_ms"] == 7 and metrics["tpot_ms"]["a"] == 4.25
+    assert distribution(list(range(ms, 101*ms, ms))) == dict(p50_ms=50, p95_ms=95, p99_ms=99, p100_ms=100)
+
+    reference = model()
+    monkeypatch.setattr(reference.model.config, "num_hidden_layers", 4, raising=False)
+    runtime = rt.Qwen4Runtime(reference, context_tokens=16)
+    raw: dict[str, Any] = {}
+    trial(runtime, {"a": [1], "b": [2]}, 5, batch=False, audit=False, trace=raw)
+    assert [turn[:4] for turn in raw["prefill"]] == [["a", 0, 0, 4], ["b", 0, 0, 4]]
+    assert summarize(raw)["a_decodes_before_b"] == 2

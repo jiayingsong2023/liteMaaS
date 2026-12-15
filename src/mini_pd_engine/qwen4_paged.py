@@ -6,8 +6,42 @@ from weakref import ref
 
 import torch
 from transformers.cache_utils import DynamicCache, DynamicCompressedLayer
+from transformers.masking_utils import create_compression_mask, create_recurrent_attention_mask
 
 from .qwen4_memory import Lease
+
+
+class PrefillSlice:
+    """Resume the pinned unpadded Qwen4 forward only between complete decoder layers."""
+
+    def __init__(self, body: Any, ids: torch.Tensor, cache: DynamicCache, offset: int) -> None:
+        x = body.embed_tokens(ids)
+        positions = torch.arange(ids.shape[1], device=ids.device) + offset
+        positions = positions.view(1, 1, -1).expand(3, 1, -1)
+        # Build masks once, before any layer has appended this chunk.
+        args = dict(config=body.config, inputs_embeds=x, attention_mask=None, cache=cache)
+        attention = create_compression_mask(**args, qsa_unpadded=True)
+        conv = create_recurrent_attention_mask(**args)
+        ple = ids if body.config.ple_layer_ids else None
+        if ple is not None and conv is not None:
+            eos = body.config.eos_token_id
+            ple = torch.where(conv.bool(), ple, eos[0] if isinstance(eos, list) else eos)
+        self.kwargs = dict(position_embeddings=body.rotary_emb(x, positions), attention_mask=attention,
+                           conv_mask=conv, cache=cache, ple_input_ids=ple, qsa_unpadded=True)
+        self.hidden = x.repeat(1, 1, body.config.hc_count)
+        self.layer = 0
+        self.end = offset + ids.shape[1]
+
+    def advance(self, lm: Any, budget: int) -> torch.Tensor | None:
+        body = lm.model
+        depth = body.config.num_hidden_layers
+        stop = min(depth, self.layer + budget) if budget else depth
+        while self.layer < stop:
+            self.hidden = body.layers[self.layer](self.hidden, **self.kwargs)
+            self.layer += 1
+        if self.layer < depth:
+            return None
+        return lm.lm_head(body.hyper_connection_mixer(self.hidden)[:, -1:, :])
 
 
 class PagedQSA(DynamicCompressedLayer):
@@ -91,6 +125,8 @@ class PagedQSA(DynamicCompressedLayer):
 
 def bind_cache(lease: Lease, config: Any) -> DynamicCache:
     lease._live()
+    if lease.partial_start is not None:
+        raise ValueError("cannot rebind a partial Prefill")
     pool = lease.pool
     if lease.slot not in pool.caches:
         cache = DynamicCache(config=config)
@@ -113,7 +149,7 @@ def logical_cache(cache: DynamicCache) -> DynamicCache:
     view.layers = list(cache.layers)
     for i, layer in enumerate(cache.layers):
         if isinstance(layer, PagedQSA):
-            if layer.length != layer.lease.length:
+            if layer.lease.partial_start is not None or layer.length != layer.lease.length:
                 raise ValueError("can only export a committed Prefill state")
             logical = DynamicCompressedLayer()
             logical.keys, logical.values = layer.logical()
@@ -129,7 +165,7 @@ def logical_cache(cache: DynamicCache) -> DynamicCache:
 def receive_cache(lease: Lease, config: Any, incoming: DynamicCache, length: int) -> DynamicCache:
     """Keep the local lease, or scatter a private connector payload into a new one."""
     if incoming is lease.pool.caches.get(lease.slot):
-        if lease.length != length or any(
+        if lease.partial_start is not None or lease.length != length or any(
             incoming.layers[i].lease is not lease or incoming.layers[i].length != length
             for i in lease.pool.layout.layers
         ):

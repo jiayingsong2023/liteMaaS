@@ -139,10 +139,11 @@ def test_boundary_audit_rejects_changed_output(monkeypatch: pytest.MonkeyPatch) 
         run_m10.boundaries(True)
 
 
-def _config() -> Any:
+def _config(depth: int = 4) -> Any:
     module = pytest.importorskip("transformers.models.qwen4_moe.configuration_qwen4_moe")
     return module.Qwen4MoeTextConfig(
-        num_hidden_layers=4, layer_types=["linear_attention", "indexed_attention"] * 2,
+        num_hidden_layers=depth, layer_types=["linear_attention", "indexed_attention"] * 2
+        + ["linear_attention"] * (depth-4),
         ple_layer_ids=[1], eos_token_id=9, num_key_value_heads=2, head_dim=256,
     )
 
@@ -280,3 +281,109 @@ def test_runtime_cancel_failure_and_cap(monkeypatch: pytest.MonkeyPatch) -> None
         runtime.advance_batch()
     assert not runtime.memory.caches and not runtime.stats()["active_handles"]
     assert runtime.stats()["free_pages"] == stats["total_pages"]
+
+
+@pytest.mark.parametrize("outcome", ["complete", "cancel", "timeout", "fault", "peer_done", "interruptions"])
+def test_partial_prefill_ownership(outcome: str, monkeypatch: pytest.MonkeyPatch) -> None:
+    config = _config(40 if outcome == "interruptions" else 4)
+    from mini_pd_engine.qwen4_paged import bind_cache, logical_cache, receive_cache
+
+    calls: list[tuple[int, int]] = []
+
+    def layer(i: int, x: torch.Tensor, **kw: Any) -> torch.Tensor:
+        pos = kw["position_embeddings"]
+        assert pos.shape == (3, 1, x.shape[1])
+        calls.append((i, int(pos[0, 0, 0])))
+        if i == 2 and outcome == "fault":
+            raise RuntimeError("injected during resume")
+        if i in (1, 3):
+            keys = kw["ple_input_ids"][:, None, :, None].expand(-1, 2, -1, 256).bfloat16()
+            kw["cache"].layers[i].append_paged(keys, -keys)
+        return x + 1 if i < 4 else x
+
+    class FakeModel:
+        def __init__(self) -> None:
+            from functools import partial
+
+            self.config = config
+            self.model = SimpleNamespace(
+                config=config, layers=[partial(layer, i) for i in range(config.num_hidden_layers)],
+                embed_tokens=lambda ids: ids.unsqueeze(-1).bfloat16(),
+                rotary_emb=lambda x, pos: pos, hyper_connection_mixer=lambda x: x[..., :1],
+            )
+
+        def lm_head(self, x: torch.Tensor) -> torch.Tensor:
+            assert x.shape == (1, 1, 1) and x.item() == 7
+            return torch.arange(8).view(1, 1, -1)
+
+        def __call__(self, input_ids: torch.Tensor, cache: Any, **kwargs: Any) -> Any:
+            keys = input_ids[:, None, :, None].expand(-1, 2, -1, 256).bfloat16()
+            for i in (1, 3):
+                cache.layers[i].append_paged(keys, -keys)
+            return SimpleNamespace(logits=torch.arange(8).view(1, 1, -1), cache=cache)
+
+    model = SimpleNamespace(weights=SimpleNamespace(device=CPU, dtype=torch.bfloat16), model=FakeModel(),
+                            qsa_decode="indexed", eos=frozenset(), segments=None, sparse_segments=None,
+                            short_segments=None, supports_verification=False)
+    if outcome == "interruptions":
+        monkeypatch.syspath_prepend(str(Path(__file__).resolve().parents[1] / "benchmarks"))
+        import check_m12
+        from run_m11 import trial
+
+        monkeypatch.setattr(check_m12, "make_prompt", lambda n, seed=113: [3]*(17 if n == 3583 else 33))
+        monkeypatch.setattr(check_m12, "CHUNK", 16)
+        runtime = Qwen4Runtime(model, context_tokens=1024, paged=True, chunk_tokens=16, prefill_slice_layers=4)
+        _, ref = trial(runtime, {"a": [3]*17}, 512, batch=False, audit=True)
+        result = check_m12.interruptions(runtime, ref["a"])
+        assert result["survivor_ids"] == 512 and result["stats"]["admission_rejections"] == 3
+        return
+    runtime = Qwen4Runtime(model, context_tokens=32, paged=True, chunk_tokens=16, prefill_slice_layers=2)
+    runtime.submit("a", [1], 4 if outcome == "peer_done" else 9, tenant="A")
+    assert runtime.advance().token_index == 0
+    seen: list[int] = []
+    attempt = runtime.submit("b", [3]*31, 1, tenant="B",
+                             on_prefill=lambda _, cache: seen.append(cache.layers[3].keys.shape[2]))
+    assert [runtime.advance().token_index for _ in range(2)] == [1, 2]
+    assert not runtime.advance_batch() and runtime.next_request == "a"
+    state = runtime._requests["b"]
+    lease = state.lease
+    assert lease and lease.length == 16 and not lease.full_pages and not state.offset
+    assert state.partial and state.partial.layer == 2 and not seen
+    assert state.cache.layers[1].length == 16 and not state.cache.layers[3].length
+    assert runtime.stats()["prefill_chunks"] == runtime.stats()["prefill_yields"] == 1
+    with pytest.raises(ValueError, match="committed"):
+        logical_cache(state.cache)
+    with pytest.raises(ValueError, match="inconsistent"):
+        receive_cache(lease, config, state.cache, 16)
+    with pytest.raises(ValueError, match="partial"):
+        bind_cache(lease, config)
+    assert runtime.advance().token_index == 3 and runtime.next_request == "b"
+    if outcome == "cancel":
+        assert runtime.cancel("b", attempt)
+    elif outcome == "timeout":
+        state.deadline = 0
+        event = runtime.advance()
+        assert event.finish_reason == "timeout" and event.token_id is None
+    elif outcome == "fault":
+        with pytest.raises(RuntimeError, match="injected"):
+            runtime.advance()
+    else:
+        assert not runtime.advance_batch() and state.offset == 16 and lease.full_pages == (lease.pages[0],)
+    if outcome in ("cancel", "timeout", "fault"):
+        assert not state.partial and not seen and lease.slot not in lease.pool.caches
+        runtime.submit("b", [2], 1, tenant="C")
+        assert not runtime.cancel("b", attempt)
+        assert runtime._requests["b"].lease.slot == lease.slot
+        runtime.prefill_slice_layers = 0
+    events = []
+    while runtime.next_request:
+        events.extend(runtime.advance_batch())
+    assert [e.token_id for e in events if e.request_id == "b"] == [7]
+    assert [e.token_index for e in events if e.request_id == "a"] == (
+        [] if outcome == "peer_done" else list(range(4, 9))
+    )
+    if outcome in ("complete", "peer_done"):
+        assert seen == [31]
+        offsets = [0, 16] if outcome == "complete" else [0]
+        assert calls == [(i, start) for start in offsets for i in range(4)]
+    assert not runtime.stats()["assigned_pages"] and not runtime.stats()["active_handles"]

@@ -155,3 +155,40 @@ def test_single_request_regression_keeps_order_and_rejects_drift(
     reference["output_ids"][12] = 2
     with pytest.raises(RuntimeError, match="generator changed"):
         run_m9.regression(args, None)
+
+
+def test_m12_ab_order_and_dispatch_gate(
+    baseline: ModuleType, tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from contextlib import nullcontext
+    import sys
+    from typing import Any
+    import run_m12
+
+    config = tmp_path / "config"
+    config.write_text("{}")
+    target = tmp_path / "ab.json"
+    monkeypatch.setattr(sys, "argv", ["run_m12", "--model", "fake", "--config", str(config),
+                                     "--output", str(target), "--pairs", "2"])
+    model = SimpleNamespace(model=SimpleNamespace(config=SimpleNamespace(num_hidden_layers=40)))
+    monkeypatch.setattr(run_m12, "load_model", lambda _: nullcontext(model))
+    monkeypatch.setattr(run_m12, "Qwen4Runtime", lambda *a, **kw: SimpleNamespace(stats=lambda: {"prefill_yields": 0}))
+    monkeypatch.setattr(torch.cuda, "get_device_name", lambda: "fake")
+    monkeypatch.setattr(torch.cuda, "max_memory_allocated", lambda: 0)
+    monkeypatch.setattr(torch.cuda, "reset_peak_memory_stats", lambda: None)
+    bad = False
+
+    def fake(runtime: Any, *args: Any, trace: dict[str, Any] | None, **kwargs: Any) -> tuple[dict[str, Any], None]:
+        if trace is not None:
+            trace.update(tokens_ns={"a": [2, 8], "b": [7, 9]}, prefill=[["b", 0, 0, 40, 3, 7]])
+        yields = 135 if runtime.prefill_slice_layers else 0
+        return dict(stats={"prefill_yields": yields}, paired_steps=481-yields-int(bad)), None
+
+    monkeypatch.setattr(run_m12, "trial", fake)
+    run_m12.main()
+    rows = json.loads(target.read_text())["rows"]
+    assert [row["layers"] for row in rows] == [4, 0, 0, 4, 4, 0]
+    assert ["trace" in row for row in rows] == [False]*2 + [True]*4
+    bad = True
+    with pytest.raises(RuntimeError, match="incorrect Prefill path"):
+        run_m12.main()

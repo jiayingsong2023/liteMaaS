@@ -40,6 +40,7 @@ def trial(
     runtime: Qwen4Runtime, prompts: dict[str, list[int]], limit: int, *, batch: bool, audit: bool,
     references: dict[str, dict[str, Any]] | None = None,
     replace: bool = False,
+    trace: dict[str, Any] | None = None,
 ) -> tuple[dict[str, Any], dict[str, dict[str, Any]]]:
     checks = {name: Audit() for name in prompts}
     outputs: dict[str, list[int]] = {name: [] for name in prompts}
@@ -81,6 +82,12 @@ def trial(
         while name := runtime.next_request:
             first.setdefault(name, perf_counter_ns() - start)
             paired = batch and runtime.pair_ready()
+            if trace is not None:
+                state = runtime._requests[name]
+                prefill = state.slot is None
+                offset = state.offset
+                layer = state.partial.layer if state.partial else 0
+                dispatch = perf_counter_ns() - start
             with checks[name].capture() if audit and not paired and name in checks else nullcontext():
                 if batch:
                     events = runtime.advance_batch()
@@ -90,6 +97,9 @@ def trial(
             if len(events) == 2:
                 pairs += 1
             now = perf_counter_ns() - start
+            if trace is not None and prefill:
+                stop = state.partial.layer if state.partial else runtime.model.model.config.num_hidden_layers
+                trace.setdefault("prefill", []).append([name, offset, layer, stop, dispatch, now])
             for event in events:
                 key = event.request_id
                 if key == "victim":
@@ -107,6 +117,8 @@ def trial(
                 if audit and runtime.context_tokens == 4096 and event.token_index in (7, 63):
                     snapshots[f"{key}-{event.token_index+1}"] = checkpoint(runtime._requests[key])
     stats = drained(runtime)
+    if trace is not None:
+        trace["tokens_ns"] = stamps
     if (stats["waiting"] or stats["paired_steps"] - before["paired_steps"] != pairs
             or (batch and not pairs) or (audit and observed != pairs) or (replace and not cancelled)):
         raise RuntimeError("missing or inconsistent paired execution")
@@ -163,7 +175,7 @@ def main() -> None:
                                 device=torch.cuda.get_device_name(), hip=torch.version.hip, torch=torch.__version__)
     with load_model(args) as model:
         runtime = Qwen4Runtime(model, context_tokens=args.context_tokens, token_budget=36864 if long else 8192,
-                               max_waiting=1)
+                               max_waiting=1, prefill_slice_layers=0)
         if long:
             ref = {"a": expected(args, 4096), "b": expected(args, 32768)}
         else:

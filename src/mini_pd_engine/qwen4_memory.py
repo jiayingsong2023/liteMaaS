@@ -47,6 +47,7 @@ class Lease:
     pages: list[int] = field(default_factory=list)
     length: int = 0
     append_rows: torch.Tensor | None = None
+    partial_start: int | None = None
 
     def _live(self) -> None:
         if self.pool.active.get(self.slot) is not self:
@@ -56,7 +57,8 @@ class Lease:
     def full_pages(self) -> tuple[int, ...]:
         """Borrow complete pages in logical order, valid only while this lease is held."""
         self._live()
-        return tuple(self.pages[:self.length // self.pool.page_size])
+        committed = self.length if self.partial_start is None else self.partial_start
+        return tuple(self.pages[:committed // self.pool.page_size])
 
     @property
     def table(self) -> torch.Tensor:
@@ -89,7 +91,7 @@ class Lease:
     def rows(self, start: int, stop: int) -> torch.Tensor:
         self._live()
         if not 0 <= start <= stop <= self.length:
-            raise ValueError("access outside committed page range")
+            raise ValueError("access outside allocated page range")
         offsets = torch.arange(start, stop, device=self.pool.device)
         block = self.pool.page_size
         return self.table.index_select(0, offsets // block).long() * block + offsets % block

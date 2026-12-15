@@ -8,7 +8,7 @@ from dataclasses import dataclass, field
 from math import isfinite
 from threading import get_ident
 from time import monotonic, perf_counter_ns
-from typing import Any, Literal, Protocol
+from typing import TYPE_CHECKING, Any, Literal, Protocol
 from uuid import uuid4
 
 import torch
@@ -19,6 +19,9 @@ from .qwen4 import ReferenceModel
 from .qwen4_batch import PairedDecode
 from .qwen4_graph import SegmentedDecode, ShortQSAWorkspace
 from .qwen4_memory import Layout, Lease, Qwen4Memory
+
+if TYPE_CHECKING:
+    from .qwen4_paged import PrefillSlice
 
 
 class StateConnector(Protocol):
@@ -82,6 +85,7 @@ class RequestState:
     segments: SegmentedDecode | None = None
     options: dict[str, Any] = field(default_factory=dict)
     lease: Lease | None = None
+    partial: PrefillSlice | None = None
 
     @property
     def reservation(self) -> int:
@@ -105,38 +109,56 @@ class PrefillExecutor:
         self.chunk_tokens = chunk_tokens
 
     @torch.inference_mode()
-    def advance(self, state: RequestState) -> int | None:
+    def advance(self, state: RequestState, *, layer_budget: int = 0) -> int | None:
         """Append only unseen prompt IDs. T1 remains outside the committed cache."""
         if state.offset >= len(state.prompt) or state.output:
             raise ValueError("prefill already finished")
-        end = min(state.offset + self.chunk_tokens, len(state.prompt))
-        if state.lease is not None:
-            from .qwen4_paged import bind_cache
+        device = self.model.weights.device
+        lm = self.model.model
+        lease = state.lease
+        ids = None
+        end = state.partial.end if state.partial else min(state.offset + self.chunk_tokens, len(state.prompt))
+        if state.partial is None:
+            ids = torch.tensor([state.prompt[state.offset:end]], dtype=torch.long, device=device)
+            if lease is not None:
+                from .qwen4_paged import PrefillSlice, bind_cache
 
-            lease = state.lease
+                if state.cache is None:
+                    state.cache = bind_cache(lease, lm.config)
+                lease.grow(end)
+                lease.append_rows = lease.rows(state.offset, end)
+                if 0 < layer_budget < lm.config.num_hidden_layers:
+                    lease.partial_start = state.offset
+                    state.partial = PrefillSlice(lm.model, ids, state.cache, state.offset)
+        if state.partial is None:
+            assert ids is not None
+            kwargs = {"qsa_unpadded": True} if self.model.qsa_decode else {}
+            result = lm(input_ids=ids, cache=state.cache, use_cache=True, logits_to_keep=1, **kwargs)
+            state.cache = getattr(result, "cache", None)
             if state.cache is None:
-                state.cache = bind_cache(lease, self.model.model.config)
-            lease.grow(end)
-            lease.append_rows = lease.rows(state.offset, end)
-        ids = torch.tensor([state.prompt[state.offset:end]], dtype=torch.long, device=self.model.weights.device)
-        kwargs = {"qsa_unpadded": True} if self.model.qsa_decode else {}
-        result = self.model.model(input_ids=ids, cache=state.cache, use_cache=True, logits_to_keep=1, **kwargs)
-        state.cache = getattr(result, "cache", None)
-        if state.cache is None:
-            state.cache = result.past_key_values
-        state.offset = end
-        if end < len(state.prompt):
-            if ids.is_cuda:
-                torch.cuda.current_stream(ids.device).synchronize()
+                state.cache = result.past_key_values
+            logits = result.logits
+        else:
+            assert lease is not None
+            logits = state.partial.advance(lm, layer_budget)
+            if logits is not None:
+                state.partial = None
+                lease.partial_start = None
+        if state.partial is None:
+            state.offset = end
+        if state.offset < len(state.prompt):
+            if device.type == "cuda":
+                torch.cuda.current_stream(device).synchronize()
             return None
+        assert logits is not None
         if state.on_prefill:
             if state.lease is not None:
                 from .qwen4_paged import logical_cache
 
-                state.on_prefill(result.logits, logical_cache(state.cache))
+                state.on_prefill(logits, logical_cache(state.cache))
             else:
-                state.on_prefill(result.logits, state.cache)
-        return int(result.logits[:, -1].argmax(dim=-1).item())
+                state.on_prefill(logits, state.cache)
+        return int(logits[:, -1].argmax(dim=-1).item())
 
 
 def _new_graph_slot(template: SegmentedDecode) -> SegmentedDecode:
@@ -286,6 +308,7 @@ class Qwen4Runtime:
         token_budget: int | None = None, chunk_tokens: int = 2048, decode_burst: int = 2,
         paged: bool | None = None, page_size: int = 16, memory_budget_bytes: int | None = None,
         workspace_bytes_per_slot: int = 512 << 20, max_waiting: int = 0,
+        prefill_slice_layers: int = 0,
     ) -> None:
         if not 1 <= context_tokens <= model.model.config.max_position_embeddings or min(max_active, decode_burst) < 1:
             raise ValueError("invalid runtime limits")
@@ -295,6 +318,10 @@ class Qwen4Runtime:
         if self.budget < 1 or max_waiting < 0:
             raise ValueError("invalid token budget")
         self.prefill = PrefillExecutor(model, chunk_tokens)
+        if type(prefill_slice_layers) is not int or prefill_slice_layers < 0:
+            raise ValueError("invalid Prefill layer budget")
+        self.prefill_slice_layers = prefill_slice_layers
+        self._yields = 0
         self.decode = DecodeExecutor(model)
         self._owner = get_ident()
         device = model.weights.device
@@ -394,10 +421,15 @@ class Qwen4Runtime:
                     paired_steps=self.decode.pair_steps, paired_captures=self.decode.pair_captures,
                     retained_pair_graphs=len(self.decode.pair.graphs) if self.decode.pair else 0,
                     **(self.memory.stats() if self.memory else {}),
-                    handoffs=self._handoffs, prefill_chunks=self._chunks, decode_steps=self._steps,
+                    handoffs=self._handoffs, prefill_chunks=self._chunks, prefill_yields=self._yields,
+                    decode_steps=self._steps,
                     switches=self._switches, switch_dispatch_ns=self._switch_dispatch_ns)
 
     def _finish(self, state: RequestState, *, failed: bool = False) -> None:
+        if state.partial is not None:
+            # Different layers now have different lengths. Never recycle this binding.
+            failed = True
+            state.partial = None
         if state.connector:
             state.connector.release()
         if state.slot is not None and state.lease is None:
@@ -446,7 +478,7 @@ class Qwen4Runtime:
         )
 
     def advance_batch(self) -> tuple[Event, ...]:
-        """One chunk, singleton Decode or a two-row Decode. An unfinished chunk emits no events."""
+        """One Prefill turn, singleton Decode or a two-row Decode. Partial chunks emit no events."""
         self._check()
         if self.pair_ready():
             states = [self._requests[self._decode[i]] for i in range(2)]
@@ -514,8 +546,14 @@ class Qwen4Runtime:
                 token = self.decode.advance(state)
                 self._steps += 1
             else:
-                token = self.prefill.advance(state)
-                self._chunks += 1
+                budget = self.prefill_slice_layers if self._decode and state.lease is not None else 0
+                token = self.prefill.advance(state, layer_budget=budget)
+                if state.partial is None:
+                    self._chunks += 1
+                else:
+                    self._yields += 1
+                    # Give one step to Decode, keeping the normal burst at chunk boundaries.
+                    self._burst = self._max_burst - 1
         return self._emit(state, index, token, decoding)
 
     def _emit(self, state: RequestState, index: int, token: int | None, decoding: bool) -> Event | None:
@@ -523,7 +561,10 @@ class Qwen4Runtime:
         if state.deadline is not None and monotonic() >= state.deadline:
             reason, token = "timeout", None
         elif token is None:
-            self._prefill.append(state.request_id)
+            if state.partial is not None:
+                self._prefill.appendleft(state.request_id)
+            else:
+                self._prefill.append(state.request_id)
             return None
         elif not state.ignore_eos and token in self.model.eos:
             reason = "stop"
