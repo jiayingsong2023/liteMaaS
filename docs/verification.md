@@ -1740,3 +1740,96 @@ The [4K three-path repeat](../benchmarks/results/2026-12-14/m10/compare-4096.jso
 | HIP IPC | 18.17 / 16.39 | 19.031 / 19.145 | 33.41 / 33.21 |
 
 The two orders were Shared → TCP → IPC and IPC → TCP → Shared. Handoff includes packing, transfer, private restoration, Graph binding and synchronization. The IPC handoff was faster in both rounds. The overall latency ordering changed between rounds. The default remains single-process. The split prototype uses trusted local workers with serialized requests and a private Decode copy.
+
+## M11 Batched Decode
+
+The [runtime](../src/mini_pd_engine/qwen4_runtime.py) offers `advance_batch()` alongside the original scalar `advance()`. It returns a tuple of events in dispatch order. Each event retains its request, attempt and token index. An unfinished Prefill chunk returns no event. Decode consumes exactly one pending ID from each participating request. One selected chunk can add at most 2,048 prompt IDs in this setup. With Prefill waiting, the default permits up to two Decode dispatches before the next chunk. A chunk already running is indivisible.
+
+**Scope.** One GPU, two active slots, BF16 paged cache and the pinned resident Qwen4-35B-A3B Q4_K_M configuration. Both requests must already qualify for sparse Decode at T1. The first Decode position must have more than 512 completed compression groups of four. Short prompts, a single ready request and unsupported layouts keep scalar execution. Higher active-slot counts also use the scalar scheduler to bound Graph residency. The caller selects the batch API. All traffic uses one owner stream. There is no speculative decoding, cross-request prefix reuse or remote state transfer in these trials.
+
+### What actually runs together
+
+The [paired path](../src/mini_pd_engine/qwen4_batch.py) orders rows by physical slot for Graph reuse, then maps results back to queue order. It captures recurrent spans and QSA output stages for that slot pair. Each slot keeps its M10 scalar and QSA input graphs. Initial warmup snapshots and restores both sets of recurrent tensors. Reuse requires the same slot objects and state addresses. An exception during the joint step retires both affected attempts and discards the paired capture. Normal retirement fences each lease and allows new work to enter.
+
+| Component | Joint work | Per-request work |
+|---|---|---|
+| GDN | Integer Q8 QKV+Z and output projections | Gates, convolution, recurrence, PLE history, counters and normalization |
+| QSA | Split attention grid over request × head with its own table, logical length and indices per row, followed by the shared output projection | RoPE, physical KV append, group tail, scoring and ordered Top-k at the original score width |
+| MoE | One gate/up and one down projection over 16 request-major routes, plus the shared expert down projection | Routing, sorting, shared gate, BF16 combination order and residual injection |
+| Output | One integer vocabulary projection for two rows and one batched argmax | Final Hyper-Connection mix, token index, EOS, deadline and handle ownership |
+
+The integer projection flag named `verify` selects the existing multirow reduction order. The two rows carry independent sequences. In particular, each GDN row advances its own cache once. A Q4_K gate/up route reads activation row `route // 8`, and each down route reads its own intermediate. The kernel still issues a projection for each route even when two rows select the same expert.
+
+### Reproduction
+
+Use the [M9 environment](#m9-qwen4-runtime) and its archived independent controls. Keep GPU runs separate. The benchmark driver is [run_m11.py](../benchmarks/run_m11.py). The [operator probe](../benchmarks/profile_m11.py) uses seeded synthetic tensors.
+
+```bash
+out=$(mktemp -d)
+for size in 32768 4096; do
+  PYTHONPATH="$QWEN4_OVERLAY" uv run --locked --offline python -u benchmarks/run_m11.py \
+    --model "$MODEL" --config "$CONFIG" --context-tokens "$size" --pairs 3 --output "$out/ab-$size.json"
+done
+PYTHONPATH="$QWEN4_OVERLAY" uv run --locked --offline python benchmarks/profile_m11.py \
+  --output "$out/operators.json"
+env -u PYTHONPATH uv run --locked --offline pytest -q -rs
+PYTHONPATH="$QWEN4_OVERLAY" uv run --locked --offline pytest -q -rs tests/test_qwen4*.py tests/test_m9_baseline.py
+```
+
+The audit wrapper observes the two-row logits directly, hashes each participant's selected indices in layer order and checks the final per-request reports. Scalar steps and Prefill use the M9 capture hooks. A paired run fails if no two-row step occurred, if its observed count differs from execution or event counts, if IDs differ or if live resources remain. Timed trials keep the ID and lifecycle checks. They exclude model loading, Graph capture and state hashing.
+
+The timer starts before both submissions. Queue delay ends at first dispatch, TTFT at the first event and elapsed time at the last ID. Total throughput includes Prefill. Overlap throughput counts outputs after both first events through the earlier completion, divided by that interval. The per-request Decode rate includes waits after T1. The comparison alternates scalar then paired, paired then scalar and scalar then paired on the same loaded model. The results are a three-pair screen. Tail-latency and saturation tests belong to M12.
+
+### Mixed 4K and 32K on Radeon 8060S
+
+The [mixed measurements](../benchmarks/results/2026-12-15/m11/ab-32768.json) replay the M10 workload of 3,583 and 32,253 prompt IDs, each generating 512 IDs. Seed 113, 2,048-token chunks, 36,864 total credits and two slots match M10. No prefix was reused. The independent [4K](../benchmarks/results/2026-12-14/m9/baseline-4096.json) and [32K](../benchmarks/results/2026-12-14/m9/baseline-32768.json) controls matched first logits, 132 logical Prefill tensors per request, 20 and 160 Prefill selections, 511 subsequent logit rows, 5,110 ordered Decode selections per request and both output sequences.
+
+Each paired trial ran 481 joint calls and 60 singleton steps for 1,022 Decode rows. The audit directly observed 481 two-row logit tensors. One paired capture set served the run. All 2,305 pages returned to the pool after each trial. The mixed measurements preceded the final eligibility checks for unsupported shapes, waiting timeouts and the additional retained-Graph counter. Both slots were eligible throughout the overlap and neither request used a timeout or overflow queue.
+
+| Pair | Scalar / joint overlap tok/s | Scalar / joint total tok/s | Total gain |
+|---|---:|---:|---:|
+| 1 | 33.02 / 40.64 | 14.83 / 16.02 | +8.03% |
+| 2 | 32.79 / 40.08 | 14.68 / 15.90 | +8.30% |
+| 3 | 32.70 / 39.86 | 14.61 / 15.78 | +8.00% |
+
+Median elapsed time for 1,024 outputs fell from 69.762 to 64.413 seconds. Aggregate throughput during overlapping Decode rose 22.3% by the ratio of medians. The rate belongs to two simultaneous requests. The following medians describe individual requests.
+
+| Mode | Prompt | First dispatch, ms | TTFT, s | Elapsed, s | Decode tok/s | Max gap, ms |
+|---|---:|---:|---:|---:|---:|---:|
+| Scalar | 3,583 | 2.69 | 5.973 | 68.805 | 8.13 | 2,318.02 |
+| Paired | 3,583 | 2.75 | 5.959 | 63.490 | 8.88 | 2,306.51 |
+| Scalar | 32,253 | 2,151.38 | 39.495 | 69.762 | 16.88 | 63.94 |
+| Paired | 32,253 | 2,156.31 | 39.490 | 64.413 | 20.50 | 53.73 |
+
+The gains came during Decode. TTFT barely moved. A long Prefill chunk still interrupted the shorter request for roughly 2.3 seconds. This limits streaming responsiveness even with full recovery and deterministic outputs. Smaller chunks require their own bit audit.
+
+### Two 4K slots, cancellation and refill
+
+The [4K run](../benchmarks/results/2026-12-15/m11/ab-4096.json) used 3,583 and 2,717 prompt IDs with seeds 113 and 114, generating 128 IDs each. Independent scalar runs provided live per-request controls. Each ordinary joint trial executed 125 two-row steps and four singleton steps. The median overlap rate rose from 33.07 to 40.42 tok/s. With Prefill included, the median rose from 17.65 to 19.57 tok/s (+10.9%). All three paired trials had higher total throughput.
+
+| Mode | Prompt | First dispatch, ms | TTFT, s | Elapsed, s | Decode tok/s | Max gap, ms |
+|---|---:|---:|---:|---:|---:|---:|
+| Scalar | 3,583 | 0.58 | 5.959 | 14.411 | 15.09 | 855.88 |
+| Paired | 3,583 | 0.60 | 5.945 | 13.022 | 17.94 | 878.76 |
+| Scalar | 2,717 | 2,151.29 | 6.862 | 14.502 | 16.67 | 63.61 |
+| Paired | 2,717 | 2,144.61 | 6.837 | 13.081 | 20.34 | 52.00 |
+
+The extra replacement audit started a third-seed request, admitted the survivor after the first event and queued the other request. After two joint steps the test cancelled the initial occupant, rejected a stale cancellation, admitted the queued request and resumed the pair with reversed slot order. The two completed requests matched their independent Prefill, selection, logit and ID controls. At output counts 8 and 64, byte digests of GDN and PLE state, committed logical KV, complete FP32 index groups and valid tail rows also matched. The session retained one pair of slots with 20 paired graph segments. All 512 pages returned and the waiting queue drained. Extra captures consume device memory while idle. The M10 workspace allowance remains an estimate.
+
+### Operator measurements
+
+The [synthetic probe](../benchmarks/results/2026-12-15/m11/operators.json) compares one Graph containing two scalar operations with a Graph performing the joint operation. Each result matched its scalar output by bits. Each of 12 alternating rounds measured 50 replays with HIP events after five warmups. The medians below cover both rows and exclude host scheduling.
+
+| Operation | Two scalar calls, µs | Joint, µs | Time change |
+|---|---:|---:|---:|
+| GDN input Q8 2,048 → 12,288 | 234.69 | 124.29 | −47.0% |
+| GDN output Q8 4,096 → 2,048 | 82.09 | 57.78 | −29.6% |
+| Q4_K routed projections, eight identical routes | 102.68 | 86.76 | −15.5% |
+| Q4_K routed projections, eight disjoint routes | 105.13 | 86.75 | −17.5% |
+| Paged attention with supplied selections | 286.99 | 281.85 | −1.8% |
+
+The strongest benefit was in GDN projections. Identical and disjoint experts had nearly equal joint times. There is no evidence of an extra benefit specific to identical expert IDs in this probe. Measuring actual weight traffic would require hardware counters. Attention timing excludes selection, KV append and the output projection. The sampled Q4_K, grouped Q8 and QSA split variants reported 26–55 VGPRs per thread with zero spills.
+
+### Regression coverage
+
+The locked suite passed 380 tests with 12 Qwen4 overlay-dependent skips. The Qwen4 overlay suite passed 225 tests. Both suites reported two warnings from the PyTorch SDPA reference for experimental AMD attention backends. Model loading retained M10's CK warning and reference convolution fallback. GPU tests cover differing positions, invalid pages, noncontiguous KV, overlapping and disjoint routes, comparisons against PyTorch and captured operator parity. Scheduler tests cover early EOS, the scalar fallback, deadlines during a pair and in the queue, cancellation, slot and page credits, and an injected partial write. Both changed rows are retired on failure and a waiting request can progress. The EOS and fault cases use controlled fixtures. The real model trials fix output lengths and ignore EOS.

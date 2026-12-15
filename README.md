@@ -2,7 +2,7 @@
 
 V0.0.5 interleaves chat requests on a single device through separate local Prefill and Decode queues. The model is Qwen2.5-0.5B-Instruct at revision `7ae557604adf67be50417f59c2c2f167def9a775`. The default backend uses BF16 on ROCm. The explicit CPU mode uses FP32.
 
-[liteMaaS 实施路线图 M9–M25（中文）](docs/maas-roadmap.zh-CN.md) · [M9 验收](docs/verification.md#m9-qwen4-runtime) · [M10 分页 KV](docs/verification.md#m10-qwen4-paged-memory) · [下一步 M11](docs/maas-roadmap.zh-CN.md#m11) · [M12 并发引擎验收](docs/maas-roadmap.zh-CN.md#m12) · [统一验收](docs/maas-roadmap.zh-CN.md#统一验收)
+[liteMaaS 实施路线图 M9–M25（中文）](docs/maas-roadmap.zh-CN.md) · [M9 验收](docs/verification.md#m9-qwen4-runtime) · [M10 分页 KV](docs/verification.md#m10-qwen4-paged-memory) · [M11 连续批处理](docs/verification.md#m11-batched-decode) · [M12 并发引擎验收](docs/maas-roadmap.zh-CN.md#m12) · [统一验收](docs/maas-roadmap.zh-CN.md#统一验收)
 
 推理性能优化复盘与方法论（中文） · [Markdown](docs/inference-performance-retrospective.zh-CN.md) · [Interactive HTML](docs/inference-performance-retrospective.zh-CN.html)
 
@@ -282,6 +282,24 @@ The BF16 GPU runtime with indexed QSA now uses 16-token pages by default. Each r
 Use `token_budget` to size the aggregate pool for the intended mix. For example, set `context_tokens=32768, max_active=2, token_budget=36864` for one 4K and one 32K request. The optional `memory_budget_bytes` limits managed capacity after allowances for state, page tables and Graph workspaces. Reserve separate headroom for weights, transient allocations, transport buffers and the allocator. Monitor `stats()` for page capacity, high-water marks, tail waste, rejections and active leases. See [M10 measurements and reproduction](docs/verification.md#m10-qwen4-paged-memory).
 
 The [M9 reproduction guide and measurements](docs/verification.md#m9-qwen4-runtime) cover mixed-length requests, cancellation, the trusted local TCP and HIP IPC experiments, and shared Q4_K routed experts. The existing M8 Qwen2.5 service remains separate.
+
+### M11 batched Decode
+
+Use `advance_batch()` on the same owner thread to run one Prefill chunk, one scalar step or one joint Decode step. Consume all returned events before the next dispatch. An unfinished prompt chunk returns an empty tuple. Use `next_request` to tell when the runtime is idle. The scalar `advance()` API remains available for comparison.
+
+```python
+# Same loaded model and settings as benchmarks/m9_baseline.py.
+runtime = Qwen4Runtime(model, context_tokens=4096, max_active=2, max_waiting=4)
+for request_id, tenant, prompt_ids in arrivals:
+    runtime.submit(request_id, prompt_ids, 128, tenant=tenant)
+while runtime.next_request is not None:
+    for event in runtime.advance_batch():
+        print(event.request_id, event.attempt_id, event.token_index, event.token_id)
+```
+
+The validated joint path requires two active slots and two eligible sparse requests on the paged Qwen4-35B-A3B Q4_K_M configuration. With a 2,048-token index budget and compression ratio four, each prompt needs at least 2,051 tokens and the full generation must fit the Graph. Short or incompatible requests run on the scalar path. No speculative decoding or prefix sharing is enabled.
+
+New arrivals can be submitted between dispatches. By default a full runtime raises `CapacityError`. Set `max_waiting` to allow bounded FIFO queueing without reserving GPU pages for waiters. A request that cannot fit even on an idle runtime is rejected. The timeout includes queue time. A new occupant can enter after a finish or cancellation. `stats()["paired_steps"]` counts successful two-row steps. See [measurements and limitations](docs/verification.md#m11-batched-decode).
 
 ## Qwen4 Q4_K_M text reference
 
