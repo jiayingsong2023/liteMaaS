@@ -297,7 +297,7 @@ while runtime.next_request is not None:
         print(event.request_id, event.attempt_id, event.token_index, event.token_id)
 ```
 
-The validated joint path requires two active slots and two eligible sparse requests on the paged Qwen4-35B-A3B Q4_K_M configuration. With a 2,048-token index budget and compression ratio four, each prompt needs at least 2,051 tokens and the full generation must fit the Graph. Short or incompatible requests run on the scalar path. No speculative decoding or prefix sharing is enabled.
+The M11 joint path requires two active slots and two eligible sparse requests on the paged Qwen4-35B-A3B Q4_K_M configuration. With a 2,048-token index budget and compression ratio four, each prompt needs at least 2,051 tokens and the full generation must fit the Graph. Short or incompatible requests run on the scalar path. No speculative decoding or prefix sharing is enabled.
 
 New arrivals can be submitted between dispatches. By default a full runtime raises `CapacityError`. Set `max_waiting` to allow bounded FIFO queueing without reserving GPU pages for waiters. A request that cannot fit even on an idle runtime is rejected. The timeout includes queue time. A new occupant can enter after a finish or cancellation. `stats()["paired_steps"]` counts successful two-row steps. See [measurements and limitations](docs/verification.md#m11-batched-decode).
 
@@ -314,7 +314,17 @@ Keep driving `advance_batch()` as above. While Decode is ready, a Prefill turn r
 
 The [mixed 4K and 32K measurements](docs/verification.md#m12-prefill-slicing) show shorter worst-case gaps and a higher whole-stream P95. The long prompt reaches its first token later. The default `prefill_slice_layers=0` retains M11 scheduling for throughput and TTFT. Unpaged requests always run whole chunks.
 
-At four or eight slots the engine currently rotates scalar Decode steps. The [multi-stream benchmark](docs/verification.md#m12-multi-stream-decode) replays the ready queue, measures gaps during a delayed 32K arrival and tracks memory under continuous FIFO refill. The eight-slot run sustained similar aggregate throughput to four slots with longer per-stream waits.
+### M12 four- and eight-slot Decode
+
+The [scalar rotation baseline](docs/verification.md#m12-multi-stream-decode) remains the default at four and eight slots. To prioritize streams already generating tokens, enable a full round after each intermediate Prefill slice. To batch compatible requests on the resident sparse Q4_K_M configuration, also enable wide Decode and consume every event from `advance_batch()`.
+
+```python
+runtime = Qwen4Runtime(model, context_tokens=32768, token_budget=61440,
+                       max_active=8, max_waiting=8, prefill_slice_layers=4,
+                       slice_round=True, wide_decode=True)
+```
+
+With four slots the eligible widths are three and four. With eight they are seven and eight. Other groups run scalar steps. Graphs are retained by physical slot group. Track `wide_steps`, `wide_rows`, `wide_captures` and `retained_wide_graphs` in `stats()`. The [policy and endurance tests](docs/verification.md#m12-decode-rounds-and-wide-batches) measured shorter tail gaps at a cost to long-prompt TTFT. The flags are independent and opt-in.
 
 ## Qwen4 Q4_K_M text reference
 
