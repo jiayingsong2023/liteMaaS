@@ -2141,3 +2141,78 @@ Across the two sessions, 25,000 and 30,285 usable samples had maximum inter-samp
 Across eight audits 64 request comparisons passed bitwise. The 24 timed runs verified 24,192 IDs on 192 requests. All 32 drains returned every page and cleared active state. Peak assigned pages were 2,024 at both capacities, out of 2,819 and 3,847. Peak tail waste was 50 and 81 token positions. The largest median allocated peaks were 23.54 and 24.36 GiB. No 16-slot configuration was tested.
 
 The locked suite passed 416 tests with 19 overlay-dependent skips. With the Qwen4 overlay, the Qwen4, M9 baseline and M12 suites passed 268 tests. Both runs reported two AMD experimental SDPA warnings. The full model runs retained the CK warning and reference convolution fallback.
+
+## M12 adaptive Decode and chunk boundaries
+
+### What changes
+
+The same fixed-arrival workloads, independent controls, model, page budgets, four-layer slicing, telemetry and greedy policies from the previous section are used. Each slot count has its own process. All three arms keep `slice_round=True` and `stable_slots=True`. The original engine defaults are unchanged.
+
+| Arm | Eligible Decode group | When more Prefill is queued after a whole chunk |
+|---|---|---|
+| Wide | All slots or all but one | Up to two scalar rows |
+| Adaptive | Longest compatible FIFO prefix of at least two, up to configured capacity | Up to two scalar rows |
+| Boundary | Same as Adaptive | Each ready attempt gets one turn |
+
+Adaptive execution stops at an incompatible row, an expired deadline or a request already served in the current round. It never skips a head. Successful events return in FIFO order and only selected attempts leave the pending set. A failed group retires the selected rows and invalidates their dependent captures. The suffix remains queued. At a chunk boundary the snapshot is taken after delivering any newly ready first token. The benchmark checks the dispatch history between each pair of consecutive outputs.
+
+Graph replay retains the sorted physical-slot key, cache identity and recurrent address checks. An LRU limit of 24 joint groups bounds the 247 possible subsets of sizes 2–8 on eight slots. Each group owns 20 segments in this model. The cap applies to groups, not allocator bytes. When the runtime becomes idle, stable assignment makes the next admissions start at slot zero. This affects neither page order nor live state. Continuous replacement without a drain can still generate unseen combinations. The implementation adds no new numerical kernel.
+
+### Reproduction
+
+After creating the controls and calibration in the preceding section, keep that directory as `base`. Each arm is audited before timing. The three timed repetitions rotate Boundary/Wide/Adaptive, Wide/Adaptive/Boundary and Adaptive/Boundary/Wide. Each arm occupies each position once per scenario. Model load and audits are excluded. First use of an unseen group during timing is included. Throughput includes Prefill and scheduled arrival delays. Values below use medians of the three trials.
+
+```bash
+base=benchmarks/results/2026-12-15/m12/arrival
+controls=benchmarks/results/2026-12-15/m12/multi/controls.json
+export PYTHONPATH="$QWEN4_OVERLAY"
+out=$(mktemp -d)
+for n in 8 4; do
+  uv run --locked --offline python benchmarks/m12_meter.py --output "$out/slots-$n.csv" -- \
+    benchmarks/run_m12_arrivals.py --adaptive --slots "$n" --pairs 3 \
+    --model "$MODEL" --config "$CONFIG" --controls "$controls" --extra "$base/extra.json" \
+    --output "$out/slots-$n.json"
+done
+uv run --locked --offline python benchmarks/report_m12_arrivals.py --controls "$controls" \
+  --arrival-dir "$base" "$out/slots-8.json" "$out/slots-4.json"
+env -u PYTHONPATH uv run --locked --offline pytest -q -rs
+uv run --locked --offline pytest -q -rs tests/test_qwen4*.py tests/test_m9_baseline.py tests/test_m12*.py
+```
+
+### Measured results
+
+The [four-slot report](../benchmarks/results/2026-12-15/m12/adaptive/slots-4.report.json), [eight-slot report](../benchmarks/results/2026-12-15/m12/adaptive/slots-8.report.json) and [raw traces and APU samples](../benchmarks/results/2026-12-15/m12/adaptive/) use the controls from the fixed-arrival comparison. Compare against Wide **in the same process**. The earlier Wide experiment used different slot allocation and had cold captures in timed runs.
+
+**Ten-request burst.** Both capacities replayed the same arrivals and produced 1,248 IDs, including ten first tokens. Joint coverage counts Decode rows only. Time in scalar and joint dispatches includes host work. The APU bandwidth column includes background traffic.
+
+| Slots and arm | Total tok/s | Joint rows / 1,238 | Scalar / joint seconds | Interval P99 (ms) | GFX busy (%) | DRAM GB/s |
+|---|---:|---:|---:|---:|---:|---:|
+| 4 Wide | 20.88 | 888 | 11.22 / 18.74 | 384.64 | 96.79 | 84.02 |
+| 4 Adaptive | 21.27 | 1,065 | 5.90 / 22.94 | 378.62 | 96.76 | 81.05 |
+| 4 Boundary | 21.38 | 1,103 | 4.74 / 23.77 | 362.32 | 96.69 | 80.76 |
+| 8 Wide | 20.32 | 590 | 20.37 / 11.15 | 527.68 | 96.89 | 86.48 |
+| 8 Adaptive | 21.94 | 1,056 | 6.23 / 20.77 | 456.86 | 96.78 | 77.27 |
+| 8 Boundary | 22.05 | 1,083 | 5.42 / 21.23 | 432.58 | 96.73 | 76.46 |
+
+At eight slots, Adaptive supplied most of the throughput gain. Boundary increased coverage from Wide's 47.7% to 87.5%, raised throughput 8.5% and reduced interval P99 by 18.0%. Estimated whole-APU traffic per output fell from 4.25 to 3.47 GB. Prefill still occupied about 30 of 57 seconds. At four slots the throughput gain was 2.4%. Boundary's worst interval fell from 593 to 402 ms at four slots and from 710 to 469 ms at eight.
+
+**Delayed 32K arrival.** The three or seven short streams were all generating at their respective 9 or 26 second trigger. The last column counts all adjacent output intervals crossing more than one Prefill dispatch per trial, reported as a median.
+
+| Slots and arm | Total tok/s | Long TTFT (s) | Last short completion (s) | Competing short P99 (ms) | Multiple Prefill turns |
+|---|---:|---:|---:|---:|---:|
+| 4 Wide | 9.35 | 42.02 | 41.84 | 622.69 | 9 |
+| 4 Adaptive | 9.32 | 42.00 | 41.37 | 624.75 | 9 |
+| 4 Boundary | 9.38 | 41.68 | 40.34 | 357.59 | 0 |
+| 8 Wide | 13.24 | 47.42 | 62.60 | 685.52 | 40 |
+| 8 Adaptive | 13.90 | 43.77 | 55.70 | 689.74 | 31 |
+| 8 Boundary | 13.96 | 43.44 | 54.71 | 431.33 | 0 |
+
+Adaptive alone left the long-prompt competition P99 slightly higher at both capacities. Extending the round to whole chunks eliminated every observed double Prefill wait in both workloads across all 12 timed Boundary runs. Short-stream competition P99 fell 42.6% at four slots and 37.1% at eight relative to Wide. The eight-slot document reached T1 3.98 s sooner. Four-slot TTFT varied, with Boundary 0.83 s slower than Wide on the third trial. The small four-slot median TTFT difference is inconclusive. Each timed Boundary competition window had a short-stream Jain index of 1.0. These fixed traces do not establish a latency bound for arbitrary arrivals.
+
+### Graph accounting and correctness
+
+The first Adaptive burst audit captured eight groups at four slots and 15 at eight. The 8-slot first audit had a 1.77 s P99 including audit overhead and initial captures. Later arms shared the warm cache. Across all audits the runtime retained 9 and 22 groups respectively. None of the 36 timed runs added or evicted a group. Offline replay of each ordered slot tuple reproduced every capture and eviction. Replaying the recorded execution order with the previous last-released-first allocation **simulates** one timed miss at four slots and 118 at eight. This counterfactual keeps dispatches fixed and cannot predict actual timing with those misses. No cold-start latency improvement is claimed.
+
+Each capacity had identical allocated and reserved byte counts across its 18 timed drains. Four slots held 24,569,653,760 allocated and 30,532,435,968 reserved bytes. Eight held 25,509,931,520 and 35,137,781,760 bytes. The eight-slot reserved footprint reached 32.73 GiB with the additional groups. This is a shared warmed footprint across arms. The prior hour-long fault test used a different scheduling policy. New CPU tests cover failed prefixes, deadlines, suffix survival, eviction and invalidation. A long run with continuously changing group membership remains open.
+
+All 96 audited requests passed the independent bit comparison. All eligible widths from two through eight were exercised. The 288 timed requests matched all 36,288 expected IDs. All 48 drains passed page, reservation, slot, handle and queue checks. The locked suite passed 431 tests with 21 overlay-dependent skips. The overlay suite passed 285 tests, with two AMD experimental SDPA warnings in each suite. Model runs retained the existing CK warning and reference convolution fallback.

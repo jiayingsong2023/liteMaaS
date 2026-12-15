@@ -328,6 +328,21 @@ With four slots the eligible widths are three and four. With eight they are seve
 
 The [fixed-arrival benchmark and APU telemetry](docs/verification.md#m12-fixed-arrivals-and-apu-telemetry) measure the same ten-request burst at both capacities and a delayed 32K document. The four-slot configuration batched a larger fraction of Decode rows on the burst. The telemetry collector requires the tested Linux GPU metrics v3.0 layout and a calibrated idle baseline.
 
+### M12 adaptive Decode
+
+For mixed workloads on the resident paged Qwen4 configuration, the following opt-in settings enable two through eight compatible rows at eight slots, or two through four at four slots. As above, process every event returned by `advance_batch()`.
+
+```python
+runtime = Qwen4Runtime(model, context_tokens=32768, token_budget=61440,
+                       max_active=8, max_waiting=8, prefill_slice_layers=4,
+                       slice_round=True, chunk_round=True,
+                       adaptive_decode=True, stable_slots=True)
+```
+
+`adaptive_decode` enables wide execution and advances the compatible FIFO prefix. An incompatible or expired head takes a scalar turn. With slicing and `slice_round` enabled, `chunk_round` extends the ready round to whole chunk boundaries when more Prefill is waiting. `stable_slots` restores the free-slot order after a drain to improve reuse across similar bursts. It leaves active slots and the physical page order untouched.
+
+The runtime retains at most 24 joint Graph groups. Check `joint_groups`, `joint_evictions` and `wide_captures` in `stats()`. Two-row steps in a four- or eight-slot runtime count toward `wide_rows`. The original two-slot path keeps its paired counters. New groups can be expensive on first use. See the [three-way comparison, cold costs and memory limits](docs/verification.md#m12-adaptive-decode-and-chunk-boundaries).
+
 ## Qwen4 Q4_K_M text reference
 
 The experimental single-process runner accepts the `ggml-org/Qwen4-35B-A3B-GGUF` Q4_K_M split set and raw text token IDs. It uses its own GGUF reader and Torch dequantization with the Transformers Qwen4 forward. It memory-maps PLE and reads the requested rows. Routed experts are decoded on demand and held in a bounded device cache. Non-expert tensors are dequantized during loading. The runner supports text-only greedy generation up to 4,096 tokens.
