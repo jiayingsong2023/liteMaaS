@@ -343,6 +343,8 @@ runtime = Qwen4Runtime(model, context_tokens=32768, token_budget=61440,
 
 The runtime retains at most 24 joint Graph groups. Check `joint_groups`, `joint_evictions` and `wide_captures` in `stats()`. Two-row steps in a four- or eight-slot runtime count toward `wide_rows`. The original two-slot path keeps its paired counters. New groups can be expensive on first use. See the [three-way comparison, cold costs and memory limits](docs/verification.md#m12-adaptive-decode-and-chunk-boundaries).
 
+For workloads with frequent slot replacement, add `reuse_graph_warmup=True` to the example above. After a successful joint step, the executor can skip two eager warmup passes per segment when capturing another group of the same width on its dedicated stream. New groups still capture their own addresses. Failed bindings clear the warmup history. The option defaults to off. See `joint_warmup_reuses` in `stats()` and the [continuous refill benchmark](docs/verification.md#m12-continuous-adaptive-decode).
+
 ## Qwen4 Q4_K_M text reference
 
 The experimental single-process runner accepts the `ggml-org/Qwen4-35B-A3B-GGUF` Q4_K_M split set and raw text token IDs. It uses its own GGUF reader and Torch dequantization with the Transformers Qwen4 forward. It memory-maps PLE and reads the requested rows. Routed experts are decoded on demand and held in a bounded device cache. Non-expert tensors are dequantized during loading. The runner supports text-only greedy generation up to 4,096 tokens.

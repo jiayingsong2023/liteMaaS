@@ -158,7 +158,9 @@ PYTHONPATH="$QWEN4_OVERLAY" uv run --locked --offline pytest -q -rs \
 
 **本轮优化**　[三组交替实测](verification.md#m12-adaptive-decode-and-chunk-boundaries)按队首连续兼容请求选择 2 至 8 行。四层切片配合完整轮转，分块结束后也让所有就绪请求各前进一步。与同轮固定批宽对照相比，8 路混合突发的联合覆盖率从 47.7% 提至 87.5%，吞吐从 20.32 提至 22.05 tok/s。4 路吞吐从 20.88 提至 21.38 tok/s。32K 竞争期间，短请求 P99 在 4 路从 623 降至 358 ms，8 路从 686 降至 431 ms。8 路长请求 TTFT 缩短 3.98 秒，4 路长请求 TTFT 未观察到稳定改善。
 
-**运行范围**　使用 `prefill_slice_layers=4, slice_round=True, chunk_round=True, adaptive_decode=True, stable_slots=True` 显式启用。每次排空后恢复固定槽位顺序，按物理槽位组合最多保留 24 组 Graph。8 路预热后保留 22 组，分配器保留量约 32.73 GiB。36 次正式运行均无新增捕获，首次捕获仍有代价。下一步在持续补位、不中途排空的场景下验证冷组合、淘汰和故障恢复。
+**运行范围**　使用 `prefill_slice_layers=4, slice_round=True, chunk_round=True, adaptive_decode=True, stable_slots=True` 显式启用。每次排空后恢复固定槽位顺序，按物理槽位组合最多保留 24 组 Graph。固定到达实验中，8 路预热后保留 22 组，分配器保留量约 32.73 GiB，36 次正式运行均无新增捕获。
+
+**持续换槽**　可另加 `reuse_graph_warmup=True`，在同一执行器和捕获流上按批宽复用预热。物理槽位组合变化时仍按新地址捕获，执行异常时清除预热记录。[三对冷启动实测](../benchmarks/results/2026-12-15/m12/continuous/comparison.json)每轮覆盖 62 种组合、43 次淘汰。8 路端到端吞吐从 20.13 提至 21.16 tok/s，输出间隔 P95 从 594 降至 443 ms，P99 从 914 降至 788 ms。最长间隔仍约 2 秒，六轮中有五轮的最长间隔主要耗在一次 Prefill 调度。下一步拆测这次等待，并验证最后一个 Prefill 结束后，Decode 释放槽位触发补位时的轮转边界。
 
 - [ ] M12.1 固定请求内容、到达时间和租户分布。按[统一验收](#统一验收)覆盖等长、异长、突发到达和相同长前缀，按容量逐级测试并发 1、2、4、8。16 路容量验证暂缓。超额拒绝单列。
   - [x] 固定 4、8 路插入长请求与四组连续补位，用[独立单请求对照](../benchmarks/results/2026-12-15/m12/multi/controls.json)核对输出。归档[4 路报告](../benchmarks/results/2026-12-15/m12/multi/report-4.json)与[8 路报告](../benchmarks/results/2026-12-15/m12/multi/report-8.json)。
@@ -170,7 +172,9 @@ PYTHONPATH="$QWEN4_OVERLAY" uv run --locked --offline pytest -q -rs \
   - [x] 归档 [4 路](../benchmarks/results/2026-12-15/m12/adaptive/slots-4.report.json)和 [8 路](../benchmarks/results/2026-12-15/m12/adaptive/slots-8.report.json)固定批宽、自适应批宽、分块交界轮转三组实测与 Graph 缓存回放。
   - [x] 双槽位 4K 与 32K 混合请求的 [Prefill 层预算 A/B](../benchmarks/results/2026-12-15/m12/ab-32768.json)和[部分层中断与槽位复用](../benchmarks/results/2026-12-15/m12/interruptions.json)。
   - [x] 对比[片间调度](../benchmarks/results/2026-12-15/m12/policy/round-4.report.json)与联合执行，保留[按批宽缓存导致重复捕获的结果](../benchmarks/results/2026-12-15/m12/policy/refill-4.report.json)。
-- [x] M12.4 以 8 个活跃槽位和 8 个等待位置完成分轮持续压测及随机取消、超载、超时和执行异常注入。归档[复现命令和范围](verification.md#m12-decode-rounds-and-wide-batches)及[原始轨迹](../benchmarks/results/2026-12-15/m12/policy/endurance-8.json)。尚未覆盖整小时无间断满载、设备重置或 16 路。
+- [x] M12.4 以 8 个活跃槽位和 8 个等待位置完成[分轮持续压测](verification.md#m12-decode-rounds-and-wide-batches)和[整小时连续满载验收](verification.md#m12-continuous-adaptive-decode)。设备重置未覆盖，16 路活跃并发暂缓。
+  - [x] [故障审计](../benchmarks/results/2026-12-15/m12/continuous/fault-audit.report.json)在联合执行后、发布输出前注入异常。保留队尾请求，补入六个等待请求，40 个正常完成的请求全部逐位一致。
+  - [x] [单进程连续补位](../benchmarks/results/2026-12-15/m12/continuous/hour.report.json)维持满载 3,600.09 秒，触发部分批异常、取消、超时各 31 次。732 个请求中 495 个正常完成，其余均按注入退出。全程 73,373 个输出 ID 一致，满载吞吐 19.96 tok/s。四个时段同等 Graph 占用下显存未见持续增长，排空后归还 3,847 页。
 
 **通过条件**　关闭 LiteCache 时无需缓存服务即可独立执行。各准入档位逐请求对照通过，无状态串扰、饥饿或持续内存增长。排空后请求占用归零。归档可复跑的无复用基线，供 M13 在同样条件下对照。
 
@@ -343,3 +347,4 @@ M9–M12 以独立请求为对照，共享前缀只作为输入特征，实际�
 | M12 · 片间轮转与联合 Decode | 2026-12-15 · `1c2c393` | [复现与限制](verification.md#m12-decode-rounds-and-wide-batches) · [原始轨迹及统计](../benchmarks/results/2026-12-15/m12/policy/) | 8 路累计 3,633 秒，故障注入 27 轮，所有未中断请求完成，47 次排空均回收 | 8 路竞争期短请求间隔 P99 降低 62%，长请求 TTFT 增加 9.64 秒。连续补位总吞吐提高 10.2% | 新策略可选。继续测量固定到达、16 路容量、带宽和 4 路尾延迟 |
 | M12 · 固定到达与硬件采样 | 2026-12-15 · `035b0aa` | [复现与测量口径](verification.md#m12-fixed-arrivals-and-apu-telemetry) · [校准、采样与请求轨迹](../benchmarks/results/2026-12-15/m12/arrival/) | 64 个并发请求逐位通过，192 个计时请求共 24,192 个 ID 一致，32 次排空均完整回收 | 同一突发负载 4、8 路联合吞吐分别为 20.92、19.83 tok/s。8 路联合执行比例为 47.7%，P99 为 578 ms | 暂缓 16 路，优先研究小批量执行与分块交界调度 |
 | M12 · 自适应 Decode 与分块交界 | 2026-12-15 · `80c4b03` | [复现与限制](verification.md#m12-adaptive-decode-and-chunk-boundaries) · [硬件采样及请求轨迹](../benchmarks/results/2026-12-15/m12/adaptive/) | 96 个请求逐位通过，288 个计时请求共 36,288 个 ID 一致，48 次排空完整回收 | 8 路混合突发吞吐提高 8.5%，长请求竞争期间短请求 P99 降低 37.1% | 新策略显式启用。继续验证持续换槽与 Graph 淘汰 |
+| M12 · 持续换槽与故障恢复 | 2026-12-16 · `61dcf8c` | [复现与边界](verification.md#m12-continuous-adaptive-decode) · [轨迹及统计](../benchmarks/results/2026-12-15/m12/continuous/) | 136 个完整请求逐位通过。连续满载一小时，93 次故障注入，所有未中断请求完成 | 三对实测吞吐提高 5.1%，间隔 P95 降低 25.5%，P99 降低 13.7% | 按批宽复用预热可选。继续定位约 2 秒的 Prefill 等待及补位边界 |

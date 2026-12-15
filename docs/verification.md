@@ -2216,3 +2216,88 @@ The first Adaptive burst audit captured eight groups at four slots and 15 at eig
 Each capacity had identical allocated and reserved byte counts across its 18 timed drains. Four slots held 24,569,653,760 allocated and 30,532,435,968 reserved bytes. Eight held 25,509,931,520 and 35,137,781,760 bytes. The eight-slot reserved footprint reached 32.73 GiB with the additional groups. This is a shared warmed footprint across arms. The prior hour-long fault test used a different scheduling policy. New CPU tests cover failed prefixes, deadlines, suffix survival, eviction and invalidation. A long run with continuously changing group membership remains open.
 
 All 96 audited requests passed the independent bit comparison. All eligible widths from two through eight were exercised. The 288 timed requests matched all 36,288 expected IDs. All 48 drains passed page, reservation, slot, handle and queue checks. The locked suite passed 431 tests with 21 overlay-dependent skips. The overlay suite passed 285 tests, with two AMD experimental SDPA warnings in each suite. Model runs retained the existing CK warning and reference convolution fallback.
+
+## M12 continuous adaptive Decode
+
+### Reproduction and measurement
+
+Use the [Qwen4 controls and overlay](#m12-fixed-arrivals-and-apu-telemetry) from the Radeon 8060S runs. Each invocation loads Qwen4-35B-A3B Q4_K_M in a fresh process. All arms use the Boundary policy above, eight active slots, eight waiting positions, a 61,440-token budget and no prefix reuse. The context limit is 32,768. The closed-loop trace repeats 46 requests from four tenants with 1,024–4,096 prompt IDs and 64–192 outputs. It includes shared-prefix forks and short scalar streams. The earlier delayed 32K experiment measures a different workload.
+
+```bash
+set -e
+export PYTHONPATH="$QWEN4_OVERLAY"
+base=benchmarks/results/2026-12-15/m12
+controls="$base/multi/controls.json"
+extra="$base/arrival/extra.json"
+out=$(mktemp -d)
+run_continuous() {
+  local name=$1
+  shift
+  uv run --locked --offline python -u benchmarks/run_m12_continuous.py \
+    --model "$MODEL" --config "$CONFIG" --controls "$controls" --extra "$extra" \
+    --output "$out/$name.json" "$@"
+}
+run_continuous lru-audit --audit
+run_continuous reuse-audit --audit --reuse-graph-warmup
+run_continuous fault-audit --audit --faults --reuse-graph-warmup
+for trial in lru-1 reuse-1 reuse-2 lru-2 lru-3 reuse-3; do
+  case "$trial" in
+    reuse-*) run_continuous "$trial" --reuse-graph-warmup ;;
+    *) run_continuous "$trial" ;;
+  esac
+done
+run_continuous hour --seconds 3600 --faults --reuse-graph-warmup
+env -u PYTHONPATH uv run --locked --offline python benchmarks/report_m12_continuous.py \
+  --controls "$controls" --extra "$extra" --compare "$out" \
+  "$out"/{lru,reuse,fault}-audit.json "$out"/{lru,reuse}-{1,2,3}.json "$out/hour.json"
+```
+
+The timer starts before the initial submissions, after model loading. Each retirement triggers immediate replacement until the final submission for a 48-request run or the first dispatch boundary at or after the requested duration. Then the engine drains. End-to-end throughput includes Prefill, cold captures, queue maintenance and the drain. Saturated throughput stops at the cutoff. Both count emitted IDs, including first tokens and any prefixes delivered before an interruption. TTFT includes waiting and uses completed requests only. Inter-token intervals use adjacent emissions of each request. An interval includes a capture if any joint capture occurs after its previous event and through its current event. Cold seconds sum the entire successful joint dispatches with a capture, including execution and host synchronization.
+
+The reporter replays admission, physical slot ownership, Decode FIFO order, LRU eviction, fault invalidation and output digests against both control files. It matches both clean audits and all six timed runs on arrivals, terminal reasons, outputs and every dispatch field except timestamps. Each raw record contains start and end in ns, operation, ordered request numbers, physical slots, emitted count, new captures, evictions, retained groups and active count before dispatch. Memory samples follow retirements and any immediate replacements.
+
+### Correctness and recovery
+
+The [baseline](../benchmarks/results/2026-12-15/m12/continuous/lru-audit.report.json) and [warmup reuse](../benchmarks/results/2026-12-15/m12/continuous/reuse-audit.report.json) audits each verified 48 completions including 5,202 joint Decode rows. For completed requests the audit checks first logits, logical Prefill state, ordered QSA selections, subsequent logits and output IDs against independent nonpaged controls. Each trace exercised 62 physical combinations across widths 2–8. The 24-group LRU recorded 67 captures, 43 evictions, five recaptures after eviction and 60 subsequent hits on recaptured groups. The candidate skipped repeated warmup for 60 captures. It retains per-group capture, state snapshots, rollback and replay.
+
+The initial fault pilot failed its coverage gate and is excluded. The revised collector requires a surviving FIFO suffix only for the injected joint exception. Cancellation and deadline expiry target a live Decode head independently. The [fault audit](../benchmarks/results/2026-12-15/m12/continuous/fault-audit.json) raised after executing six selected rows and before publishing events. It invalidated nine dependent groups. Request 8 stayed queued and requests 10–15 replaced the failed rows. One later cancellation and one timeout left 40 completed requests, all bit-exact. All 5,476 emitted IDs matched, including interrupted prefixes. Interrupted requests have no full-state audit. These faults exercise application-level recovery and exclude GPU resets.
+
+### Three cold-start pairs
+
+All 288 timed requests matched all 35,328 expected IDs. Each run completed 32 requests under sustained admission and drained 16. The [paired summary](../benchmarks/results/2026-12-15/m12/continuous/comparison.json) reports the median of each metric over three fresh processes per arm, with percentage changes relative to the LRU median. The LRU policy and limit were identical. Only the warmup policy changed.
+
+| Metric | Original warmup | Reuse by width | Change |
+|---|---:|---:|---:|
+| End-to-end tok/s | 20.13 | 21.16 | +5.1% |
+| Saturated tok/s | 18.35 | 19.25 | +4.9% |
+| Dispatches with new captures, total s | 31.90 | 17.39 | −45.5% |
+| Warm joint dispatch P50, ms | 108.91 | 108.73 | −0.2% |
+| Output interval P95, ms | 594.43 | 442.73 | −25.5% |
+| Output interval P99, ms | 913.78 | 788.19 | −13.7% |
+| Interval P99 with a capture, ms | 1,727.34 | 1,497.07 | −13.3% |
+| Interval P99 without a capture, ms | 619.30 | 619.65 | +0.1% |
+| Longest interval, ms | 2,010.12 | 2,039.83 | +1.5% |
+| TTFT P95, s | 97.93 | 95.10 | −2.9% |
+
+Each trial improved throughput, P95 and P99 relative to its pair. TTFT P95 and the maximum interval moved in both directions. Peak allocator reservations were within 2 MiB across arms. Each run had 373 intervals containing a capture. Five of six worst intervals contained a 1.95–2.01 s Prefill dispatch and no new joint capture. The recorded wall time cannot isolate the source of that Prefill cost. Warmup reuse remains opt-in.
+
+FIFO replay found at most seven intervening Decode rows. Two of 5,840 intervals per clean run crossed two Prefill turns. In records 1052–1054 the last queued Prefill finished, a partial Decode group released a slot and the replacement started Prefill while the suffix was still ready. The round snapshot currently requires another queued Prefill at the previous boundary. This case warrants a separate scheduling comparison.
+
+### One hour without a drain
+
+The [raw trace](../benchmarks/results/2026-12-15/m12/continuous/hour.json) and [report](../benchmarks/results/2026-12-15/m12/continuous/hour.report.json) use the run start date. The test ended on 2026-12-16 local time. One process maintained 8 active and 8 waiting requests for 3,600.09 s, then drained the final 16 in 55.32 s. During saturation it emitted 71,875 IDs at 19.96 tok/s with interval P95/P99 of 411/606 ms. The full run emitted 73,373 IDs at 20.07 tok/s. Every emitted ID matched the independent control prefix. The timed run did not hash intermediate states. Including queueing, completed requests had TTFT P95 of 74.82 s. The forced interruptions change the mix and work per request, so compare performance using the clean pairs above.
+
+Of 732 admitted requests, 495 completed, 31 were cancelled, 31 expired and 175 were in the 31 injected failing prefixes. All 94 overflow probes were rejected. Of 39 suffix requests, 28 completed and 11 were later cancelled. Of 175 immediate replacements, 155 completed, 11 were later cancelled and nine expired. No unplanned retirement occurred. At most seven Decode rows intervened between emissions. Four intervals crossed two Prefill turns. The longest interval of 2.02 s included 1.95 s in Prefill.
+
+The workload used 227 distinct slot combinations. The engine captured 895 groups, reused warmup 676 times, evicted 196 groups and invalidated 675 on failure, leaving 24. After 144 recaptures of evicted groups, replay found 2,207 subsequent hits. The table compares retirement samples with eight active, eight waiting and exactly 24 retained groups. Each memory column is a median in GiB. Device usage includes other processes.
+
+| Minutes | Samples | Allocated | Reserved | Device used | Process RSS |
+|---|---:|---:|---:|---:|---:|
+| 0–15 | 34 | 23.781 | 32.07 | 36.99 | 21.13 |
+| 15–30 | 27 | 23.775 | 31.91 | 36.23 | 20.67 |
+| 30–45 | 21 | 23.785 | 32.08 | 36.59 | 20.56 |
+| 45–60 | 26 | 23.783 | 31.80 | 36.34 | 20.35 |
+
+There was no sustained increase across these windows. Peak PyTorch allocations and reservations reached 24.20 and 32.97 GiB. After drain the allocator retained 31.78 GiB with the model, arena and Graphs still resident. All ten runs returned all 3,847 pages and cleared request slots, handles, reservations, waiting queues and page tables. Peak live KV use in the hour was 1,483 pages. This evidence is limited to one GPU, the tested request distribution and application-level faults. Sixteen active slots remain deferred.
+
+The locked suite passed 438 tests with 22 overlay-dependent skips. With the Qwen4 overlay, the Qwen4, M9 baseline and M12 suites passed 293 tests. Each suite reported two experimental AMD SDPA warnings. The model runs retained the existing CK warning and reference convolution fallback.
