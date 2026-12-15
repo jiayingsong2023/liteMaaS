@@ -326,6 +326,8 @@ runtime = Qwen4Runtime(model, context_tokens=32768, token_budget=61440,
 
 With four slots the eligible widths are three and four. With eight they are seven and eight. Other groups run scalar steps. Graphs are retained by physical slot group. Track `wide_steps`, `wide_rows`, `wide_captures` and `retained_wide_graphs` in `stats()`. The [policy and endurance tests](docs/verification.md#m12-decode-rounds-and-wide-batches) measured shorter tail gaps at a cost to long-prompt TTFT. The flags are independent and opt-in.
 
+The [fixed-arrival benchmark and APU telemetry](docs/verification.md#m12-fixed-arrivals-and-apu-telemetry) measure the same ten-request burst at both capacities and a delayed 32K document. The four-slot configuration batched a larger fraction of Decode rows on the burst. The telemetry collector requires the tested Linux GPU metrics v3.0 layout and a calibrated idle baseline.
+
 ## Qwen4 Q4_K_M text reference
 
 The experimental single-process runner accepts the `ggml-org/Qwen4-35B-A3B-GGUF` Q4_K_M split set and raw text token IDs. It uses its own GGUF reader and Torch dequantization with the Transformers Qwen4 forward. It memory-maps PLE and reads the requested rows. Routed experts are decoded on demand and held in a bounded device cache. Non-expert tensors are dequantized during loading. The runner supports text-only greedy generation up to 4,096 tokens.

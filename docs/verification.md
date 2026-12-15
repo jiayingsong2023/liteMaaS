@@ -2046,3 +2046,98 @@ Seed 1215 shuffled cancellation, forced deadline expiry and an application excep
 After each timed run the allocator held 25,233,123,840 allocated bytes and 30,633,099,264 reserved bytes. Recovery initially raised the allocation at equal Graph count. The first two post-exception drains at 220 segments held 25,398,929,920 and 25,442,970,112 allocated bytes. The final seven at 220 segments all held 25,478,621,696 allocated and 28,535,947,264 reserved bytes. From cycle eight onward, drains with equal segment counts had identical allocated and reserved bytes. Up to eight of nine possible wide groups were retained. Peak allocated and reserved memory across the session reached 24.162 and 28.531 GiB. This observation is limited to the recorded inputs, occupancy and recovery patterns.
 
 The locked suite passed 409 tests and skipped 19 cases requiring the Qwen4 overlay. The overlay suite passed 261 tests. Both emitted two AMD experimental SDPA warnings. Model runs retained the CK warning and reference convolution fallback. The offline tests replay all [four policy archives](../benchmarks/results/2026-12-15/m12/policy/) and reject missing audit rows, incomplete trials and leaked reservations. Fixed wall-clock arrivals, 16 slots, hardware utilization and bandwidth remain open.
+
+## M12 fixed arrivals and APU telemetry
+
+### Replay protocol
+
+This comparison changes only `wide_decode` within each slot count. Round and Wide both use four-layer Prefill slices, `slice_round=True`, 2,048-token chunks, a waiting capacity of eight, greedy generation ignoring EOS, and no speculation or cross-request prefix reuse. Each slot count runs in a fresh process with one resident Radeon 8060S model. First audit each arm against independent nonpaged controls. Then run Round/Wide, Wide/Round, Round/Wide. Audit overhead changes wall-clock scheduling and is excluded from timed results. Every timed request checks ID order, length and termination. The report verifies per-request output digests, replays FIFO order and checks every drain.
+
+- **Late document.** Start three or seven distinct 2,113-token requests at zero. Offer the 32,253-token document at 9 s with four slots and 26 s with eight. Generate 128 IDs each. Each arrival offset is fixed across its A/B pair. The two slot counts carry different loads here.
+- **Burst.** Use the same ten requests and four tenants for both capacities. Four arrive at zero and four at 1.5 s. They share the first 2,048 synthetic IDs and have independent suffixes, totalling 2,113–3,583 input tokens. A 1,024-token request and a 4,096-token request arrive together at 12 s. Outputs range from 64 to 192 IDs, totalling 1,248. Every request executes its full prompt. These synthetic traces measure system behavior and numerical consistency.
+
+The owner submits all due requests in order between dispatches and sleeps only if idle. Arrival times are relative to each trial's monotonic start. Queue time includes the delay from scheduled arrival to actual submission plus waiting for first dispatch. TTFT and completion likewise start at scheduled arrival. The trace records all three timestamps. A long GPU dispatch can delay submission. This protocol measures in-process latency without network transport. Percentiles use nearest ranks, then medians across trials. In these small request groups TTFT P95 and P99 both select the slowest request. Inter-token percentiles pool the actual adjacent output intervals within a trial.
+
+### How bandwidth was measured
+
+An independent parent reads the GPU's [Linux 7.0 gpu_metrics v3.0 fields](https://github.com/torvalds/linux/blob/v7.0/drivers/gpu/drm/amd/include/kgd_pp_interface.h#L1623-L1705) with a 40 ms sleep between reads. The collector records the read duration, completion time on the same monotonic clock as the runner, filtered GFX activity, DRAM read and write rates, and filter time constant. All rates use decimal GB/s. These counters include other work on the APU, including the CPU and display. GFX activity measures busy time and cannot establish compute occupancy. The firmware smooths over one second, so intervals of individual kernels and Prefill slices cannot be resolved. The report integrates linearly interpolated samples over complete runs and longer windows. The Decode tail begins three seconds after the last Prefill dispatch and can include declining concurrency. The main measurements retain background traffic.
+
+On this machine the two unsigned 16-bit MB/s fields wrapped repeatedly during streaming transfers. The reader starts at an idle bookend, reconstructs each channel separately by the closest 65,536 MB/s branch and checks the final idle bookend. It rejects implausible values and ambiguous gaps, assuming a one-second exponential filter and a conservative 300 GB/s input bound for this device. The CSV keeps raw fields so that this assumption can be revisited. The reconstruction is specific to this machine and firmware.
+
+The [calibration](../benchmarks/results/2026-12-15/m12/arrival/calibration.report.json) uses 512 MiB FP32 arrays with synchronized groups of 25 operations. Compare known logical bytes per elapsed second against the filtered traffic after five seconds of each seven-second run, subtracting the preceding two-second idle mean. Reduction reads one array, negation reads one and writes one, addition reads two and writes one, and clearing writes one. These are empirical streaming rates for comparison, without a claim about peak theoretical bandwidth.
+
+| Operation | Logical GB/s | Reconstructed GB/s above idle | Difference |
+|---|---:|---:|---:|
+| Reduction | 225.59 | 227.76 | +0.97% |
+| Negation | 225.70 | 224.36 | −0.59% |
+| Addition | 225.10 | 223.31 | −0.79% |
+| Clear | 229.70 | 228.36 | −0.59% |
+
+### Reproduction
+
+Use the pinned model and overlay from the previous section. Run the following commands sequentially on an otherwise idle machine with one compatible APU. Use the archived base controls or regenerate them with `m12_controls.py`. Separate model processes produce the additional controls and each slot-count trace. Files in the output directory include the raw time series and the report for every experiment.
+
+```bash
+export PYTHONPATH="$QWEN4_OVERLAY"
+out=$(mktemp -d)
+controls=benchmarks/results/2026-12-15/m12/multi/controls.json
+uv run --locked --offline python benchmarks/m12_arrivals.py \
+  --model "$MODEL" --config "$CONFIG" --output "$out/extra.json"
+uv run --locked --offline python benchmarks/m12_meter.py --output "$out/calibration.csv" -- \
+  benchmarks/m12_meter.py --calibrate --output "$out/calibration.json"
+uv run --locked --offline python benchmarks/report_m12_meter.py "$out/calibration.json"
+for n in 4 8; do
+  uv run --locked --offline python benchmarks/m12_meter.py --output "$out/slots-$n.csv" -- \
+    benchmarks/run_m12_arrivals.py --slots "$n" --pairs 3 --model "$MODEL" --config "$CONFIG" \
+    --controls "$controls" --extra "$out/extra.json" --output "$out/slots-$n.json"
+done
+uv run --locked --offline python benchmarks/report_m12_arrivals.py --controls "$controls" \
+  "$out/slots-4.json" "$out/slots-8.json"
+```
+
+### Fixed-arrival results
+
+See the [four-slot report](../benchmarks/results/2026-12-15/m12/arrival/slots-4.report.json), [eight-slot report](../benchmarks/results/2026-12-15/m12/arrival/slots-8.report.json) and [raw records](../benchmarks/results/2026-12-15/m12/arrival/). Each table cell is the median of three timed runs. Components are aggregated independently. The archived base environment describes the original 128-output controls. The additional controls bind the exact token sequence and output limit in each recipe digest. Individual trial limits are stored in `limits`.
+
+**Identical burst.** The same 1,248 outputs include 1,238 Decode rows and ten first tokens. The dispatch durations measure host wall time in the single owner thread. They include GPU execution, synchronization, scheduling inside the dispatch and any new Graph captures.
+
+| Slots and policy | Total tok/s | Prefill / Decode (s) | Queue / TTFT P95 (s) | TPOT P50 (ms) | Interval P95 / P99 (ms) | Joint rows |
+|---|---:|---:|---:|---:|---:|---:|
+| 4 Round | 18.33 | 29.71 / 38.29 | 44.48 / 50.59 | 155.84 | 301.55 / 388.32 | 0 |
+| 4 Wide | 20.92 | 29.68 / 29.90 | 36.07 / 42.16 | 132.68 | 299.13 / 377.37 | 888 |
+| 8 Round | 18.28 | 29.83 / 38.35 | 39.80 / 47.82 | 248.64 | 422.27 / 479.55 | 0 |
+| 8 Wide | 19.83 | 30.65 / 32.21 | 34.34 / 42.43 | 206.14 | 421.35 / 578.16 | 590 |
+
+Round took almost the same time at both capacities. Wide increased throughput by 14.1% at four slots and 8.5% at eight. Joint steps took 21.05 and 19.69 ms per row respectively. Coverage fell from 71.7% to 47.7%. At eight slots, 571 of the 648 scalar rows ran with fewer than seven ready streams, 75 with sufficient width but a 1,024-token stream in the group, and two in other conditions. At four slots those counts were 123, 213 and 14. This is an observed classification, with insufficient width checked first. Eight slots spent 20.59 s on scalar steps versus 11.35 s for four. This explains the scaling loss on this trace despite the higher per-row efficiency of eight-slot joint dispatches. The maximum submission delay per run had a median of 661 ms at four slots and 721 ms at eight for Wide. The 1.5 s arrival falls inside a long initial Prefill dispatch.
+
+For eight-slot Wide, the first two burst trials each captured one new slot group. Their longest gaps included seven-row dispatches of 646 and 627 ms. With no new capture in trial three, the maximum gap fell from over a second to 709 ms. P99 still reached 535 ms, spanning two Prefill turns, four scalar steps and a joint step. The first two trials' actual P99 intervals spanned one Prefill turn and eight scalar steps each. In the reports, `gaps` lists each interval's contributing dispatch widths and milliseconds. Width zero denotes Prefill. Prewarming alone cannot address all of this tail latency.
+
+**Late document.** All short streams were ready at the planned arrival in every timed trial. Short P99 includes intervals intersecting the planned arrival through document T1. The short-stream Jain index uses the common interval ending at the earliest short completion or document T1. Its median exceeded 0.9999 in every arm.
+
+| Slots and policy | Total tok/s | Long TTFT (s) | Last short completes (s) | Short interval P95 / P99 (ms) |
+|---|---:|---:|---:|---:|
+| 4 Round | 8.66 | 46.21 | 47.29 | 395.26 / 605.90 |
+| 4 Wide | 9.10 | 43.34 | 42.73 | 396.24 / 637.63 |
+| 8 Round | 12.41 | 52.58 | 69.78 | 659.46 / 705.83 |
+| 8 Wide | 13.23 | 47.50 | 62.67 | 672.32 / 687.05 |
+
+Wide reduced long TTFT at both capacities. The four-slot short P99 rose 5.2%. Each of the 12 timed short P99 intervals spanned two Prefill dispatches, accounting for roughly 0.48–0.51 s per interval. Comparing different slot counts here also changes the number of short streams.
+
+### Utilization and bandwidth interpretation
+
+| Workload | Policy | GFX busy (%) | Read / write (GB/s) | Total (GB/s) | GB per output including Prefill |
+|---|---|---:|---:|---:|---:|
+| Burst 4 | Round | 96.83 | 81.77 / 17.99 | 99.92 | 5.43 |
+| Burst 4 | Wide | 96.68 | 64.45 / 20.34 | 84.77 | 4.05 |
+| Burst 8 | Round | 96.90 | 81.13 / 17.39 | 98.51 | 5.39 |
+| Burst 8 | Wide | 96.54 | 66.80 / 19.30 | 86.25 | 4.33 |
+| Late 4 | Round | 97.20 | 65.32 / 27.67 | 92.99 | 10.74 |
+| Late 4 | Wide | 97.11 | 59.41 / 28.82 | 88.23 | 9.70 |
+| Late 8 | Round | 97.17 | 71.90 / 23.67 | 95.41 | 7.69 |
+| Late 8 | Wide | 97.11 | 62.72 / 25.03 | 87.78 | 6.66 |
+
+Across the two sessions, 25,000 and 30,285 usable samples had maximum inter-sample gaps of 143 and 169 ms. Final idle means were 3.81 and 1.61 GB/s. Whole-run means of 85–100 GB/s were about 38–44% of the measured streaming reference. The burst's final Decode-only windows averaged 110–112 GB/s. These observations give no evidence of sustained whole-device bandwidth saturation. They cannot exclude short saturation, poor access locality, synchronization or a compute bottleneck in a specific kernel. Joint execution reduced total traffic per output alongside higher throughput. This result supports testing smaller eligible groups when only a subset is ready. Any such change needs bounded Graph storage, FIFO validation and the same independent numerical gate.
+
+Across eight audits 64 request comparisons passed bitwise. The 24 timed runs verified 24,192 IDs on 192 requests. All 32 drains returned every page and cleared active state. Peak assigned pages were 2,024 at both capacities, out of 2,819 and 3,847. Peak tail waste was 50 and 81 token positions. The largest median allocated peaks were 23.54 and 24.36 GiB. No 16-slot configuration was tested.
+
+The locked suite passed 416 tests with 19 overlay-dependent skips. With the Qwen4 overlay, the Qwen4, M9 baseline and M12 suites passed 268 tests. Both runs reported two AMD experimental SDPA warnings. The full model runs retained the CK warning and reference convolution fallback.

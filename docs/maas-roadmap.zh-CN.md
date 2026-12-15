@@ -13,7 +13,7 @@
 | [M9](#m9) | Qwen4 常驻 Runtime 与请求状态隔离 | P0 | 单请求基线 | 已验收（含 P1 原型） |
 | [M10](#m10) | Qwen4 分页 KV 与统一 GPU 内存管理 | P0 | M9 | 已验收（单 GPU） |
 | [M11](#m11) | Batched Decode 与连续批处理 | P0 | M10 | 已验收（单 GPU、双槽位） |
-| [M12](#m12) | 并发推理性能优化与稳定性验收 | P0 | M11 | 进行中（已测 4、8 路联合 Decode 和 8 路小时级故障恢复） |
+| [M12](#m12) | 并发推理性能优化与稳定性验收 | P0 | M11 | 进行中（4、8 路固定到达与硬件测量完成，16 路暂缓） |
 | [M13](#m13) | LiteCache v0.1–v0.2 精确前缀恢复、分页共享与写时复制 | P0 | M12 | 待开始 |
 | [M14](#m14) | 单机 MaaS 网关与多租户验收 | P0 | M13 | 待开始 |
 | [M15](#m15) | LiteCache v0.3 主存与 NVMe 分层 | P1 | M14、容量实验 | 待评估 |
@@ -152,10 +152,16 @@ PYTHONPATH="$QWEN4_OVERLAY" uv run --locked --offline pytest -q -rs \
 
 **8 路稳定性**　同一模型实例累计计时 60 分 33 秒，轮次之间排空。56 个审计请求与独立对照逐位一致，168 个计时请求的所有 ID 一致。27 轮故障注入中各有 9 次取消、超时及联合执行异常，每轮额外验证一次超额拒绝。共中断 90 个请求，其余 342 个全部完成。47 次排空均归还 3,847 页。异常恢复初期分配量增加，最后七次同等 Graph 数的异常恢复后分配量和保留量均一致。
 
-- [ ] M12.1 固定请求内容、到达时间和租户分布。按[统一验收](#统一验收)覆盖等长、异长、突发到达和相同长前缀，按容量逐级测试并发 1、2、4、8、16。超额拒绝单列。
+**固定到达与 GPU 测量**　[三轮交替实测](verification.md#m12-fixed-arrivals-and-apu-telemetry)在同一批 10 个请求下对比标量轮转与联合 Decode。4 路总吞吐从 18.33 提高到 20.92 tok/s，8 路从 18.28 提高到 19.83 tok/s。8 路的联合执行比例只有 47.7%，4 路为 71.7%。8 路有 571 个标量输出发生在就绪请求不足 7 个时。整机 GFX 忙碌率约 97%，平均 DRAM 读写合计约 85–100 GB/s。实测连续读写约 225 GB/s，当前数据未显示整段运行持续打满带宽。
+
+**尾延迟**　固定插入 32K 请求，4 路和 8 路联合执行分别使长请求 TTFT 缩短 2.86 和 5.08 秒。4 路短请求竞争期 P99 从 606 升至 638 ms。8 路混合突发的全程 P99 从 480 升至 578 ms。新 Graph 捕获与最长间隔相关，未新增捕获的轮次仍存在跨两次 Prefill 的长间隔。保留默认配置，下一步优先测试就绪请求不足时的小批量执行及分块交界处的调度。
+
+- [ ] M12.1 固定请求内容、到达时间和租户分布。按[统一验收](#统一验收)覆盖等长、异长、突发到达和相同长前缀，按容量逐级测试并发 1、2、4、8。16 路容量验证暂缓。超额拒绝单列。
   - [x] 固定 4、8 路插入长请求与四组连续补位，用[独立单请求对照](../benchmarks/results/2026-12-15/m12/multi/controls.json)核对输出。归档[4 路报告](../benchmarks/results/2026-12-15/m12/multi/report-4.json)与[8 路报告](../benchmarks/results/2026-12-15/m12/multi/report-8.json)。
-- [ ] M12.2 在相同分页布局下对比逐请求轮转与联合 Decode。记录总输出吞吐、排队、TTFT、TPOT、相邻 token 间隔和 P95/P99，采集 GPU 利用率、内存带宽、峰值占用与碎片。
-  - [x] 归档 [4 路联合补位](../benchmarks/results/2026-12-15/m12/policy/refill-cached-4.report.json)与 [8 路混合、补位和恢复](../benchmarks/results/2026-12-15/m12/policy/endurance-8.report.json)。GPU 利用率和带宽仍待采集。
+  - [x] 固定 4、8 路到达时刻与租户，覆盖异长输出、三批突发、相同 2,048-token 前缀分叉和延后插入 32K 请求。关闭跨请求复用。
+- [x] M12.2 以 4、8 路相同分页布局对比逐请求轮转与联合 Decode。记录吞吐、排队、TTFT、TPOT、相邻 token 间隔和 P95/P99，采集整机 GPU 忙碌率、DRAM 带宽、峰值占用与页尾碎片。
+  - [x] 归档 [4 路联合补位](../benchmarks/results/2026-12-15/m12/policy/refill-cached-4.report.json)与 [8 路混合、补位和恢复](../benchmarks/results/2026-12-15/m12/policy/endurance-8.report.json)。
+  - [x] 归档[带宽校准](../benchmarks/results/2026-12-15/m12/arrival/calibration.report.json)、[4 路](../benchmarks/results/2026-12-15/m12/arrival/slots-4.report.json)和 [8 路](../benchmarks/results/2026-12-15/m12/arrival/slots-8.report.json)固定到达报告。固件计数器按秒平滑，无法分辨单个内核的瞬时带宽。
 - [ ] M12.3 按实测瓶颈逐项调整批大小、Prefill 预算或内核。每次只改变一个因素，先过逐位审计，再成对复测，保留未采纳结果。
   - [x] 双槽位 4K 与 32K 混合请求的 [Prefill 层预算 A/B](../benchmarks/results/2026-12-15/m12/ab-32768.json)和[部分层中断与槽位复用](../benchmarks/results/2026-12-15/m12/interruptions.json)。
   - [x] 对比[片间调度](../benchmarks/results/2026-12-15/m12/policy/round-4.report.json)与联合执行，保留[按批宽缓存导致重复捕获的结果](../benchmarks/results/2026-12-15/m12/policy/refill-4.report.json)。
@@ -330,3 +336,4 @@ M9–M12 以独立请求为对照，共享前缀只作为输入特征，实际�
 | M12 首轮 · Prefill 层预算 | 2026-12-15 · `7e63cd4` | [复现](verification.md#m12-prefill-slicing) · [双槽位轨迹](../benchmarks/results/2026-12-15/m12/ab-32768.json) · [中断](../benchmarks/results/2026-12-15/m12/interruptions.json) | 逐位审计通过。取消、超时及注入异常后原请求无漂移，同一槽位复用成功，归还 2,305 页 | 最长输出间隔下降 85.6%，长请求 TTFT 增加 10.0%，总吞吐下降 2.3% | 四层切片可选。继续固定轨迹与多并发验收 |
 | M12 · 4、8 路并发 | 2026-12-15 · `45a8474` | [复现与口径](verification.md#m12-multi-stream-decode) · [原始轨迹及统计](../benchmarks/results/2026-12-15/m12/multi/) | 36 个并发请求逐位通过，60 个计时请求共 7,680 个 ID 一致，8 次排空完整回收 | 8 路长 Prefill 竞争期短请求间隔 P99 为 1,804 ms。四组补位无持续显存增长，尚无小时级验证 | 先测每片服务的 Decode 请求数，保留标量调度对照 |
 | M12 · 片间轮转与联合 Decode | 2026-12-15 · `1c2c393` | [复现与限制](verification.md#m12-decode-rounds-and-wide-batches) · [原始轨迹及统计](../benchmarks/results/2026-12-15/m12/policy/) | 8 路累计 3,633 秒，故障注入 27 轮，所有未中断请求完成，47 次排空均回收 | 8 路竞争期短请求间隔 P99 降低 62%，长请求 TTFT 增加 9.64 秒。连续补位总吞吐提高 10.2% | 新策略可选。继续测量固定到达、16 路容量、带宽和 4 路尾延迟 |
+| M12 · 固定到达与硬件采样 | 2026-12-15 · `035b0aa` | [复现与测量口径](verification.md#m12-fixed-arrivals-and-apu-telemetry) · [校准、采样与请求轨迹](../benchmarks/results/2026-12-15/m12/arrival/) | 64 个并发请求逐位通过，192 个计时请求共 24,192 个 ID 一致，32 次排空均完整回收 | 同一突发负载 4、8 路联合吞吐分别为 20.92、19.83 tok/s。8 路联合执行比例为 47.7%，P99 为 578 ms | 暂缓 16 路，优先研究小批量执行与分块交界调度 |
