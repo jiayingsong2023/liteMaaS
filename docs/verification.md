@@ -2395,3 +2395,49 @@ In the cold [control](../benchmarks/results/2026-12-16/m12/cold/round-audit.json
 In the two experiments together, 184 complete audited requests matched the independent reference bit for bit. The 432 timed requests matched all 52,800 output IDs. The [separate fault audit](../benchmarks/results/2026-12-16/m12/hint-fault.report.json) contributes 40 of the 184 complete audits. It checked 5,476 emitted IDs including prefixes before a six-row injected exception, one cancellation and one timeout. All 17 GPU runs saw at most one Prefill turn and seven other Decode rows between successive emissions. Every run returned all 3,847 pages. No new 16-slot run or hour-long GPU run was performed.
 
 The locked suite passed 444 tests with 25 overlay-dependent skips. With the Qwen4 overlay, the Qwen4, M9 baseline, M12 and GGUF suites passed 313 tests. Each suite reported the existing two AMD SDPA warnings. Model runs retained the CK warning and reference convolution fallback.
+
+## M13 LiteCache private prefix snapshots
+
+### Scope and reproduction
+
+[LiteCache v0.1](../src/mini_pd_engine/qwen4_litecache.py) runs inside one single-owner [Qwen4Runtime](../src/mini_pd_engine/qwen4_runtime.py). The default is off. The in-memory index belongs to one fixed model instance. Each key chains the deployment revision, trusted tenant and actual token blocks. The benchmark passes the config digest for its single fixed checkpoint and synthetic IDs. Production callers must version the full deployment and must obtain tenant identity from authorization. Replacing weights in place or importing external snapshot metadata is unsupported.
+
+A committed boundary requires all 40 layers at the same multiple of 2,048, including the GDN lengths, PLE history, QSA index and tail. A layer yield cannot publish. The [connector codec](../src/mini_pd_engine/qwen4_connector.py) packs logical KV, mutable layer state and the last logits into independent storage. SHA-256 covers the key, trusted internal metadata and packed bytes. Streaming the payload to the CPU in 8 MiB pieces fences publication and costs time on both publication and lookup. Old layouts or digest mismatches cause eviction and full recomputation before page allocation. Restored GDN, PLE and logits are cloned. The paged adapter scatters KV and copies QSA state into private storage. Decode rebinds Graph addresses through the ordinary handoff. A full hit uses the normal first-token callback, stopping policy and event path. No T1 is appended to the cached prefix.
+
+Use the [Qwen4 overlay](../README.md#qwen4-q4_k_m-text-reference), the same three Q4_K_M shards and configuration as M12. Each command loads the model in a separate process. The first creates independent nonpaged controls. The others require matching metadata and prompt digests.
+
+```bash
+out=$(mktemp -d)
+run_m13() {
+  PYTHONPATH="$QWEN4_OVERLAY" uv run --locked --offline python -u benchmarks/run_m13.py \
+    --model "$MODEL" --config "$CONFIG" "$@"
+}
+run_m13 --output "$out/controls.json"
+run_m13 --controls "$out/controls.json" --output "$out/copy.json"
+run_m13 --controls "$out/controls.json" --fork --output "$out/fork.json"
+uv run --locked --offline pytest -q -rs
+PYTHONPATH="$QWEN4_OVERLAY" uv run --locked --offline pytest -q -rs \
+  tests/test_qwen4*.py tests/test_m9_baseline.py tests/test_m12*.py tests/test_gguf*.py
+```
+
+### Numerical checks and ownership
+
+The [runner](../benchmarks/run_m13.py) compares each audit to [independent full recomputation](../benchmarks/results/2026-12-16/m13/controls.json). Checks cover first logits, all 132 logical cache tensors, ordered QSA selections in the executed suffix, subsequent full-vocabulary logits, Decode selections and emitted IDs. One-token suffixes can take a different path from multi-token Prefill. The runner checks the executed chunk count and skipped input count separately. Audit durations include tensor transfers and hashing.
+
+- [Single-slot replay](../benchmarks/results/2026-12-16/m13/copy.json) ran A → B → A with 3,583 inputs each, the same first 2,048 IDs, different suffixes and 512 greedy outputs. B and the returning A each executed one chunk. Each matched 511 Decode logit rows and 5,110 selections. Eight-output cases exercised 2,047/2,048/2,049 and 4,095/4,096/4,097. Both aligned full hits ran zero chunks. The 16,384-token case reused 4,096. The 32,760-token case reused 16,384, generated eight IDs to the exact context limit and evicted 12 entries. Peak retained bytes were 2,122,127,116 under a 2 GiB cap. After clearing, retained bytes and entries were zero and all 2,048 runtime pages were free.
+- [Two concurrent forks](../benchmarks/results/2026-12-16/m13/fork.json) first submitted the same 2,048 IDs under two tenants. Both missed and published independent snapshots. Two local requests then restored the same prefix into disjoint pages under M12 four-layer slicing. The runtime cleared the index before their first paired step. Both 512-ID audits passed through 501 paired steps and all 513 pages returned. There was no physical KV sharing.
+- [Tests](../tests/test_qwen4_litecache.py) also exercise cancellation with a surviving fork, first-token EOS policy, byte limits, eviction, rejection of incomplete state, corrupt payloads, identity mismatches and stale versions. The archived audit hashes can be checked without a model.
+
+### Warm 4,096-token repeat
+
+The three timed blocks in the single-slot replay each use 4,096 input and eight output IDs. Orders were off/cold/hit, hit/cold/off and cold/off/hit. The off and enabled runtimes share one loaded model. Cold clears only LiteCache. All nine timed requests matched the reference IDs and event checks. Each table entry is the median of three trials.
+
+| Mode | Skipped inputs | Executed chunks | TTFT, ms | Request, ms | Publish, ms | Restore, ms |
+|---|---:|---:|---:|---:|---:|---:|
+| Disabled | 0 | 2 | 4,175.16 | 4,384.01 | 0 | 0 |
+| Empty index | 0 | 2 | 4,384.61 | 4,591.66 | 208.64 | <0.01 |
+| Full hit | 4,096 | 0 | 94.28 | 303.32 | 0 | 92.64 |
+
+Full-hit TTFT fell 97.7% relative to disabled. Cold TTFT rose 5.0%. The two entries retain 260,868,998 bytes because each stores a complete prefix. The byte limit excludes temporary gathering, active pages, Python overhead and allocator reserves. Both runtimes remain resident during the timing blocks, so their process peaks cannot establish savings. This is a repeated-prompt screen on one Radeon 8060S. It does not estimate a service hit rate, sustained throughput, or Decode speedup. Keep reuse opt-in pending physical page sharing and the M12 mixed-workload comparison.
+
+The locked suite passed 447 tests with 33 overlay-dependent skips. The targeted overlay suite passed 345 tests. Both reported the two existing experimental AMD SDPA warnings. GPU model runs retained the CK warning and reference convolution fallback. The fork run was repeated after tightening the snapshot device and metadata checks. The single-slot timing screen preceded that guard change.

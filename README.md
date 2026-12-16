@@ -347,6 +347,27 @@ For workloads with frequent slot replacement, add `reuse_graph_warmup=True` to t
 
 For cold, scattered PLE reads, pass `prefetch_ple=True` to `load_reference` or `--prefetch-ple` to the Qwen4 runner. This opt-in Linux file-page hint uses the actual sorted PLE row IDs. Already resident rows can cost extra system calls. See [PLE measurements and refill ordering](docs/verification.md#m12-ple-page-prefetch-and-refill-ordering).
 
+### M13 LiteCache private prefix snapshots
+
+On the resident paged Qwen4 path, enable exact prefix reuse within one runtime and one trusted tenant domain per request. The default capacity is zero. Supply a deployment revision identifying the immutable model shards, tokenizer, template, position configuration and execution path. Start a fresh runtime when any of these change.
+
+```python
+runtime = Qwen4Runtime(model, context_tokens=32768, max_active=2,
+                       litecache_bytes=2 << 30, litecache_revision=deployment_revision)
+runtime.submit("first", common_prefix + suffix_a, 512, tenant=authorized_tenant)
+while runtime.next_request:
+    for event in runtime.advance_batch():
+        consume(event)
+runtime.submit("second", common_prefix + suffix_b, 512, tenant=authorized_tenant)
+while runtime.next_request:
+    for event in runtime.advance_batch():
+        consume(event)
+print(runtime.stats()["prefix_skipped_tokens"])
+runtime.clear_litecache()
+```
+
+Only complete 2,048-token chunks are eligible. A full hit uses the saved last logits for the first output. Partial hits resume at the longest saved boundary. Each hit restores private KV pages and independent recurrent state. Capacity covers retained packed snapshots and their metadata, separately from the M10 pool, allocator overhead, temporary buffers and weights. Long entries duplicate earlier KV. Check `prefix_bytes`, `prefix_evictions`, `prefix_restore_ns` and `prefix_publish_ns`. The [M13 audits and measurements](docs/verification.md#m13-litecache-private-prefix-snapshots) include both hot hits and the cost of cold misses.
+
 ## Qwen4 Q4_K_M text reference
 
 The experimental single-process runner accepts the `ggml-org/Qwen4-35B-A3B-GGUF` Q4_K_M split set and raw text token IDs. It uses its own GGUF reader and Torch dequantization with the Transformers Qwen4 forward. It memory-maps PLE and reads the requested rows. Routed experts are decoded on demand and held in a bounded device cache. Non-expert tensors are dequantized during loading. The runner supports text-only greedy generation up to 4,096 tokens.
