@@ -2475,3 +2475,53 @@ The [COW replay](../benchmarks/results/2026-12-16/m13/shared-cow.json) sets 4,09
 The initial benchmark assertion compared cumulative copies with just the two fork copies. The corrected gate checks both the warmup totals and the fork deltas, in pages and tokens. [Allocator tests](../tests/test_qwen4_memory.py) exercise interrupted allocation, multi-layer copying, stale pins and randomized ownership. [Runtime tests](../tests/test_qwen4_litecache.py) cover cancellation, failed callbacks, corrupt KV, publication and unpack allocation failures, cache eviction and a one-page arena that must drop the last snapshot reference before appending in place. Fault injection and cancellation use CPU fixtures. No device reset was simulated. The single-slot and standard fork runs preceded the defensive unpack allocation fallback. The large-page run includes it.
 
 The locked suite passed 451 tests with 40 overlay-dependent skips. The Qwen4, M9, M12 and GGUF overlay suite passed 356 tests. Both suites emitted the existing two experimental AMD SDPA warnings. Model runs retained the existing CK warning and reference convolution fallback.
+
+## M13.4 checkpoint spacing and eviction
+
+The [LiteCache selector](../src/mini_pd_engine/qwen4_litecache.py) chooses complete state snapshots only at existing 2,048-token boundaries. It never interpolates GDN recurrence or changes the shape of a Prefill chunk. Keep the first and the last complete block of each prompt, including prompts with an incomplete suffix. Select intermediate blocks by absolute position modulo `litecache_checkpoint_tokens`. The lookup still probes every aligned prefix because an earlier request may have ended at an intermediate boundary. Different schedules can therefore reuse the same numerical state.
+
+With `litecache_policy="slru"`, insertions start unprotected. Only a successful restore can promote an entry. The protected segment has a half-cap budget counting packed state and the union of its pinned pages. A single entry larger than that stays unprotected. Demote the least recently used protected entry when necessary. Under byte pressure evict unprotected entries first. Under physical page pressure prioritize an entry that can actually release a page, favoring unprotected entries among equivalent candidates. Shared parents can have no immediately reclaimable page. A protected entry can still be evicted. The original 2,048-token LRU configuration remains the default when LiteCache is enabled.
+
+### Reproduction
+
+Use the [M13 environment and shell function](#m13-litecache-private-prefix-snapshots) and the [independent nonpaged controls](../benchmarks/results/2026-12-16/m13/controls.json). The [runner](../benchmarks/m13_policy.py) starts each trace with an empty shared-page runtime on one loaded Qwen4 model. The fork runs in a separate process. The [reporter](../benchmarks/report_m13_policy.py) checks audit hashes, skipped work, page counts, capacity bounds, timing order and post-clear ownership. To check just the stored results, run the final command with `out=benchmarks/results/2026-12-16/m13`.
+
+```bash
+run_m13 --controls "$out/controls.json" --policies --output "$out/policies.json"
+run_m13 --controls "$out/controls.json" --policies --fork --output "$out/policy-fork.json"
+uv run --locked --offline python benchmarks/report_m13_policy.py "$out/policies.json" "$out/controls.json"
+```
+
+### GDN checkpoint cost
+
+Each snapshot stores 30 FP32 recurrent matrices of shape [1, 32, 128, 128], totaling 60 MiB. The recurrent counter measures these tensors alone. Convolution and PLE history, counters, QSA indices and tails, logits and metadata also contribute to packed bytes. Distinct physical KV pages are charged once. The [interval traces](../benchmarks/results/2026-12-16/m13/policies.json) submitted 16,384 → 4,096 → 4,097 → 16,384 input IDs under the same tenant using the same synthetic prefix and eight outputs each. The first three storage columns describe the first request immediately after retirement. Every variant retained 1,024 KV pages (320 MiB) at that point.
+
+| Interval | Checkpoints | Recurrent MiB | Charged MiB | Reused on 4,096 | Reused across trace |
+|---|---:|---:|---:|---:|---:|
+| 2,048 | 8 | 480 | 865.13 | 4,096 | 24,576 |
+| 4,096 | 5 | 300 | 658.83 | 4,096 | 24,576 |
+| 8,192 | 3 | 180 | 523.80 | 2,048 | 22,528 |
+
+The 4,096 interval saved 37.5% of recurrent bytes and 23.8% of charged bytes. The 8,192 interval initially saved more, then computed an extra block and published the missing 4,096 boundary. A branch at 6,144 would also cost the 4,096 policy a block relative to 2,048. These are storage and work comparisons. The interval traces include audit transfers and ran once per configuration.
+
+### Separate resource limits
+
+With 257 physical pages, first store 2,048 and 4,096 boundaries for tenant A. Submit 2,048 under tenant B, then return to A's 2,048 prefix. Ordinary LRU evicted both entries. Dropping the parent alone freed zero pages because the child held all 128 of them. SLRU evicted the child, freed 128 pages and preserved the full return hit. The byte cap was 2 GiB, so only arena pressure forced eviction.
+
+The byte-pressure screen fixed 4,096 spacing, 360 MiB of cache budget and ample physical pages. Tenant A submitted the same 4,096 IDs twice. B, C and D each submitted 2,048 IDs once. A then returned to its 4,096 prompt. All tenants used the same leading tokens with separate authorization domains. The six requests were serial with eight outputs each. Each pair used fresh runtimes and the same resident model. The [raw rows](../benchmarks/results/2026-12-16/m13/policies.json) distinguish the initial bit audits from the three timing blocks. Timed rows check IDs and completion. Sums cover submission through the last event for each request, excluding runtime construction and between-request bookkeeping.
+
+| Order | LRU sum, s | SLRU sum, s | Returning A TTFT, LRU / SLRU, ms |
+|---|---:|---:|---:|
+| LRU first | 17.549 | 13.126 | 4,500 / 96.57 |
+| SLRU first | 17.665 | 13.135 | 4,515 / 96.91 |
+| LRU first | 17.588 | 13.171 | 4,540 / 96.30 |
+
+SLRU retained the hot prefix through the scan, skipping 8,192 inputs versus 4,096. The ratio of median sums gives a 25.3% reduction. A workload with little repetition may gain nothing. Stale protected entries can also displace newer prefixes. This synthetic test does not measure M12 concurrent service throughput.
+
+### Publication and isolation
+
+Two overlapping 4,096 inputs under the same tenant produced three executed chunks and one 2,048-token restore. The second producer of the 4,096 boundary found the key already published. The index kept two distinct boundaries with two pins covering 256 unique physical pages. Duplicate publication adds no hit, promotion or skipped tokens. This deduplicates retained objects while both requests may still perform the same computation.
+
+The policy run audited 32 requests against independent full recomputation and checked all 288 timed output IDs across 36 requests. The [two-slot fork](../benchmarks/results/2026-12-16/m13/policy-fork.json) adds two tenants' warmups and two different 512-output suffix branches. The first local restore promoted the shared 2,048-token prefix and the second hit the protected entry. The fork checks numerical isolation under the candidate configuration. Its prompt length does not exercise intermediate checkpoint omission.
+
+The two branches matched the original reference through 501 joint steps and returned all 513 pages. The locked suite passed 457 tests with 52 overlay-dependent skips. The Qwen4, M9, M12, M13 and GGUF overlay suite passed 374 tests. Both emitted the existing AMD SDPA warnings. Model runs retained the CK warning and reference convolution fallback.

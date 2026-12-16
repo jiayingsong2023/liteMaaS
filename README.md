@@ -376,6 +376,21 @@ The `litecache_bytes` limit charges packed state and distinct pinned pages. The 
 
 Use `active_physical_pages` and `saved_active_pages` to measure live sharing. An idle runtime can retain `pinned_pages`. After `clear_litecache()` and the last request release, all pages must return. See the [shared-page and copy-on-write audits](docs/verification.md#m133-shared-kv-pages).
 
+### M13.4 checkpoint spacing and protected prefixes
+
+The original defaults remain `litecache_checkpoint_tokens=2048` and `litecache_policy="lru"`. For a service with recurring prefixes and one-pass traffic, try the following configuration with the same authorization and revision rules as above.
+
+```python
+runtime = Qwen4Runtime(model, context_tokens=32768, max_active=2,
+                       litecache_bytes=2 << 30, litecache_revision=deployment_revision,
+                       litecache_shared_pages=True, litecache_checkpoint_tokens=4096,
+                       litecache_policy="slru")
+```
+
+The interval is a positive multiple of 2,048 tokens. Prefill still executes in 2,048-token chunks. Save a complete checkpoint at the first block, every interval from position zero and the last complete block. Missing boundaries require recomputation from the nearest earlier checkpoint. Reducing checkpoint frequency saves GDN state at the cost of possible extra Prefill.
+
+Segmented LRU promotes a checkpoint after a validated restore, with at most half the cache byte cap protected. It can demote old entries or evict a protected entry under pressure. Physical page pressure favors entries that actually release pages. Check `prefix_recurrent_bytes`, `prefix_omitted`, `prefix_hot_hits`, `prefix_byte_evictions` and `prefix_page_evictions` alongside skipped tokens and latency. See the [M13.4 comparisons](docs/verification.md#m134-checkpoint-spacing-and-eviction).
+
 ## Qwen4 Q4_K_M text reference
 
 The experimental single-process runner accepts the `ggml-org/Qwen4-35B-A3B-GGUF` Q4_K_M split set and raw text token IDs. It uses its own GGUF reader and Torch dequantization with the Transformers Qwen4 forward. It memory-maps PLE and reads the requested rows. Routed experts are decoded on demand and held in a bounded device cache. Non-expert tensors are dequantized during loading. The runner supports text-only greedy generation up to 4,096 tokens.
