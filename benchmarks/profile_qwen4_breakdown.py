@@ -18,7 +18,7 @@ from unittest.mock import patch
 import torch
 
 from check_qwen4_prefill_bits import cache_tensors
-from mini_pd_engine import qwen4, qwen4_qsa as qsa
+from litemaas import qwen4, qwen4_qsa as qsa
 
 
 def snapshot(logits: torch.Tensor, cache: Any) -> dict[str, Any]:
@@ -148,8 +148,8 @@ class Timeline:
 
     @contextmanager
     def trace(self, root: torch.nn.Module) -> Iterator[None]:
-        from mini_pd_engine import qwen4_hyper as hyper_ops
-        from mini_pd_engine.qwen4_hyper import HyperPrefillNorm
+        from litemaas import qwen4_hyper as hyper_ops
+        from litemaas.qwen4_hyper import HyperPrefillNorm
         from transformers.cache_utils import DynamicCache
         from transformers.models.qwen4_moe import modeling_qwen4_moe as hf
 
@@ -250,7 +250,7 @@ def profile_prefill(
     capture: Callable[..., Any], *, lazy_events: bool = False,
 ) -> dict[str, Any]:
     """Warm with an ordered-index audit, then alternate clean and instrumented passes."""
-    from mini_pd_engine.qwen4_gdn import SingleTokenGatedDeltaNet
+    from litemaas.qwen4_gdn import SingleTokenGatedDeltaNet
 
     lengths = [len(prompt[i:i + 2048]) for i in range(0, len(prompt), 2048)]
     prompt_hash = sha256(json.dumps(prompt, separators=(",", ":")).encode()).hexdigest()

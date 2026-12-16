@@ -4,7 +4,7 @@
 
 目标是在单张 Radeon 8060S 上，把 Qwen4-35B-A3B Q4_K_M 文本推理接入常驻服务，让多个租户安全地并发请求、复用长前缀，并能量化每项改动的收益。[M12](#m12) 先独立验收单 GPU 并发引擎，[M13](#m13) 接入 LiteCache，[M14](#m14) 验收首版单机 MaaS。跨设备能力单独验收。
 
-本文接续 [v1.2 设计与 M1–M8](design.md)。已完成的实验见[验收记录](verification.md)和[性能优化复盘](inference-performance-retrospective.zh-CN.md)。点击编号可进入实施清单，已验收项附实测记录。
+本文接续 [v1.2 设计与 M1–M8](../Greenfield_PD_Inference_Engine_Design_v1.2.md)。已完成的实验见[验收记录](verification.md)和[性能优化复盘](inference-performance-retrospective.zh-CN.md)。点击编号可进入实施清单，已验收项附实测记录。
 
 ## 实施顺序
 
@@ -34,8 +34,8 @@
 
 ## 起点与设计边界
 
-- [SharedExecutor](../src/mini_pd_engine/executor.py) 已在 Qwen2.5 上实现双队列、准入和逐步轮转。[CacheManager](../src/mini_pd_engine/cache.py) 管理单个请求的所有权交接。M8 的单 GPU HIP IPC 实验验证了跨进程传递能力。跨请求复用还需要独立的只读快照和引用管理。
-- [Qwen4 Prefill](../src/mini_pd_engine/qwen4.py#L774) 从空缓存开始，[Graph 绑定](../src/mini_pd_engine/qwen4_graph.py#L101) 会把状态复制到固定地址。当前基准的 [Prefill 克隆](../benchmarks/run_qwen4_decode.py#L485) 可用于恢复实验，不能用于测量真实 TTFT。
+- [SharedExecutor](../src/litemaas/executor.py) 已在 Qwen2.5 上实现双队列、准入和逐步轮转。[CacheManager](../src/litemaas/cache.py) 管理单个请求的所有权交接。M8 的单 GPU HIP IPC 实验验证了跨进程传递能力。跨请求复用还需要独立的只读快照和引用管理。
+- [Qwen4 Prefill](../src/litemaas/qwen4.py#L774) 从空缓存开始，[Graph 绑定](../src/litemaas/qwen4_graph.py#L101) 会把状态复制到固定地址。当前基准的 [Prefill 克隆](../benchmarks/run_qwen4_decode.py#L485) 可用于恢复实验，不能用于测量真实 TTFT。
 - [32K 存档](../benchmarks/results/2026-12-14/qwen4-hc-flow/varied-32768.json) 使用 32,253 输入、512 贪心输出、seed 113 和 2,048-token 分块。最后一轮候选 TTFT 中位数为 35.380 秒，Decode 约 33 tok/s。输入为合成序列，未测真实流量命中率。每轮重新测同版本对照。
 - 近期暂停投机解码、近似状态压缩、任意片段拼接和独立算子调优。遇到阻塞并发或正确性的具体瓶颈再单独立项。
 
@@ -83,7 +83,7 @@ Gateway → Scheduler → Qwen4 Runtime → Prefill / Decode
 **Qwen4 常驻 Runtime 与请求状态隔离**　默认采用单进程、单卡、独立 Prefill 和 Decode 队列，一次执行一个请求的计算。保留 M8 的 Qwen2.5 双进程 HIP IPC 与 TCP 入口。M9.1–M9.7 为 P0，M9.8–M9.10 为 P1 原型。跨设备工作留到 M21。
 
 - [x] **M9.1 固定对照并确认依赖边界。** 从 [4K](../benchmarks/results/2026-12-14/qwen4-hc-flow/ab-4096.json) 和 [32K](../benchmarks/results/2026-12-14/qwen4-hc-flow/varied-32768.json) 选定输入，保存运行命令、模型摘要、Transformers overlay、rocBLAS 配置、首 logits、状态与输出摘要。在独立进程复测。验证调度器与模型适配层的版本边界，保留 Qwen2.5 回归。
-- [x] **M9.2 盘点可变状态。** 逐项列出上表中状态的创建者、写入者、容量、生命周期和释放路径。检查 [QSA Graph](../src/mini_pd_engine/qwen4_sparse_graph.py) 与 GDN 固定缓冲区是否存在跨请求别名。
+- [x] **M9.2 盘点可变状态。** 逐项列出上表中状态的创建者、写入者、容量、生命周期和释放路径。检查 [QSA Graph](../src/litemaas/qwen4_sparse_graph.py) 与 GDN 固定缓冲区是否存在跨请求别名。
 - [x] **M9.3 分离 Prefill 与 Decode 执行器。** 拆分请求创建、分块 Prefill、生成首 token、单步 Decode 和结束清理。保留原 `generate` 入口作为独立对照。区分已提交历史与待消费 token，避免重复追加 KV。
 - [x] **M9.4 隔离 Graph。** 为活跃请求分配独占槽位，或在安全点显式保存和恢复。记录每次切换耗时和复制字节数。执行 A→B→A，校验暂停的 A 未被 B 改写。
 - [x] **M9.5 接入调度。** 复用双队列与准入策略，按请求和尝试编号管理所有权。接入租户、事件流、取消、超时、背压和资源预算。首 token 即结束时直接回收。
@@ -95,7 +95,7 @@ Gateway → Scheduler → Qwen4 Runtime → Prefill / Decode
 
 **通过条件**　模型只加载一次。两个异长请求跨 Prefill 和 Decode 交错，逐请求与独立基线逐位一致。取消一个请求不影响另一个。终态后活跃引用、私有槽位占用与预留额度归零。报告单请求回归和切换代价。
 
-**验收入口**　[运行时](../src/mini_pd_engine/qwen4_runtime.py) · [跨进程连接器](../src/mini_pd_engine/qwen4_connector.py) · [专家权重共享](../src/mini_pd_engine/qwen4_weight_ipc.py) · [GPU 复现命令与全部结果](verification.md#m9-qwen4-runtime)。下方为快速回归。
+**验收入口**　[运行时](../src/litemaas/qwen4_runtime.py) · [跨进程连接器](../src/litemaas/qwen4_connector.py) · [专家权重共享](../src/litemaas/qwen4_weight_ipc.py) · [GPU 复现命令与全部结果](verification.md#m9-qwen4-runtime)。下方为快速回归。
 
 **已知依赖差异**　仓库锁定 Transformers 4.57.3，缺少 Qwen4 模型模块。当前 Qwen4 实验使用 5.27.0 扩展环境。把后者应用到全部测试会导致 Qwen2.5 的 `_PagedLayer` 缺少抽象方法 `get_max_length`。M9 先分环境回归，接入前验证共享调度逻辑与各自模型适配器的组合。
 
@@ -112,14 +112,14 @@ PYTHONPATH="$QWEN4_OVERLAY" uv run --locked --offline pytest -q -rs \
 
 **Qwen4 分页 KV 与统一 GPU 内存管理**　稳定物理页布局、逻辑位置映射和资源生命周期。所有活跃状态由各请求独占。
 
-- [x] M10.1 参考[现有分页实现](../src/mini_pd_engine/paged_cache.py)，为 Qwen4 建立 GPU 页池、请求页表和按需分配机制。覆盖跨页追加、尾页不足、部分分配失败与回滚。
+- [x] M10.1 参考[现有分页实现](../src/litemaas/paged_cache.py)，为 Qwen4 建立 GPU 页池、请求页表和按需分配机制。覆盖跨页追加、尾页不足、部分分配失败与回滚。
 - [x] M10.2 让 QSA 通过页表读取所选的 K/V。用乱序物理页和跨页索引对照原路径，核对位置、压缩索引、尾部状态与注意力输出。
 - [x] M10.3 分池管理 GDN 递归与卷积状态、QSA 索引和工作区。将 Graph 槽位绑定到请求，在最后一次 GPU 访问完成后才允许重新分配。
 - [x] M10.4 将页、状态槽位和工作区纳入准入预算。记录峰值占用、尾页浪费、碎片和分配失败。预留共享引用接口，暂不发布前缀。
 
 **通过条件**　逐请求与 M9 逐位一致。随机分配、跨页追加、取消、超额拒绝和故障回滚后，无重复分配、越界访问或泄漏。报告分页前后的性能和容量变化。
 
-**验收结果**　[Qwen4 页池](../src/mini_pd_engine/qwen4_memory.py)和[缓存适配器](../src/mini_pd_engine/qwen4_paged.py)已接入常驻 Runtime。GPU 上的 BF16 indexed QSA 默认每页 16 token，按最大请求长度预留额度，随追加分配物理页。工作区按槽位估算，模型权重和临时分配须另留空间。跨请求前缀复用保持关闭。
+**验收结果**　[Qwen4 页池](../src/litemaas/qwen4_memory.py)和[缓存适配器](../src/litemaas/qwen4_paged.py)已接入常驻 Runtime。GPU 上的 BF16 indexed QSA 默认每页 16 token，按最大请求长度预留额度，随追加分配物理页。工作区按槽位估算，模型权重和临时分配须另留空间。跨请求前缀复用保持关闭。
 
 4K 与 32K 分别通过首 logits、132 个状态张量、有序 QSA 索引、511 行 Decode logits 和 512 个输出 ID 的对照。异长请求交错 993 次后全部 2,305 页可复用，取消和替换没有改变存活请求。32K 含等待的 Decode 为 17.07 tok/s，与 M9 接近。下一步由 M11 联合执行 Decode，减少串行等待。见[复现命令、容量与三路径实测](verification.md#m10-qwen4-paged-memory)。
 
@@ -134,7 +134,7 @@ PYTHONPATH="$QWEN4_OVERLAY" uv run --locked --offline pytest -q -rs \
 
 **通过条件**　用执行计数或追踪证明同一步处理了多个请求。逐请求通过独立对照，报告总吞吐、每请求延迟与排队时间。改变归约顺序导致逐位偏差的形状继续走已验证路径。
 
-**验收范围**　[Runtime](../src/mini_pd_engine/qwen4_runtime.py) 提供 `advance_batch()` 和可选的有界 FIFO 等待队列。`max_active=2` 且两个请求都满足已验证的分页稀疏路径时，[联合 Decode](../src/mini_pd_engine/qwen4_batch.py) 共同执行 GDN 投影、QSA 注意力、MoE 专家投影与词表投影。递归更新、PLE 历史和有序 Top-k 按请求维护。短输入、单请求和更多槽位的配置沿用标量路径。关闭投机解码与前缀共享。
+**验收范围**　[Runtime](../src/litemaas/qwen4_runtime.py) 提供 `advance_batch()` 和可选的有界 FIFO 等待队列。`max_active=2` 且两个请求都满足已验证的分页稀疏路径时，[联合 Decode](../src/litemaas/qwen4_batch.py) 共同执行 GDN 投影、QSA 注意力、MoE 专家投影与词表投影。递归更新、PLE 历史和有序 Top-k 按请求维护。短输入、单请求和更多槽位的配置沿用标量路径。关闭投机解码与前缀共享。
 
 **结果**　[4K 与 32K 混合负载](../benchmarks/results/2026-12-15/m11/ab-32768.json)每轮实际执行 481 次联合步骤与 60 次单请求步骤。两个请求同时 Decode 时，三轮总吞吐中位数从 32.79 提升至 40.08 tok/s。计入 Prefill 后从 14.68 提升至 15.90 tok/s。短请求仍有约 2.3 秒的最大输出间隔。M12 优先测量 Prefill 分块预算与流式延迟的关系，再扩大并发范围。详见[验收报告与复现方法](verification.md#m11-batched-decode)。
 
@@ -197,7 +197,7 @@ PYTHONPATH="$QWEN4_OVERLAY" uv run --locked --offline pytest -q -rs \
 
 **通过条件**　确认命中确实跳过 Prefill，首 token 正确且只发一次，逐位审计通过。两个请求可读同一前缀并独立追加，跨租户命中为零。清空缓存并等待事件完成后无泄漏。至少一个长前缀场景有稳定净收益并证明共享节省物理页，未达标时保持默认关闭。
 
-**v0.1 验收范围**　[LiteCache](../src/mini_pd_engine/qwen4_litecache.py) 仅用于同一常驻模型和可信租户身份。每个请求仍独占 KV 页和递归状态。单槽 A→B→A、双槽同租户分叉都通过逐位审计。两租户依次提交同一前缀，都未命中。长输入覆盖 16,384 和 32,760 个 token，后者命中 16,384，追加 8 个输出后恰好达到 32K。双槽在联合 Decode 前清空缓存，生成结束后 513 页全部归还。
+**v0.1 验收范围**　[LiteCache](../src/litemaas/qwen4_litecache.py) 仅用于同一常驻模型和可信租户身份。每个请求仍独占 KV 页和递归状态。单槽 A→B→A、双槽同租户分叉都通过逐位审计。两租户依次提交同一前缀，都未命中。长输入覆盖 16,384 和 32,760 个 token，后者命中 16,384，追加 8 个输出后恰好达到 32K。双槽在联合 Decode 前清空缓存，生成结束后 513 页全部归还。
 
 **成本与决定**　[三组计时](verification.md#m13-litecache-private-prefix-snapshots)固定 4,096 个输入、8 个输出，首 token 延迟中位数分别为关闭 4,175 ms、冷未命中 4,385 ms、完全命中 94 ms。冷未命中增加 5.0%，两个完整快照合计占用约 249 MiB。继续默认关闭。下一步在 M13.3 验证共享页引用和回收，M13.5 再比较持续并发下的净收益。M12 暂缓的 16 路容量验证仍未执行。
 
@@ -217,7 +217,7 @@ PYTHONPATH="$QWEN4_OVERLAY" uv run --locked --offline pytest -q -rs \
 
 **单机 MaaS 网关与多租户验收**
 
-- [ ] M14.1 扩展 [OpenAI 兼容网关](../src/mini_pd_engine/gateway.py)，提供 Qwen4 文本、流式响应、模型标识、断连取消和健康检查。
+- [ ] M14.1 扩展 [OpenAI 兼容网关](../src/litemaas/gateway.py)，提供 Qwen4 文本、流式响应、模型标识、断连取消和健康检查。
 - [ ] M14.2 将凭据映射到租户，执行并发、输入输出 token 和缓存容量配额。区分实际计算、缓存读取、生成及失败用量。
 - [ ] M14.3 从客户端回放聊天、长文档、Agent 和无共享负载。在本机与单 GPU k3d 分别验证超载、租户隔离和持续运行。
 

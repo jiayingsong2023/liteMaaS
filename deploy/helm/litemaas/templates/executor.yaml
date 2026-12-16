@@ -9,9 +9,9 @@
 apiVersion: apps/v1
 kind: Deployment
 metadata:
-  name: {{ include "mini-pd-engine.fullname" . }}-executor
+  name: {{ include "litemaas.fullname" . }}-executor
   labels:
-    {{- include "mini-pd-engine.selector" . | nindent 4 }}
+    {{- include "litemaas.selector" . | nindent 4 }}
     app.kubernetes.io/component: executor
 spec:
   replicas: 1
@@ -19,12 +19,12 @@ spec:
     type: Recreate
   selector:
     matchLabels:
-      {{- include "mini-pd-engine.selector" . | nindent 6 }}
+      {{- include "litemaas.selector" . | nindent 6 }}
       app.kubernetes.io/component: executor
   template:
     metadata:
       labels:
-        {{- include "mini-pd-engine.selector" . | nindent 8 }}
+        {{- include "litemaas.selector" . | nindent 8 }}
         app.kubernetes.io/component: executor
     spec:
       automountServiceAccountToken: false
@@ -41,7 +41,7 @@ spec:
           image: {{ .Values.executor.image | quote }}
           imagePullPolicy: {{ .Values.executor.imagePullPolicy }}
           command:
-            - mini-pd-remote
+            - litemaas-remote
           args:
             - --model-dir
             - /models/qwen
@@ -66,7 +66,7 @@ spec:
             - {{ .Values.executor.kvBlockSize | quote }}
             {{- end }}
           env:
-            - name: MINI_PD_MODEL_REVISION
+            - name: LITEMAAS_MODEL_REVISION
               value: {{ .Values.model.revision | quote }}
           securityContext:
             allowPrivilegeEscalation: false
@@ -83,13 +83,13 @@ spec:
           {{- end }}
           startupProbe:
             exec:
-              {{- include "mini-pd-engine.executorProbe" . | nindent 14 }}
+              {{- include "litemaas.executorProbe" . | nindent 14 }}
             periodSeconds: 2
             timeoutSeconds: 3
             failureThreshold: 90
           readinessProbe:
             exec:
-              {{- include "mini-pd-engine.executorProbe" . | nindent 14 }}
+              {{- include "litemaas.executorProbe" . | nindent 14 }}
             periodSeconds: 5
             timeoutSeconds: 3
           livenessProbe:
@@ -101,19 +101,19 @@ spec:
               mountPath: /models/qwen
               readOnly: true
       volumes:
-        {{- include "mini-pd-engine.modelVolume" . | nindent 8 }}
+        {{- include "litemaas.modelVolume" . | nindent 8 }}
 ---
 apiVersion: v1
 kind: Service
 metadata:
-  name: {{ include "mini-pd-engine.fullname" . }}-executor
+  name: {{ include "litemaas.fullname" . }}-executor
   labels:
-    {{- include "mini-pd-engine.selector" . | nindent 4 }}
+    {{- include "litemaas.selector" . | nindent 4 }}
     app.kubernetes.io/component: executor
 spec:
   type: ClusterIP
   selector:
-    {{- include "mini-pd-engine.selector" . | nindent 4 }}
+    {{- include "litemaas.selector" . | nindent 4 }}
     app.kubernetes.io/component: executor
   ports:
     - name: grpc

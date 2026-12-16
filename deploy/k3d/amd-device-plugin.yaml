@@ -12,7 +12,7 @@ spec:
         app: amd-device-plugin
     spec:
       nodeSelector:
-        mini-pd-engine.io/role: gpu
+        litemaas.io/role: gpu
       automountServiceAccountToken: false
       containers:
         - name: plugin

@@ -3,7 +3,7 @@
 import pytest
 import torch
 
-from mini_pd_engine import qwen4_gdn_prefill as gdn
+from litemaas import qwen4_gdn_prefill as gdn
 
 
 @pytest.fixture(autouse=True)
@@ -103,7 +103,7 @@ def test_profile_excludes_unrelated_convolution_and_keeps_graph(monkeypatch: pyt
     hf = pytest.importorskip("transformers.models.qwen4_moe.modeling_qwen4_moe")
     from transformers.cache_utils import DynamicCache
 
-    from mini_pd_engine.qwen4_gdn import SingleTokenGatedDeltaNet
+    from litemaas.qwen4_gdn import SingleTokenGatedDeltaNet
 
     monkeypatch.syspath_prepend(str(Path(__file__).resolve().parents[1] / "benchmarks"))
     from profile_qwen4_gdn_prefill import profile_gdn_prefill

@@ -19,7 +19,7 @@ from m9_baseline import load_model
 from m12_arrivals import references
 from m12_controls import metadata
 from run_m12_continuous import collect
-from mini_pd_engine.gguf import Qwen4GGUF
+from litemaas.gguf import Qwen4GGUF
 
 PLE = "per_layer_token_embd.weight"
 

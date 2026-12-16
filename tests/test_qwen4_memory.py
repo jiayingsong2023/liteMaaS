@@ -10,9 +10,9 @@ from typing import Any
 import pytest
 import torch
 
-from mini_pd_engine import CapacityError
-from mini_pd_engine.qwen4_memory import Layout, Lease, Qwen4Memory
-from mini_pd_engine.qwen4_runtime import Qwen4Runtime
+from litemaas import CapacityError
+from litemaas.qwen4_memory import Layout, Lease, Qwen4Memory
+from litemaas.qwen4_runtime import Qwen4Runtime
 
 CPU = torch.device("cpu")
 LAYOUT = Layout((1, 3), 2, 8, 192, 256)
@@ -150,8 +150,8 @@ def _config(depth: int = 4) -> Any:
 
 def test_overlay_index_tail_and_private_writes() -> None:
     config = _config()
-    from mini_pd_engine.qwen4_connector import _Pack, _Restore
-    from mini_pd_engine.qwen4_paged import logical_cache, bind_cache, receive_cache
+    from litemaas.qwen4_connector import _Pack, _Restore
+    from litemaas.qwen4_paged import logical_cache, bind_cache, receive_cache
     pool = Qwen4Memory(Layout.from_config(config, 64), CPU, 64, 2, 128)
     a, b = pool.reserve(64), pool.reserve(64)
     cache, other = bind_cache(a, config), bind_cache(b, config)
@@ -286,7 +286,7 @@ def test_runtime_cancel_failure_and_cap(monkeypatch: pytest.MonkeyPatch) -> None
 @pytest.mark.parametrize("outcome", ["complete", "cancel", "timeout", "fault", "peer_done", "interruptions"])
 def test_partial_prefill_ownership(outcome: str, monkeypatch: pytest.MonkeyPatch) -> None:
     config = _config(40 if outcome == "interruptions" else 4)
-    from mini_pd_engine.qwen4_paged import bind_cache, logical_cache, receive_cache
+    from litemaas.qwen4_paged import bind_cache, logical_cache, receive_cache
 
     calls: list[tuple[int, int]] = []
 
@@ -541,7 +541,7 @@ def test_cow_pressure_and_failed_growth_do_not_publish() -> None:
 
 def test_random_pins_forks_and_recycling_preserve_ownership() -> None:
     from collections import Counter
-    from mini_pd_engine.qwen4_memory import PagePin
+    from litemaas.qwen4_memory import PagePin
 
     rng = Random(133)
     pool = Qwen4Memory(LAYOUT, CPU, 64, 4, 256)

@@ -11,7 +11,7 @@ config=$3
 nodes=$4
 port=$5
 script_dir=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)
-namespace=mini-pd
+namespace=litemaas
 if [[ -e "$config" ]]; then
     echo "Kubeconfig already exists: $config" >&2
     exit 2
@@ -24,16 +24,16 @@ fi
 args=(--volume "$model_dir:/models/qwen:ro@server:0;agent:0")
 if [[ $nodes == 4 ]]; then
     args=(--volume "$model_dir:/models/qwen:ro@server:0;agent:0,1")
-    args+=(--k3s-node-label 'mini-pd-engine.io/role=gateway@agent:1')
-    args+=(--k3s-node-label 'mini-pd-engine.io/role=spare@agent:2')
+    args+=(--k3s-node-label 'litemaas.io/role=gateway@agent:1')
+    args+=(--k3s-node-label 'litemaas.io/role=spare@agent:2')
 fi
 k3d cluster create "$cluster" --servers 1 --agents "$((nodes-1))" \
     --api-port "127.0.0.1:$port" --no-lb \
     --kubeconfig-update-default=false --kubeconfig-switch-context=false \
     --k3s-arg '--disable=traefik@server:0' --k3s-arg '--disable=servicelb@server:0' \
     --volume '/dev/kfd:/dev/kfd@agent:0' --volume '/dev/dri:/dev/dri@agent:0' \
-    --k3s-node-label 'mini-pd-engine.io/role=gpu@agent:0' \
-    --k3s-node-label 'mini-pd-engine.io/role=control@server:0' "${args[@]}"
+    --k3s-node-label 'litemaas.io/role=gpu@agent:0' \
+    --k3s-node-label 'litemaas.io/role=control@server:0' "${args[@]}"
 (umask 077; k3d kubeconfig get "$cluster" > "$config")
 # Some versions of k3d record port zero when extracting a no-load-balancer kubeconfig.
 kubectl --kubeconfig "$config" config set-cluster "k3d-$cluster" --server "https://127.0.0.1:$port"

@@ -11,9 +11,9 @@ from uuid import uuid4
 
 import grpc
 
-from mini_pd_engine.remote import runtime_pb2 as pb
-from mini_pd_engine.remote.controller import Controller, VERSION
-from mini_pd_engine.tokenizer import MODEL_ID
+from litemaas.remote import runtime_pb2 as pb
+from litemaas.remote.controller import Controller, VERSION
+from litemaas.tokenizer import MODEL_ID
 
 
 def snapshot(desc: pb.Descriptor) -> dict[str, int | bool]:
@@ -143,7 +143,7 @@ async def verify(executor: str, endpoint: str, prompts: dict) -> dict:
 
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--executor", default="mini-pd-engine-executor:50051")
+    parser.add_argument("--executor", default="litemaas-executor:50051")
     parser.add_argument("--endpoint", default="http://127.0.0.1:8080")
     args = parser.parse_args()
     print(json.dumps(asyncio.run(verify(args.executor, args.endpoint, json.load(sys.stdin))), indent=2))

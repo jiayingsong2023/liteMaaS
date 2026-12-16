@@ -60,7 +60,7 @@ def test_interleaved_audit_isolation(baseline: ModuleType, monkeypatch: pytest.M
 
 def test_loader_requires_bound_experts(baseline: ModuleType, monkeypatch: pytest.MonkeyPatch) -> None:
     from contextlib import nullcontext
-    from mini_pd_engine import qwen4_weight_ipc
+    from litemaas import qwen4_weight_ipc
 
     args = SimpleNamespace(model=None, config=None, context_tokens=4096)
     shared = torch.ones((1, 1), dtype=torch.uint8)
@@ -107,7 +107,7 @@ def test_benchmark_rejects_bad_baseline_and_live_state(
 
 def test_benchmark_interleaves_and_checks_tokens(baseline: ModuleType, monkeypatch: pytest.MonkeyPatch) -> None:
     import run_m9
-    from mini_pd_engine.qwen4_runtime import Event
+    from litemaas.qwen4_runtime import Event
 
     class Engine:
         def __init__(self) -> None:

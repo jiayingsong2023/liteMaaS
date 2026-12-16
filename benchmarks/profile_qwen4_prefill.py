@@ -13,9 +13,9 @@ from unittest.mock import patch
 import torch
 from transformers.models.qwen4_moe import modeling_qwen4_moe as hf
 
-from mini_pd_engine import qwen4_gdn_prefill as gdn, qwen4_prefill as moe, qwen4_qsa as qsa
-from mini_pd_engine.gguf import open_qwen4_gguf
-from mini_pd_engine.qwen4 import DiskExperts, configure_qwen4_blas, generate, load_reference
+from litemaas import qwen4_gdn_prefill as gdn, qwen4_prefill as moe, qwen4_qsa as qsa
+from litemaas.gguf import open_qwen4_gguf
+from litemaas.qwen4 import DiskExperts, configure_qwen4_blas, generate, load_reference
 from run_qwen4_comparison import PROMPTS
 from run_qwen4_gdn_prefill_ab import CHUNK_TOKENS, OUTPUT_TOKENS
 

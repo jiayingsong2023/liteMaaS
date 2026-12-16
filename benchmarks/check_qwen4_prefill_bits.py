@@ -7,9 +7,9 @@ from typing import Any
 
 import torch
 
-from mini_pd_engine.gguf import open_qwen4_gguf
-from mini_pd_engine.qwen4 import load_reference
-from mini_pd_engine.qwen4_q8 import Q8Projection
+from litemaas.gguf import open_qwen4_gguf
+from litemaas.qwen4 import load_reference
+from litemaas.qwen4_q8 import Q8Projection
 from run_qwen4_comparison import PROMPTS
 
 

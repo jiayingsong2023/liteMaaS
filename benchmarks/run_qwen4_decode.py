@@ -15,12 +15,12 @@ from unittest.mock import patch
 
 import torch
 
-from mini_pd_engine.gguf import open_qwen4_gguf
-from mini_pd_engine.qwen4 import (
+from litemaas.gguf import open_qwen4_gguf
+from litemaas.qwen4 import (
     DiskExperts, ReferenceModel, configure_qwen4_blas, gdn_q8_cache_projections, generate, load_reference, prefill_prompt,
 )
-from mini_pd_engine.qwen4_gdn import SingleTokenGatedDeltaNet
-from mini_pd_engine import qwen4_hyper as hyper
+from litemaas.qwen4_gdn import SingleTokenGatedDeltaNet
+from litemaas import qwen4_hyper as hyper
 from run_qwen4_comparison import PROMPTS, get_llama, sample_memory
 
 
@@ -47,7 +47,7 @@ def llama_history(report: Path, prompt: list[int], output_tokens: int) -> list[i
 @contextmanager
 def capture_logits(enabled: bool) -> Iterator[dict[str, int | str]]:
     """Digest the final target logits for every committed Decode position, outside timing."""
-    from mini_pd_engine.qwen4_graph import SegmentedDecode
+    from litemaas.qwen4_graph import SegmentedDecode
 
     result: dict[str, int | str] = {}
     if not enabled:
@@ -76,7 +76,7 @@ def capture_logits(enabled: bool) -> Iterator[dict[str, int | str]]:
 def capture_prefill() -> Iterator[dict[str, Any]]:
     """Hash Prefill outputs before Decode mutates the cache, outside timed requests."""
     from profile_qwen4_breakdown import snapshot
-    from mini_pd_engine import qwen4, qwen4_qsa
+    from litemaas import qwen4, qwen4_qsa
 
     result: dict[str, Any] = {}
     prefill = qwen4.prefill_prompt
@@ -190,7 +190,7 @@ def trace_decode(
     if segments is not None:
         segments.begin_request(cache)
         if segments.short is None:
-            from mini_pd_engine.qwen4_qsa import QSAIndexWorkspace, ReservedQSAKV
+            from litemaas.qwen4_qsa import QSAIndexWorkspace, ReservedQSAKV
 
             capacity = len(prompt) + output_tokens - 1
             if model.reserve_qsa_kv:
@@ -493,7 +493,7 @@ def main() -> None:
                     torch.cuda.synchronize()
                     return logits, cache
 
-                stack.enter_context(patch("mini_pd_engine.qwen4.prefill_prompt", clone_prompt))
+                stack.enter_context(patch("litemaas.qwen4.prefill_prompt", clone_prompt))
             modes = (False, True) if comparison else (False,)
             gdn_projections = gdn_q8_cache_projections(model.model) if args.compare_gdn_q8_cache else []
             tuned_experts = [m for m in model.model.modules() if isinstance(m, DiskExperts)] if compare_rows else []
@@ -507,7 +507,7 @@ def main() -> None:
                 candidate_segments.replays = 0
             layers = []
             if args.compare_qsa_shared_q8:
-                from mini_pd_engine.qwen4_qsa import SingleTokenQSA
+                from litemaas.qwen4_qsa import SingleTokenQSA
 
                 layers = [m for m in model.model.modules() if isinstance(m, SingleTokenQSA) and m.joined_kv is not None]
                 if not layers:
@@ -516,8 +516,8 @@ def main() -> None:
             scalar_control = None
             scalar_projections = []
             if args.compare_scalar_kernels:
-                from mini_pd_engine.qwen4_graph import SegmentedDecode
-                from mini_pd_engine.qwen4_q8 import Q8Projection
+                from litemaas.qwen4_graph import SegmentedDecode
+                from litemaas.qwen4_q8 import Q8Projection
 
                 optimized_sparse = model.sparse_segments
                 scalar_control = SegmentedDecode(
@@ -543,8 +543,8 @@ def main() -> None:
 
             prefill_audits: list[dict[str, Any]] = []
             if args.compare_prefill:
-                from mini_pd_engine.qwen4_q8 import Q8Projection
-                from mini_pd_engine.qwen4_qsa import SingleTokenQSA
+                from litemaas.qwen4_q8 import Q8Projection
+                from litemaas.qwen4_qsa import SingleTokenQSA
 
                 qsa_modules = [m for m in model.model.modules() if isinstance(m, SingleTokenQSA) and m.indexed_prefill]
                 if require_qsa and (
@@ -555,7 +555,7 @@ def main() -> None:
                 dequant_modules = [m for m in model.model.modules() if isinstance(m, Q8Projection) and m.fused_prefill_dequant]
                 if "grouped" in candidates and not all(m.grouped_prefill for m in paired_modules):
                     raise RuntimeError("grouped Prefill requires pinned rocBLAS")
-                from mini_pd_engine.qwen4_gdn_prefill import PairedPrefillScanGraph
+                from litemaas.qwen4_gdn_prefill import PairedPrefillScanGraph
 
                 gdn_modules = [
                     m for m in model.model.modules() if isinstance(m, SingleTokenGatedDeltaNet) and m.fused_prefill
@@ -716,7 +716,7 @@ def main() -> None:
                     with ExitStack() as instrumentation:
                         if audit:
                             propose = audit_drafts(trials[0]["output_ids"])
-                            instrumentation.enter_context(patch("mini_pd_engine.qwen4.draft_suffix", propose))
+                            instrumentation.enter_context(patch("litemaas.qwen4.draft_suffix", propose))
                         trial = request(enabled)
                 profiles.append({
                     "audit_drafts": audit, "decode_logits": logits_digest,

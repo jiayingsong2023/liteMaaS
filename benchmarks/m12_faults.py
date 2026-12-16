@@ -10,9 +10,9 @@ import torch
 from m12_controls import CASES, LIMIT
 from m9_baseline import make_prompt
 from run_m12_multi import memory, verify_drain
-from mini_pd_engine import CapacityError
-from mini_pd_engine.qwen4_batch import BatchedDecode
-from mini_pd_engine.qwen4_runtime import Qwen4Runtime
+from litemaas import CapacityError
+from litemaas.qwen4_batch import BatchedDecode
+from litemaas.qwen4_runtime import Qwen4Runtime
 
 
 class InjectedError(RuntimeError):

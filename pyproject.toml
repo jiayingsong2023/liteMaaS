@@ -1,5 +1,5 @@
 [project]
-name = "mini-pd-engine"
+name = "liteMaaS"
 version = "0.0.5"
 description = "Single-device prefill and decode runtime"
 readme = "README.md"
@@ -17,9 +17,9 @@ dependencies = [
 ]
 
 [project.scripts]
-mini-pd-engine = "mini_pd_engine.cli:main"
-mini-pd-remote = "mini_pd_engine.remote.cli:main"
-mini-pd-openai = "mini_pd_engine.gateway:main"
+litemaas = "litemaas.cli:main"
+litemaas-remote = "litemaas.remote.cli:main"
+litemaas-openai = "litemaas.gateway:main"
 
 [dependency-groups]
 dev = ["pytest==9.0.2"]
@@ -32,7 +32,7 @@ build-backend = "setuptools.build_meta"
 where = ["src"]
 
 [tool.setuptools.package-data]
-"mini_pd_engine.remote" = ["*.proto"]
+"litemaas.remote" = ["*.proto"]
 
 [tool.uv]
 environments = ["sys_platform == 'linux' and platform_machine == 'x86_64' and platform_python_implementation == 'CPython'"]

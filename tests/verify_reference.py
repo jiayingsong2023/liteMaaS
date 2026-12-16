@@ -11,8 +11,8 @@ import torch
 import transformers
 from transformers import GenerationConfig, PreTrainedModel, PreTrainedTokenizerBase
 
-from mini_pd_engine.engine import generate
-from mini_pd_engine.model import MODEL_REVISION, encode_prompt, load_model
+from litemaas.engine import generate
+from litemaas.model import MODEL_REVISION, encode_prompt, load_model
 
 PROMPTS = (
     "Hello",

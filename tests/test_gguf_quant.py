@@ -4,7 +4,7 @@ import struct
 import pytest
 import torch
 
-from mini_pd_engine.gguf_quant import BLOCK_LAYOUTS, decode_blocks
+from litemaas.gguf_quant import BLOCK_LAYOUTS, decode_blocks
 
 
 def scalar_reference(block: bytes, kind: int) -> list[float]:

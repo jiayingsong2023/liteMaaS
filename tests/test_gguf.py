@@ -5,7 +5,7 @@ import struct
 
 import pytest
 
-from mini_pd_engine.gguf import GGUFError, GGUFShard, open_qwen4_gguf, read_gguf_header
+from litemaas.gguf import GGUFError, GGUFShard, open_qwen4_gguf, read_gguf_header
 
 
 def _string(value: str) -> bytes:
@@ -160,7 +160,7 @@ def test_prefetch_sorted_rows_cross_page_and_end_of_file(tmp_path: Path, monkeyp
 
 def test_ple_prefetch_preserves_gather_order_and_falls_back(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     import torch
-    from mini_pd_engine.qwen4 import GGUFWeights
+    from litemaas.qwen4 import GGUFWeights
 
     name = "per_layer_token_embd.weight"
     paths = [tmp_path/f"m-{index:05d}-of-00003.gguf" for index in range(1, 4)]

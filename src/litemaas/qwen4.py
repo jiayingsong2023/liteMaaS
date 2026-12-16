@@ -1064,7 +1064,7 @@ def main() -> int:
                 "expert_cache_bytes": model.experts.bytes,
             }, indent=2))
     except (KeyError, OSError, ValueError, RuntimeError) as error:
-        print(f"mini-pd-qwen4: {error}", file=sys.stderr)
+        print(f"litemaas-qwen4: {error}", file=sys.stderr)
         return 1
     return 0
 

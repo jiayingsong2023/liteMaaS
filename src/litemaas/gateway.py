@@ -163,7 +163,7 @@ def create_app(
         if split:
             values.update(active_ipc_slabs=stats.active_ipc_slabs, ipc_slab_bytes=stats.ipc_slab_bytes,
                           ipc_imports_total=stats.ipc_imports)
-        return "".join(f"mini_pd_{name}{label} {value}\n" for name, value in values.items())
+        return "".join(f"litemaas_{name}{label} {value}\n" for name, value in values.items())
 
     @app.post("/v1/chat/completions", response_model=None)
     async def chat(body: ChatRequest) -> StreamingResponse | dict[str, object]:
@@ -251,7 +251,7 @@ def create_app(
 
 def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--model-dir", default=os.environ.get("MINI_PD_MODEL_DIR"))
+    parser.add_argument("--model-dir", default=os.environ.get("LITEMAAS_MODEL_DIR"))
     parser.add_argument("--executor", default="127.0.0.1:50051")
     parser.add_argument("--prefill")
     parser.add_argument("--decode")

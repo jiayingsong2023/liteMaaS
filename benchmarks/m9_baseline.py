@@ -13,10 +13,10 @@ from unittest.mock import patch
 import torch
 import transformers
 
-from mini_pd_engine import qwen4, qwen4_qsa
-from mini_pd_engine.gguf import open_qwen4_gguf
-from mini_pd_engine.qwen4_graph import SegmentedDecode
-from mini_pd_engine.qwen4_sparse_graph import SparseQSAGraph
+from litemaas import qwen4, qwen4_qsa
+from litemaas.gguf import open_qwen4_gguf
+from litemaas.qwen4_graph import SegmentedDecode
+from litemaas.qwen4_sparse_graph import SparseQSAGraph
 from profile_qwen4_breakdown import snapshot
 
 
@@ -49,7 +49,7 @@ def load_model(args: argparse.Namespace, *, expert_pipe: Connection | None = Non
     with open_qwen4_gguf(args.model) as checkpoint:
         options = SETTINGS.copy()
         if expert_pipe is not None:
-            from mini_pd_engine.qwen4_weight_ipc import MAX_EXPERT_OFFER, import_experts
+            from litemaas.qwen4_weight_ipc import MAX_EXPERT_OFFER, import_experts
             shared = import_experts(expert_pipe.recv_bytes(MAX_EXPERT_OFFER), checkpoint, device)
             options["shared_experts"] = shared
         model = qwen4.load_reference(

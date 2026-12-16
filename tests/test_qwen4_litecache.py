@@ -8,8 +8,8 @@ from typing import Any
 import pytest
 import torch
 
-from mini_pd_engine.qwen4_litecache import CHUNK, LiteCache, prefix_keys
-from mini_pd_engine.qwen4_runtime import Qwen4Runtime
+from litemaas.qwen4_litecache import CHUNK, LiteCache, prefix_keys
+from litemaas.qwen4_runtime import Qwen4Runtime
 
 
 def test_chain_includes_parent_tenant_and_revision() -> None:
@@ -109,7 +109,7 @@ def test_exact_partial_longest_and_cross_tenant() -> None:
 
 @pytest.mark.parametrize("shared", [False, True])
 def test_restored_slot_preserves_graph_addresses_and_history(shared: bool) -> None:
-    from mini_pd_engine.qwen4_graph import RecurrentSegmentGraph, _state_tensors
+    from litemaas.qwen4_graph import RecurrentSegmentGraph, _state_tensors
 
     rt = engine(litecache_shared_pages=shared)
     emit(rt, [5] * CHUNK)
@@ -345,7 +345,7 @@ def test_shared_cache_eviction_pressure_and_failed_restore(monkeypatch: pytest.M
     assert not pool.active and sum(pool.refs) == pool.pinned_pages == 128
     assert emit(rt, p, "other") == 3
     rt.clear_litecache()
-    from mini_pd_engine.qwen4_connector import _Pack
+    from litemaas.qwen4_connector import _Pack
 
     def oom(*args: Any) -> None:
         raise torch.OutOfMemoryError("injected cache allocation failure")
@@ -390,7 +390,7 @@ def test_shared_unpack_oom_recomputes_from_empty_lease(monkeypatch: pytest.Monke
     def oom(*args: Any) -> None:
         raise torch.OutOfMemoryError("injected private clone failure")
 
-    monkeypatch.setattr("mini_pd_engine.qwen4_litecache._isolate_recurrent", oom)
+    monkeypatch.setattr("litemaas.qwen4_litecache._isolate_recurrent", oom)
     assert emit(rt, p) == 3
     stats = rt.stats()
     assert stats["prefix_hits"] == 0 and stats["prefix_misses"] == 2

@@ -10,8 +10,8 @@ import signal
 from statistics import median
 import sys
 
-from mini_pd_engine.remote.distributed import DeviceBudget, DistributedController
-from mini_pd_engine.tokenizer import MODEL_REVISION, load_tokenizer
+from litemaas.remote.distributed import DeviceBudget, DistributedController
+from litemaas.tokenizer import MODEL_REVISION, load_tokenizer
 
 from run_baseline import exact_prompt
 from run_resident_ipc import idle, ready
@@ -47,7 +47,7 @@ async def trial(
 ) -> dict[str, object]:
     initial = await samples(paths)
     command = [
-        sys.executable, "-m", "mini_pd_engine.remote.cli", "--model-dir", model_dir, "serve-pair",
+        sys.executable, "-m", "litemaas.remote.cli", "--model-dir", model_dir, "serve-pair",
         "--kv-transport", "hip-ipc", "--kv-mib", "192", "--prefill-chunk-tokens", "512", "--token-budget", "512",
         "--prefill-port", ADDRESSES[0].split(":")[1], "--decode-port", ADDRESSES[1].split(":")[1],
     ]

@@ -13,13 +13,13 @@ import pytest
 import torch
 from transformers import GenerationConfig, Qwen2Config, Qwen2ForCausalLM
 
-from mini_pd_engine import executor as executor_module
-from mini_pd_engine.executor import CapacityError
-from mini_pd_engine.paged_cache import PagedCache
-from mini_pd_engine.remote import runtime_pb2 as pb
-from mini_pd_engine.remote.distributed import DeviceBudget, DistributedController
-from mini_pd_engine.remote.runtime_pb2_grpc import ExecutorStub, KVTransferStub
-from mini_pd_engine.remote.service import Attempt, ExecutorService, serve
+from litemaas import executor as executor_module
+from litemaas.executor import CapacityError
+from litemaas.paged_cache import PagedCache
+from litemaas.remote import runtime_pb2 as pb
+from litemaas.remote.distributed import DeviceBudget, DistributedController
+from litemaas.remote.runtime_pb2_grpc import ExecutorStub, KVTransferStub
+from litemaas.remote.service import Attempt, ExecutorService, serve
 
 
 RPC_TIMEOUT = 5

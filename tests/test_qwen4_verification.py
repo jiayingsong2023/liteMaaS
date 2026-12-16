@@ -8,8 +8,8 @@ from typing import Any
 import pytest
 import torch
 
-from mini_pd_engine.qwen4 import ExpertCache, ReferenceModel, draft_suffix, generate
-from mini_pd_engine.qwen4_graph import SegmentedDecode
+from litemaas.qwen4 import ExpertCache, ReferenceModel, draft_suffix, generate
+from litemaas.qwen4_graph import SegmentedDecode
 
 
 def test_suffix_is_bounded_and_allows_overlap() -> None:
@@ -73,7 +73,7 @@ def test_greedy_verification_retries_from_committed_prefix_and_respects_eos(
     def prefill(*args: Any) -> tuple[torch.Tensor, object]:
         return torch.nn.functional.one_hot(torch.tensor([[1]]), 8), object()
 
-    monkeypatch.setattr("mini_pd_engine.qwen4.prefill_prompt", prefill)
+    monkeypatch.setattr("litemaas.qwen4.prefill_prompt", prefill)
     with pytest.raises(ValueError, match="verification"):
         generate(replace(model, supports_verification=False), [5], 25, verify_tokens=4)
     with pytest.raises(ValueError, match="verification"):
@@ -113,8 +113,8 @@ def test_checkpoint_preserves_graph_addresses_and_all_mutable_history() -> None:
 @pytest.mark.skipif(not torch.cuda.is_available() or not torch.version.hip, reason="requires ROCm")
 @pytest.mark.parametrize(("rows", "width"), [(260, 8192), (8192, 2048), (2048, 4096)])
 def test_verify_projection_preserves_each_row(rows: int, width: int) -> None:
-    from mini_pd_engine.qwen4_hyper import bf16_hyper_projection, inject_residual
-    from mini_pd_engine.qwen4_q8 import Q8Projection
+    from litemaas.qwen4_hyper import bf16_hyper_projection, inject_residual
+    from litemaas.qwen4_q8 import Q8Projection
 
     if torch.cuda.get_device_properties(0).gcnArchName.split(":")[0] != "gfx1151":
         pytest.skip("requires gfx1151")
@@ -172,7 +172,7 @@ def test_audit_forces_all_slots_and_digest_uses_committed_rows(monkeypatch: pyte
 
 
 def test_scalar_segment_accepts_positional_graph_blocks(monkeypatch: pytest.MonkeyPatch) -> None:
-    from mini_pd_engine import qwen4_hyper
+    from litemaas import qwen4_hyper
 
     def mix(x: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
         return x, x, torch.ones_like(x)

@@ -5,11 +5,11 @@ from math import prod
 import pytest
 import torch
 
-from mini_pd_engine import CapacityError
-from mini_pd_engine.executor import KVLayout
-from mini_pd_engine.remote import ipc
-from mini_pd_engine.remote.service import ExecutorService
-from mini_pd_engine.remote.transfer import TransferService, loopback
+from litemaas import CapacityError
+from litemaas.executor import KVLayout
+from litemaas.remote import ipc
+from litemaas.remote.service import ExecutorService
+from litemaas.remote.transfer import TransferService, loopback
 
 
 class Slab:

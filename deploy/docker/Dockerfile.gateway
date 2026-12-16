@@ -5,16 +5,16 @@ COPY --from=uv /uv /usr/local/bin/uv
 ENV UV_PYTHON_DOWNLOADS=never UV_LINK_MODE=copy PYTHONUNBUFFERED=1 PYTHONDONTWRITEBYTECODE=1
 WORKDIR /app
 COPY pyproject.toml uv.lock README.md ./
-RUN --mount=type=cache,id=mini-pd-gateway-uv,target=/root/.cache/uv,sharing=locked \
+RUN --mount=type=cache,id=litemaas-gateway-uv,target=/root/.cache/uv,sharing=locked \
     uv export --frozen --no-dev --no-emit-project --no-emit-package torch \
         --no-emit-package triton -o /tmp/gateway-requirements.txt \
     && uv venv .venv \
     && uv pip sync --python .venv/bin/python /tmp/gateway-requirements.txt
 COPY src ./src
-RUN --mount=type=cache,id=mini-pd-gateway-uv,target=/root/.cache/uv,sharing=locked \
+RUN --mount=type=cache,id=litemaas-gateway-uv,target=/root/.cache/uv,sharing=locked \
     uv pip install --python .venv/bin/python --no-deps . \
     && groupadd --gid 10001 engine \
     && useradd --uid 10001 --gid 10001 --create-home engine
 ENV PATH="/app/.venv/bin:${PATH}"
 USER 10001:10001
-CMD ["mini-pd-openai", "--help"]
+CMD ["litemaas-openai", "--help"]

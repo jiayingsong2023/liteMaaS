@@ -2,13 +2,13 @@ import pytest
 import torch
 from torch.nn.functional import scaled_dot_product_attention
 
-from mini_pd_engine.qwen4_qsa import indexed_attention
+from litemaas.qwen4_qsa import indexed_attention
 
 
 @pytest.mark.skipif(not torch.cuda.is_available() or not torch.version.hip, reason="requires ROCm")
 @pytest.mark.parametrize(("context", "budget", "tile"), [(163, 133, 16), (32_768, 2051, 64)])
 def test_indexed_qsa_prefill_matches_sdpa_across_split_tiles(context: int, budget: int, tile: int) -> None:
-    from mini_pd_engine.qwen4_qsa import indexed_prefill_attention
+    from litemaas.qwen4_qsa import indexed_prefill_attention
 
     if torch.cuda.get_device_properties(0).gcnArchName.split(":")[0] != "gfx1151":
         pytest.skip("requires gfx1151")
@@ -41,7 +41,7 @@ def test_indexed_qsa_prefill_matches_sdpa_across_split_tiles(context: int, budge
 def test_prefill_split_bits_and_workspace(layout: str, monkeypatch: pytest.MonkeyPatch) -> None:
     from typing import Any
 
-    from mini_pd_engine.qwen4_qsa import _prefill_indexed_split, indexed_prefill_attention
+    from litemaas.qwen4_qsa import _prefill_indexed_split, indexed_prefill_attention
 
     if torch.cuda.get_device_properties(0).gcnArchName.split(":")[0] != "gfx1151":
         pytest.skip("requires gfx1151")
@@ -131,7 +131,7 @@ def test_unpadded_index_history_survives_first_sparse_step(direct: bool) -> None
     qwen4 = pytest.importorskip("transformers.models.qwen4_moe.modeling_qwen4_moe")
     from transformers.cache_utils import Cache, DynamicCompressedLayer
 
-    from mini_pd_engine.qwen4_qsa import maintain_index_history, select_unpadded_indices
+    from litemaas.qwen4_qsa import maintain_index_history, select_unpadded_indices
 
     config = SimpleNamespace(
         indexer_n_heads=4, indexer_kv_heads=1, indexer_head_dim=16, indexer_budget=2048,
@@ -172,7 +172,7 @@ def test_unpadded_index_history_survives_first_sparse_step(direct: bool) -> None
 
 
 def test_qsa_index_workspace_keeps_only_complete_groups() -> None:
-    from mini_pd_engine.qwen4_qsa import QSAIndexWorkspace
+    from litemaas.qwen4_qsa import QSAIndexWorkspace
 
     workspace = QSAIndexWorkspace(16)
     all_groups = torch.arange(20, dtype=torch.bfloat16).view(1, 4, 5)
@@ -193,7 +193,7 @@ def test_qsa_index_workspace_keeps_only_complete_groups() -> None:
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="Triton requires a GPU")
 @torch.inference_mode()
 def test_qsa_index_optimization_preserves_scores_and_order_at_32k() -> None:
-    from mini_pd_engine.qwen4_qsa import QSAIndexWorkspace, _expand_index_groups, _rank_index_groups
+    from litemaas.qwen4_qsa import QSAIndexWorkspace, _expand_index_groups, _rank_index_groups
 
     rng = torch.Generator(device="cuda").manual_seed(888)
     pooled = torch.randn((1, 8192, 128), dtype=torch.bfloat16, device="cuda", generator=rng)
@@ -220,7 +220,7 @@ def test_qsa_index_optimization_preserves_scores_and_order_at_32k() -> None:
 def test_reserved_qsa_kv_keeps_prefix_and_indexed_attention_bits() -> None:
     from types import SimpleNamespace
 
-    from mini_pd_engine.qwen4_qsa import ReservedQSAKV
+    from litemaas.qwen4_qsa import ReservedQSAKV
 
     rng = torch.Generator(device="cuda").manual_seed(989)
     keys, values = (
@@ -259,7 +259,7 @@ def test_reserved_qsa_kv_keeps_prefix_and_indexed_attention_bits() -> None:
 
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="Triton requires a GPU")
 def test_qsa_shared_q8_input_preserves_projection_bits() -> None:
-    from mini_pd_engine.qwen4_q8 import Q8Projection, join_projections, qsa_qkv_from_shared_quantization
+    from litemaas.qwen4_q8 import Q8Projection, join_projections, qsa_qkv_from_shared_quantization
 
     if not torch.version.hip or torch.cuda.get_device_properties(0).gcnArchName.split(":")[0] != "gfx1151":
         pytest.skip("requires gfx1151")
@@ -297,7 +297,7 @@ def test_static_kv_uses_live_device_position() -> None:
 def test_sparse_graph_requires_pruning_and_respects_last_physical_slot() -> None:
     from types import SimpleNamespace
 
-    from mini_pd_engine.qwen4_graph import SegmentedDecode
+    from litemaas.qwen4_graph import SegmentedDecode
 
     config = SimpleNamespace(indexer_compress_ratio=4, indexer_budget=2048)
     body = SimpleNamespace(config=config, layers=[])
@@ -313,7 +313,7 @@ def test_sparse_graph_requires_pruning_and_respects_last_physical_slot() -> None
 @pytest.mark.skipif(not torch.cuda.is_available() or not torch.version.hip, reason="requires ROCm")
 @torch.inference_mode()
 def test_sparse_shared_gate_matches_ordered_fp32_accumulation() -> None:
-    from mini_pd_engine.qwen4_sparse_graph import shared_gate
+    from litemaas.qwen4_sparse_graph import shared_gate
 
     if torch.cuda.get_device_properties(0).gcnArchName.split(":")[0] != "gfx1151":
         pytest.skip("requires gfx1151")
@@ -341,7 +341,7 @@ def test_sparse_shared_gate_matches_ordered_fp32_accumulation() -> None:
 def test_sparse_normalize_rotate_preserves_bf16_roundings(heads: int, width: int, stride: int) -> None:
     from types import SimpleNamespace
 
-    from mini_pd_engine.qwen4_sparse_graph import normalize_rotate
+    from litemaas.qwen4_sparse_graph import normalize_rotate
 
     rng = torch.Generator(device="cuda").manual_seed(809)
     norm = SimpleNamespace(weight=torch.randn(width, device="cuda", generator=rng).bfloat16(), eps=1e-6)
@@ -367,8 +367,8 @@ def test_sparse_graph_reseeds_mixed_prefixes_and_incomplete_groups() -> None:
     qwen4 = pytest.importorskip("transformers.models.qwen4_moe.modeling_qwen4_moe")
     from transformers.cache_utils import Cache, DynamicCompressedLayer
 
-    from mini_pd_engine.qwen4_qsa import SingleTokenQSA
-    from mini_pd_engine.qwen4_sparse_graph import SparseQSAGraph
+    from litemaas.qwen4_qsa import SingleTokenQSA
+    from litemaas.qwen4_sparse_graph import SparseQSAGraph
 
     if torch.cuda.get_device_properties(0).gcnArchName.split(":")[0] != "gfx1151":
         pytest.skip("requires gfx1151")
@@ -435,7 +435,7 @@ def test_sparse_graph_reseeds_mixed_prefixes_and_incomplete_groups() -> None:
 
 @pytest.mark.skipif(not torch.cuda.is_available() or not torch.version.hip, reason="requires ROCm")
 def test_sparse_shared_expert_addition_matches_torch() -> None:
-    from mini_pd_engine.qwen4_sparse_graph import add_shared
+    from litemaas.qwen4_sparse_graph import add_shared
 
     if torch.cuda.get_device_properties(0).gcnArchName.split(":")[0] != "gfx1151":
         pytest.skip("requires gfx1151")
@@ -453,7 +453,7 @@ def test_sparse_shared_expert_addition_matches_torch() -> None:
 def test_ordered_head_variance_matches_torch_before_and_after_rotation(heads: int, width: int, stride: int) -> None:
     from types import SimpleNamespace
 
-    from mini_pd_engine.qwen4_sparse_graph import _head_variance, normalize_rotate
+    from litemaas.qwen4_sparse_graph import _head_variance, normalize_rotate
 
     if torch.cuda.get_device_properties(0).gcnArchName.split(":")[0] != "gfx1151":
         pytest.skip("requires gfx1151 reduction layout")
@@ -479,7 +479,7 @@ def test_ordered_head_variance_matches_torch_before_and_after_rotation(heads: in
 
 
 def test_indexed_prefill_rejects_empty_prompt() -> None:
-    from mini_pd_engine.qwen4_qsa import indexed_prefill_attention
+    from litemaas.qwen4_qsa import indexed_prefill_attention
 
     q = torch.empty(1, 16, 0, 256, dtype=torch.bfloat16)
     kv = torch.empty(1, 2, 0, 256, dtype=torch.bfloat16)
@@ -488,7 +488,7 @@ def test_indexed_prefill_rejects_empty_prompt() -> None:
 
 
 def _check_prefill_scores(length: int, groups: int) -> None:
-    from mini_pd_engine.qwen4_qsa import _prefill_index_scores
+    from litemaas.qwen4_qsa import _prefill_index_scores
 
     rng = torch.Generator(device="cuda").manual_seed(113)
     q = torch.randn((1, length, 4, 128), generator=rng, device="cuda", dtype=torch.bfloat16)
@@ -504,7 +504,7 @@ def _check_prefill_groups(ties: bool) -> None:
     from transformers.cache_utils import Cache, DynamicCompressedLayer
     from transformers.models.qwen4_moe import modeling_qwen4_moe as qwen4
 
-    from mini_pd_engine.qwen4_qsa import prefill_indices
+    from litemaas.qwen4_qsa import prefill_indices
 
     config = SimpleNamespace(
         indexer_n_heads=4, indexer_kv_heads=1, indexer_head_dim=128, indexer_budget=2048,
@@ -537,7 +537,7 @@ def _check_prefill_groups(ties: bool) -> None:
 
 @torch.inference_mode()
 def _pinned_prefill_checks(rank: int, check_groups: bool) -> None:
-    from mini_pd_engine.qwen4 import configure_qwen4_blas
+    from litemaas.qwen4 import configure_qwen4_blas
 
     configure_qwen4_blas(torch.device("cuda", rank))
     torch.manual_seed(113)
@@ -561,7 +561,7 @@ def test_pinned_prefill_index_bits(check_groups: bool) -> None:
 
 
 def test_qsa_prefill_defaults_to_reference_indexer_without_pinned_blas() -> None:
-    from mini_pd_engine.qwen4_qsa import SingleTokenQSA
+    from litemaas.qwen4_qsa import SingleTokenQSA
 
     layer = torch.nn.Module()
     assert not SingleTokenQSA(layer, indexed_prefill=True).optimize_prefill

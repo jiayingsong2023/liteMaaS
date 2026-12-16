@@ -83,7 +83,7 @@ async def _serve_pair(args: argparse.Namespace) -> None:
         raise ValueError("pair requires two distinct loopback ports")
     if (args.share_weights or args.kv_transport == "hip-ipc") and args.device != "rocm":
         raise ValueError("HIP IPC requires ROCm")
-    common = [sys.executable, "-m", "mini_pd_engine.remote.cli",
+    common = [sys.executable, "-m", "litemaas.remote.cli",
               "--model-dir", args.model_dir, "serve", "--device", args.device, "--kv-mib", str(args.kv_mib),
               "--staging-mib", str(args.staging_mib), "--kv-block-size", str(args.kv_block_size),
               "--kv-transport", args.kv_transport]
@@ -174,7 +174,7 @@ async def _generate(args: argparse.Namespace) -> None:
 
 def main() -> int:
     parser = argparse.ArgumentParser(description="M3 gRPC executor and controller")
-    parser.add_argument("--model-dir", default=os.environ.get("MINI_PD_MODEL_DIR"))
+    parser.add_argument("--model-dir", default=os.environ.get("LITEMAAS_MODEL_DIR"))
     commands = parser.add_subparsers(dest="command", required=True)
     server = commands.add_parser("serve")
     pair = commands.add_parser("serve-pair")
@@ -211,7 +211,7 @@ def main() -> int:
         entry = {"serve": _serve, "serve-pair": _serve_pair}.get(args.command, _generate)
         asyncio.run(entry(args))
     except (ValueError, OSError, RuntimeError, TimeoutError, grpc.RpcError) as error:
-        print(f"mini-pd-remote: {error}", file=sys.stderr)
+        print(f"litemaas-remote: {error}", file=sys.stderr)
         return 1
     return 0
 

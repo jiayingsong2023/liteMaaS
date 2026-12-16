@@ -6,10 +6,10 @@ from statistics import median
 import torch
 from torch import nn
 
-from mini_pd_engine.qwen4 import PackedExpertCache, ReferenceModel
-from mini_pd_engine.qwen4_int8 import integer_projection, integer_q8_projection
-from mini_pd_engine.qwen4_q4k import resident_routing
-from mini_pd_engine.qwen4_sparse_graph import finish_mlp
+from litemaas.qwen4 import PackedExpertCache, ReferenceModel
+from litemaas.qwen4_int8 import integer_projection, integer_q8_projection
+from litemaas.qwen4_q4k import resident_routing
+from litemaas.qwen4_sparse_graph import finish_mlp
 
 
 def replay_ms(call: Callable[[], object], repeats: int) -> float:

@@ -1,4 +1,4 @@
-{{- define "mini-pd-engine.fullname" -}}
+{{- define "litemaas.fullname" -}}
 {{- if contains .Chart.Name .Release.Name -}}
 {{- .Release.Name | trunc 54 | trimSuffix "-" -}}
 {{- else -}}
@@ -6,19 +6,19 @@
 {{- end -}}
 {{- end -}}
 
-{{- define "mini-pd-engine.selector" -}}
+{{- define "litemaas.selector" -}}
 app.kubernetes.io/name: {{ .Chart.Name }}
 app.kubernetes.io/instance: {{ .Release.Name }}
 {{- end -}}
 
-{{- define "mini-pd-engine.modelVolume" -}}
+{{- define "litemaas.modelVolume" -}}
 - name: model
   hostPath:
     path: {{ required "model.hostPath must name the model directory on each selected node" .Values.model.hostPath | quote }}
     type: Directory
 {{- end -}}
 
-{{- define "mini-pd-engine.executorProbe" -}}
+{{- define "litemaas.executorProbe" -}}
 command:
   - python
   - -c
@@ -27,8 +27,8 @@ command:
 
     import grpc
 
-    from mini_pd_engine.remote import runtime_pb2 as pb
-    from mini_pd_engine.remote.runtime_pb2_grpc import ExecutorStub
+    from litemaas.remote import runtime_pb2 as pb
+    from litemaas.remote.runtime_pb2_grpc import ExecutorStub
 
     with grpc.insecure_channel("127.0.0.1:50051") as channel:
         stub = ExecutorStub(channel)
@@ -36,7 +36,7 @@ command:
         if (
             info.role != "hybrid"
             or info.cache_budget_bytes <= 0
-            or info.model_revision != os.environ["MINI_PD_MODEL_REVISION"]
+            or info.model_revision != os.environ["LITEMAAS_MODEL_REVISION"]
         ):
             raise SystemExit(1)
 {{- end -}}

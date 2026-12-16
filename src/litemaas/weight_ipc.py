@@ -142,7 +142,7 @@ class WeightSlabs:
         payload = json.dumps(document).encode()
         if len(payload) > _MANIFEST_LIMIT:
             raise ValueError("IPC weight manifest exceeds size limit")
-        fd = os.memfd_create("mini-pd-weights", os.MFD_CLOEXEC | os.MFD_ALLOW_SEALING)
+        fd = os.memfd_create("litemaas-weights", os.MFD_CLOEXEC | os.MFD_ALLOW_SEALING)
         try:
             if os.write(fd, payload) != len(payload):
                 raise OSError("short write of IPC weight manifest")

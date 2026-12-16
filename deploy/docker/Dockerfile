@@ -35,7 +35,7 @@ ENV UV_PYTHON_DOWNLOADS=never \
 
 WORKDIR /app
 COPY pyproject.toml uv.lock README.md ./
-RUN --mount=type=cache,id=mini-pd-engine-uv,target=/root/.cache/uv,sharing=locked \
+RUN --mount=type=cache,id=litemaas-uv,target=/root/.cache/uv,sharing=locked \
     --mount=type=bind,from=rocm_wheels,target=/rocm-wheels,readonly \
     if find /rocm-wheels -maxdepth 1 -name '*.whl' -print -quit | grep -q .; then \
         uv export --frozen --no-dev --no-emit-project -o /tmp/requirements.lock >/dev/null \
@@ -46,7 +46,7 @@ RUN --mount=type=cache,id=mini-pd-engine-uv,target=/root/.cache/uv,sharing=locke
     else uv sync --frozen --no-dev --no-install-project --python /usr/bin/python3; fi
 
 COPY src ./src
-RUN --mount=type=cache,id=mini-pd-engine-uv,target=/root/.cache/uv,sharing=locked \
+RUN --mount=type=cache,id=litemaas-uv,target=/root/.cache/uv,sharing=locked \
     uv pip install --python .venv/bin/python --no-deps . \
     && groupadd --gid 10001 engine \
     && useradd --uid 10001 --gid 10001 --create-home engine
@@ -56,4 +56,4 @@ RUN ldconfig
 
 ENV PATH="/app/.venv/bin:${PATH}"
 USER 10001:10001
-CMD ["mini-pd-engine", "--help"]
+CMD ["litemaas", "--help"]

@@ -7,7 +7,7 @@ import pytest
 import torch
 from transformers import cache_utils
 
-from mini_pd_engine import qwen4_connector as connector
+from litemaas import qwen4_connector as connector
 
 CPU = torch.device("cpu")
 

@@ -1,6 +1,8 @@
-# mini-pd-engine
+# liteMaaS
 
-V0.0.5 interleaves chat requests on a single device through separate local Prefill and Decode queues. The model is Qwen2.5-0.5B-Instruct at revision `7ae557604adf67be50417f59c2c2f167def9a775`. The default backend uses BF16 on ROCm. The explicit CPU mode uses FP32.
+liteMaaS is a single-GPU inference project for AMD ROCm. It includes a Qwen2.5 chat service and an experimental Qwen4-35B-A3B Q4_K_M runtime with paged KV, continuous batching and tenant-scoped prefix reuse. The Qwen4 runtime has been tested on a Radeon 8060S. Its [mixed-load results](docs/verification.md#m135-mixed-service-replay) cover in-process requests. Qwen4 gateway integration is planned for M14.
+
+The default CLI runs Qwen2.5-0.5B-Instruct at revision `7ae557604adf67be50417f59c2c2f167def9a775` with separate Prefill and Decode queues. It uses BF16 on ROCm and FP32 in explicit CPU mode.
 
 [liteMaaS 实施路线图 M9–M25（中文）](docs/maas-roadmap.zh-CN.md) · [M9 验收](docs/verification.md#m9-qwen4-runtime) · [M10 分页 KV](docs/verification.md#m10-qwen4-paged-memory) · [M11 连续批处理](docs/verification.md#m11-batched-decode) · [M12 并发引擎验收](docs/maas-roadmap.zh-CN.md#m12) · [统一验收](docs/maas-roadmap.zh-CN.md#统一验收)
 
@@ -13,11 +15,17 @@ The retrospective covers the service and Qwen4 experiments, rejected changes, me
 Install Python 3.12 and ROCm on a supported AMD device, then run from this repository.
 
 ```bash
-uv sync
-uv run mini-pd-engine --prompt "Hello" --max-new-tokens 16
+git clone https://github.com/jiayingsong2023/liteMaaS.git
+cd liteMaaS
+uv sync --locked
+uv run litemaas --prompt "Hello" --max-new-tokens 16
 ```
 
-The CLI downloads the pinned model on first use if needed. Pass `--model-dir /path/to/Qwen2.5-0.5B-Instruct` or set `MINI_PD_MODEL_DIR` to use a local copy. The loader checks the weights, tokenizer, and configuration against the pinned SHA-256 digests. The CLI accepts up to 128 output tokens and a total context budget of 4,096 tokens after chat templating.
+The CLI downloads the pinned model on first use if needed. Pass `--model-dir /path/to/Qwen2.5-0.5B-Instruct` or set `LITEMAAS_MODEL_DIR` to use a local copy. The loader checks the weights, tokenizer, and configuration against the pinned SHA-256 digests. The CLI accepts up to 128 output tokens and a total context budget of 4,096 tokens after chat templating.
+
+### Upgrading an existing checkout
+
+Run `uv sync --locked` from the repository root. Use `import litemaas` in Python and the commands `litemaas`, `litemaas-remote` and `litemaas-openai`. Update model configuration to `LITEMAAS_MODEL_DIR`, monitoring queries to the `litemaas_` metric prefix, and deployment manifests to the [renamed Helm chart](deploy/helm/litemaas) and `litemaas.io/role` node label. Existing clusters are unchanged. The gRPC service keeps its original `mini_pd.v1.Executor` wire name for compatibility. Historical benchmark files retain the names used at measurement time.
 
 ## M2 Shared Runtime
 
@@ -32,11 +40,11 @@ Admission bounds active requests and reserves estimated KV payload bytes from th
 Run the Executor and the Controller in separate terminals. Both commands accept the same local snapshot path.
 
 ```bash
-uv run mini-pd-remote --model-dir /path/to/Qwen2.5-0.5B-Instruct serve --device rocm
+uv run litemaas-remote --model-dir /path/to/Qwen2.5-0.5B-Instruct serve --device rocm
 ```
 
 ```bash
-uv run mini-pd-remote --model-dir /path/to/Qwen2.5-0.5B-Instruct generate --prompt "Hello"
+uv run litemaas-remote --model-dir /path/to/Qwen2.5-0.5B-Instruct generate --prompt "Hello"
 ```
 
 The Controller loads the pinned tokenizer and watches the known Executor endpoint with a leased heartbeat. `SubmitPrefill` returns T1 and, when there is more to generate, the committed Handle. `SubmitDecode` claims that attempt and streams T2 onward in one RPC. The Python `Controller.generate()` async iterator exposes the token events. The CLI prints the completed text. The Executor holds all tensors and runs the model on one dedicated thread.
@@ -47,7 +55,7 @@ To regenerate checked-in gRPC bindings after editing the schema:
 
 ```bash
 uv run --with grpcio-tools==1.78.0 python -m grpc_tools.protoc -Isrc \
-  --python_out=src --grpc_python_out=src src/mini_pd_engine/remote/runtime.proto
+  --python_out=src --grpc_python_out=src src/litemaas/remote/runtime.proto
 ```
 
 ## M4 TCP KV transfer
@@ -55,14 +63,14 @@ uv run --with grpcio-tools==1.78.0 python -m grpc_tools.protoc -Isrc \
 Run a Prefill Executor, a Decode Executor, and one Controller on the same host. The verified workstation settings below use one Radeon 8060S, with two model copies and a combined physical-device budget of 8,192 MiB. The service uses loopback for both gRPC and TCP. Adjust the budget and device limits for the machine before running.
 
 ```bash
-export MINI_PD_MODEL_DIR=/path/to/Qwen2.5-0.5B-Instruct
+export LITEMAAS_MODEL_DIR=/path/to/Qwen2.5-0.5B-Instruct
 
 # Terminal 1
-uv run mini-pd-remote serve --role prefill --listen 127.0.0.1:50051 --kv-mib 128
+uv run litemaas-remote serve --role prefill --listen 127.0.0.1:50051 --kv-mib 128
 # Terminal 2
-uv run mini-pd-remote serve --role decode --listen 127.0.0.1:50052 --kv-mib 128
+uv run litemaas-remote serve --role decode --listen 127.0.0.1:50052 --kv-mib 128
 # Terminal 3
-uv run mini-pd-remote distribute --prefill 127.0.0.1:50051 \
+uv run litemaas-remote distribute --prefill 127.0.0.1:50051 \
   --decode 127.0.0.1:50052 --total-mib 8192 --fixed-mib 5120 \
   --prefill-kv-mib 128 --decode-kv-mib 128 --staging-mib 128 --prompt "Hello"
 ```
@@ -76,8 +84,8 @@ The HTTP Gateway accepts greedy, single-choice text requests at `POST /v1/chat/c
 Build the two images with Docker. The Gateway image runs tokenization and HTTP on CPU without PyTorch. The Executor image installs the pinned ROCm runtime packages and requires additional build disk space.
 
 ```bash
-docker build -f deploy/docker/Dockerfile -t mini-pd-engine:m5-rocm .
-docker build -f deploy/docker/Dockerfile.gateway -t mini-pd-engine:m5-cpu .
+docker build -f deploy/docker/Dockerfile -t litemaas:m5-rocm .
+docker build -f deploy/docker/Dockerfile.gateway -t litemaas:m5-cpu .
 ```
 
 If the AMD mirror is unreliable, download the pinned ROCm APT archives separately and pass `--build-context rocm_packages=/path/to/debs` to the Executor build. The Dockerfile checks each archive against SHA-256 from the signed APT index before installation. Pass `--build-context rocm_wheels=/path/to/wheels` to use downloaded AMD PyTorch and Triton wheels. The build checks their hashes against `uv.lock`.
@@ -85,17 +93,17 @@ If the AMD mirror is unreliable, download the pinned ROCm APT archives separatel
 On a Radeon 8060S lab host, export the path to a verified local model snapshot. The cluster script creates either two or four nodes and keeps a separate kubeconfig. Only the GPU agent receives the device mounts. The device plugin exposes one AMD GPU for the Executor to request.
 
 ```bash
-export MINI_PD_MODEL_DIR=/path/to/Qwen2.5-0.5B-Instruct
-export KUBECONFIG=/tmp/mini-pd-demo.kubeconfig
-deploy/k3d/create.sh mini-pd-demo "$MINI_PD_MODEL_DIR" "$KUBECONFIG" 2 32952
+export LITEMAAS_MODEL_DIR=/path/to/Qwen2.5-0.5B-Instruct
+export KUBECONFIG=/tmp/litemaas-demo.kubeconfig
+deploy/k3d/create.sh litemaas-demo "$LITEMAAS_MODEL_DIR" "$KUBECONFIG" 2 32952
 
 # Import only into the nodes that run each workload.
-docker save mini-pd-engine:m5-rocm | docker exec -i k3d-mini-pd-demo-agent-0 ctr -n k8s.io images import -
-docker save mini-pd-engine:m5-cpu | docker exec -i k3d-mini-pd-demo-server-0 ctr -n k8s.io images import -
+docker save litemaas:m5-rocm | docker exec -i k3d-litemaas-demo-agent-0 ctr -n k8s.io images import -
+docker save litemaas:m5-cpu | docker exec -i k3d-litemaas-demo-server-0 ctr -n k8s.io images import -
 
-helm upgrade --install mini-pd-engine deploy/helm/mini-pd-engine \
-  --namespace mini-pd --wait --timeout 180s
-kubectl -n mini-pd port-forward service/mini-pd-engine-gateway 8080:8080
+helm upgrade --install litemaas deploy/helm/litemaas \
+  --namespace litemaas --wait --timeout 180s
+kubectl -n litemaas port-forward service/litemaas-gateway 8080:8080
 ```
 
 In a second terminal run `python3 deploy/k3d/verify_http.py` to check health, JSON completion and SSE parity. Match the Executor supplemental group in Helm values to the group owning your AMD device nodes. For four-node placement, use node count `4`, import the CPU image into `agent-1`, and apply `values-k3d-four-node.yaml` when installing the chart.
@@ -109,7 +117,7 @@ MODEL_DIR=/path/to/Qwen2.5-0.5B-Instruct
 VRAM_FILE=/sys/bus/pci/devices/0000:c4:00.0/mem_info_vram_used
 
 # In a separate terminal, start forwarding the HTTP Gateway.
-kubectl -n mini-pd port-forward service/mini-pd-engine-gateway 38890:8080
+kubectl -n litemaas port-forward service/litemaas-gateway 38890:8080
 
 uv run --locked --offline python benchmarks/run_baseline.py gateway \
   --model-dir "$MODEL_DIR" --output /tmp/m6-gateway.json --vram-file "$VRAM_FILE"
@@ -118,7 +126,7 @@ uv run --locked --offline python benchmarks/run_baseline.py gateway \
 For the direct Executor baseline, run in the same ROCm image as the deployed Executor. From the repository root, set `MODEL_DIR` and `VRAM_FILE` as above, using an absolute model path. Set the image and render node to match the deployment and select the PCI VRAM file for that device.
 
 ```bash
-IMAGE=mini-pd-engine:m5-rocm-clean
+IMAGE=litemaas:m5-rocm-clean
 RENDER_NODE=/dev/dri/renderD128
 RESULT_DIR=$(mktemp -d)
 docker run --rm --pull=never --network=none --user "$(id -u):$(id -g)" \
@@ -147,7 +155,7 @@ TTFT measures the first nonempty text increment in both backends. The Gateway re
 
 ### Chunked Prefill and stability
 
-The local CLI and `mini-pd-remote serve` accept `--prefill-chunk-tokens` and `--token-budget`. The runtime keeps one KV allocation per prompt. It rotates unfinished Prefill requests between slices and samples T1 when the final slice completes. The budget caps input tokens per Forward and also caps the Decode burst while Prefill is waiting. Full-prompt Prefill is the default when both flags are omitted.
+The local CLI and `litemaas-remote serve` accept `--prefill-chunk-tokens` and `--token-budget`. The runtime keeps one KV allocation per prompt. It rotates unfinished Prefill requests between slices and samples T1 when the final slice completes. The budget caps input tokens per Forward and also caps the Decode burst while Prefill is waiting. Full-prompt Prefill is the default when both flags are omitted.
 
 In Helm, set `executor.prefillChunkTokens=512,executor.tokenBudget=512` on an Executor image built with M6 support. Use an M6 Gateway image to expose the effective limits and Prefill slice count in `/metrics`. The benchmark's corresponding flags configure the local Executor and verify the running settings for a Gateway run. Run the closed-loop benchmark for each configuration and execution path in isolation.
 
@@ -164,7 +172,7 @@ The open-loop run sends a seeded mix independently of request completion. It rec
 
 ## M7 Paged Cache
 
-The local CLI and `mini-pd-remote serve` use 16-token KV pages by default. Use `--kv-block-size` or the Helm override `executor.kvBlockSize` to change the page width. The Gateway exposes the configured page width and the number of free physical blocks in `/metrics`.
+The local CLI and `litemaas-remote serve` use 16-token KV pages by default. Use `--kv-block-size` or the Helm override `executor.kvBlockSize` to change the page width. The Gateway exposes the configured page width and the number of free physical blocks in `/metrics`.
 
 ```bash
 uv run --locked --offline python benchmarks/run_baseline.py local \
@@ -213,11 +221,11 @@ Use `--transport paired --rounds 6 --warmup-pairs 1 --tcp-kv-mib 13` for the 102
 Run the pair and Gateway in separate terminals in the same Pod or host loopback namespace. Start the Gateway after both Executor addresses are printed. The pair keeps both models loaded and supervises shutdown in Decode-then-Prefill order. Set `--kv-transport hip-ipc` to enable same-GPU IPC with BF16 paged KV. The default pair transport is TCP.
 
 ```bash
-uv run --locked --offline mini-pd-remote --model-dir "$MODEL_DIR" serve-pair \
+uv run --locked --offline litemaas-remote --model-dir "$MODEL_DIR" serve-pair \
   --kv-transport hip-ipc --kv-mib 256 --staging-mib 256 \
   --prefill-chunk-tokens 512 --token-budget 512
 
-uv run --locked --offline mini-pd-openai --model-dir "$MODEL_DIR" \
+uv run --locked --offline litemaas-openai --model-dir "$MODEL_DIR" \
   --prefill 127.0.0.1:50051 --decode 127.0.0.1:50052 \
   --total-mib 8192 --fixed-mib 5120 --prefill-kv-mib 256 --decode-kv-mib 256 --staging-mib 256 \
   --request-timeout 120
@@ -240,7 +248,7 @@ The runner starts the same split HTTP service for both transports, alternates tr
 Add `--share-weights` to `serve-pair` to load one BF16 weight copy for the pinned Qwen2.5-0.5B-Instruct snapshot. This option works independently of `--kv-transport`. The supervisor owns the allocation. Both workers bind their parameters to imported views, including the tied input embedding and output head. Each worker initializes its own RoPE buffers and retains its own execution state. Mount the existing model snapshot so the owner can read the verified safetensors file and each worker can load its model configuration.
 
 ```bash
-uv run --locked --offline mini-pd-remote --model-dir "$MODEL_DIR" serve-pair \
+uv run --locked --offline litemaas-remote --model-dir "$MODEL_DIR" serve-pair \
   --share-weights --kv-transport hip-ipc --kv-mib 192 \
   --prefill-chunk-tokens 512 --token-budget 512
 ```
@@ -260,7 +268,7 @@ uv run --locked --offline python benchmarks/run_shared_weights.py \
 Use the [Qwen4 overlay and model](#qwen4-q4_k_m-text-reference) below. The Qwen4 runtime is a Python API for a resident model. Each call to `advance()` runs one Prefill turn or one Decode token. Drive it from the creating thread on the same GPU stream. Keep the checkpoint open for the lifetime of the model.
 
 ```python
-from mini_pd_engine.qwen4_runtime import Qwen4Runtime
+from litemaas.qwen4_runtime import Qwen4Runtime
 
 # model is a Qwen4 ReferenceModel from load_reference().
 runtime = Qwen4Runtime(model, context_tokens=4096, max_active=2, token_budget=8192)
@@ -405,7 +413,7 @@ Keep the three model shards together. Overlay the Qwen4-capable Transformers ver
 uv pip install --target "$QWEN4_OVERLAY" -r \
   benchmarks/results/2026-12-11/qwen4-q4km/transformers-overlay.txt
 
-PYTHONPATH="$QWEN4_OVERLAY" uv run --locked --offline python -m mini_pd_engine.qwen4 \
+PYTHONPATH="$QWEN4_OVERLAY" uv run --locked --offline python -m litemaas.qwen4 \
   --model "$QWEN4_GGUF_FIRST_SHARD" --config "$QWEN4_CONFIG" \
   --token-ids 100,1200,456,25 --max-new-tokens 8 --expert-cache-mib 1024
 
@@ -484,7 +492,7 @@ The short QSA graph applies to batch-one requests with an input plus output budg
 
 For a 32K run, add `--context-tokens 32768 --prompt-tokens 32744 --output-tokens 24 --prefill-chunk-tokens 2048` to the native benchmark. Pass the same context, prompt and output lengths to the `--llama-server` invocation and omit the native Prefill chunk option.
 
-On gfx1151, add `--packed-expert-prefill --indexed-qsa-prefill` to the native runner to reuse the GPU-resident experts and attend directly to QSA's selected KV rows during Prefill. Both switches also work with the native `mini_pd_engine.qwen4` runner. [Prefill measurements](docs/verification.md#optimized-qwen4-prefill)
+On gfx1151, add `--packed-expert-prefill --indexed-qsa-prefill` to the native runner to reuse the GPU-resident experts and attend directly to QSA's selected KV rows during Prefill. Both switches also work with the native `litemaas.qwen4` runner. [Prefill measurements](docs/verification.md#optimized-qwen4-prefill)
 
 For eight-route BF16 Prefill on gfx1151, `--packed-expert-prefill` now processes two experts at a time for chunks of 2–2,048 tokens. Add `--fused-q8-prefill-dequant` for the tested Q8 path. The benchmark's `--compare-prefill` option runs a fresh Prefill for every request and checks first-token logits, cache state, Decode logits and ordered QSA selections before timing. [Paired expert results and reproduction](docs/verification.md#paired-resident-expert-prefill)
 
@@ -520,10 +528,10 @@ Use `--fused-q8-prefill-dequant` with Q8 projections to materialize the same BF1
 
 ```bash
 uv run pytest -q
-uv run python tests/verify_reference.py --device rocm --output /tmp/mini-pd-rocm.json
+uv run python tests/verify_reference.py --device rocm --output /tmp/litemaas-rocm.json
 ```
 
 The unit tests use a seeded model with small random weights. The reference script compares the pinned pretrained model against Hugging Face on each generated token and records the raw logits errors and the reference configuration.
 
-[Design v1.2](docs/design.md)
+[Design v1.1](Greenfield_PD_Inference_Engine_Design_v1.1.md) · [Design v1.2](Greenfield_PD_Inference_Engine_Design_v1.2.md) ·
 [Milestone verification](docs/verification.md)

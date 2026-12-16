@@ -1,7 +1,7 @@
 import pytest
 import torch
 
-from mini_pd_engine.qwen4_qsa import indexed_attention, indexed_prefill_attention
+from litemaas.qwen4_qsa import indexed_attention, indexed_prefill_attention
 
 
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="GPU")

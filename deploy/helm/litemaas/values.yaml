@@ -4,7 +4,7 @@ model:
   hostPath: /models/qwen
 
 executor:
-  image: mini-pd-engine:m5-rocm
+  image: litemaas:m5-rocm
   imagePullPolicy: Never
   device: rocm
   kvMiB: 128
@@ -15,16 +15,16 @@ executor:
     enabled: true
     resourceName: amd.com/gpu
   nodeSelector:
-    mini-pd-engine.io/role: gpu
+    litemaas.io/role: gpu
   resources: {}
   podSecurityContext:
     supplementalGroups: [992]
 
 gateway:
-  image: mini-pd-engine:m5-cpu
+  image: litemaas:m5-cpu
   imagePullPolicy: Never
   nodeSelector:
-    mini-pd-engine.io/role: control
+    litemaas.io/role: control
   resources: {}
   podSecurityContext: {}
 

@@ -7,7 +7,7 @@ from statistics import median
 
 import torch
 
-from mini_pd_engine.qwen4_int8 import _q8_grouped_matvec, quantize_q8_projection_input
+from litemaas.qwen4_int8 import _q8_grouped_matvec, quantize_q8_projection_input
 
 
 def probe(rows: int, width: int, rounds: int, device: torch.device) -> dict[str, object]:

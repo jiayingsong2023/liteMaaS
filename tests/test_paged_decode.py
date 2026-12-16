@@ -2,9 +2,9 @@ import pytest
 import torch
 from transformers import GenerationConfig, Qwen2Config, Qwen2ForCausalLM
 
-from mini_pd_engine.executor import SharedExecutor
-from mini_pd_engine.paged_attention import paged_decode
-from mini_pd_engine.paged_cache import PagedCache
+from litemaas.executor import SharedExecutor
+from litemaas.paged_attention import paged_decode
+from litemaas.paged_cache import PagedCache
 
 
 rocm = pytest.mark.skipif(not torch.version.hip or not torch.cuda.is_available(), reason="requires ROCm")

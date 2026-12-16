@@ -3,7 +3,7 @@
 import grpc
 import warnings
 
-from mini_pd_engine.remote import runtime_pb2 as mini__pd__engine_dot_remote_dot_runtime__pb2
+from litemaas.remote import runtime_pb2 as litemaas_dot_remote_dot_runtime__pb2
 
 GRPC_GENERATED_VERSION = '1.78.0'
 GRPC_VERSION = grpc.__version__
@@ -18,7 +18,7 @@ except ImportError:
 if _version_not_supported:
     raise RuntimeError(
         f'The grpc package installed is at version {GRPC_VERSION},'
-        + ' but the generated code in mini_pd_engine/remote/runtime_pb2_grpc.py depends on'
+        + ' but the generated code in litemaas/remote/runtime_pb2_grpc.py depends on'
         + f' grpcio>={GRPC_GENERATED_VERSION}.'
         + f' Please upgrade your grpc module to grpcio>={GRPC_GENERATED_VERSION}'
         + f' or downgrade your generated code using grpcio-tools<={GRPC_VERSION}.'
@@ -36,23 +36,23 @@ class ExecutorStub(object):
         """
         self.Describe = channel.unary_unary(
                 '/mini_pd.v1.Executor/Describe',
-                request_serializer=mini__pd__engine_dot_remote_dot_runtime__pb2.DescribeRequest.SerializeToString,
-                response_deserializer=mini__pd__engine_dot_remote_dot_runtime__pb2.Descriptor.FromString,
+                request_serializer=litemaas_dot_remote_dot_runtime__pb2.DescribeRequest.SerializeToString,
+                response_deserializer=litemaas_dot_remote_dot_runtime__pb2.Descriptor.FromString,
                 _registered_method=True)
         self.SubmitPrefill = channel.unary_unary(
                 '/mini_pd.v1.Executor/SubmitPrefill',
-                request_serializer=mini__pd__engine_dot_remote_dot_runtime__pb2.PrefillRequest.SerializeToString,
-                response_deserializer=mini__pd__engine_dot_remote_dot_runtime__pb2.PrefillResult.FromString,
+                request_serializer=litemaas_dot_remote_dot_runtime__pb2.PrefillRequest.SerializeToString,
+                response_deserializer=litemaas_dot_remote_dot_runtime__pb2.PrefillResult.FromString,
                 _registered_method=True)
         self.SubmitDecode = channel.unary_stream(
                 '/mini_pd.v1.Executor/SubmitDecode',
-                request_serializer=mini__pd__engine_dot_remote_dot_runtime__pb2.DecodeRequest.SerializeToString,
-                response_deserializer=mini__pd__engine_dot_remote_dot_runtime__pb2.TokenEvent.FromString,
+                request_serializer=litemaas_dot_remote_dot_runtime__pb2.DecodeRequest.SerializeToString,
+                response_deserializer=litemaas_dot_remote_dot_runtime__pb2.TokenEvent.FromString,
                 _registered_method=True)
         self.Cancel = channel.unary_unary(
                 '/mini_pd.v1.Executor/Cancel',
-                request_serializer=mini__pd__engine_dot_remote_dot_runtime__pb2.CancelRequest.SerializeToString,
-                response_deserializer=mini__pd__engine_dot_remote_dot_runtime__pb2.CancelResult.FromString,
+                request_serializer=litemaas_dot_remote_dot_runtime__pb2.CancelRequest.SerializeToString,
+                response_deserializer=litemaas_dot_remote_dot_runtime__pb2.CancelResult.FromString,
                 _registered_method=True)
 
 
@@ -88,23 +88,23 @@ def add_ExecutorServicer_to_server(servicer, server):
     rpc_method_handlers = {
             'Describe': grpc.unary_unary_rpc_method_handler(
                     servicer.Describe,
-                    request_deserializer=mini__pd__engine_dot_remote_dot_runtime__pb2.DescribeRequest.FromString,
-                    response_serializer=mini__pd__engine_dot_remote_dot_runtime__pb2.Descriptor.SerializeToString,
+                    request_deserializer=litemaas_dot_remote_dot_runtime__pb2.DescribeRequest.FromString,
+                    response_serializer=litemaas_dot_remote_dot_runtime__pb2.Descriptor.SerializeToString,
             ),
             'SubmitPrefill': grpc.unary_unary_rpc_method_handler(
                     servicer.SubmitPrefill,
-                    request_deserializer=mini__pd__engine_dot_remote_dot_runtime__pb2.PrefillRequest.FromString,
-                    response_serializer=mini__pd__engine_dot_remote_dot_runtime__pb2.PrefillResult.SerializeToString,
+                    request_deserializer=litemaas_dot_remote_dot_runtime__pb2.PrefillRequest.FromString,
+                    response_serializer=litemaas_dot_remote_dot_runtime__pb2.PrefillResult.SerializeToString,
             ),
             'SubmitDecode': grpc.unary_stream_rpc_method_handler(
                     servicer.SubmitDecode,
-                    request_deserializer=mini__pd__engine_dot_remote_dot_runtime__pb2.DecodeRequest.FromString,
-                    response_serializer=mini__pd__engine_dot_remote_dot_runtime__pb2.TokenEvent.SerializeToString,
+                    request_deserializer=litemaas_dot_remote_dot_runtime__pb2.DecodeRequest.FromString,
+                    response_serializer=litemaas_dot_remote_dot_runtime__pb2.TokenEvent.SerializeToString,
             ),
             'Cancel': grpc.unary_unary_rpc_method_handler(
                     servicer.Cancel,
-                    request_deserializer=mini__pd__engine_dot_remote_dot_runtime__pb2.CancelRequest.FromString,
-                    response_serializer=mini__pd__engine_dot_remote_dot_runtime__pb2.CancelResult.SerializeToString,
+                    request_deserializer=litemaas_dot_remote_dot_runtime__pb2.CancelRequest.FromString,
+                    response_serializer=litemaas_dot_remote_dot_runtime__pb2.CancelResult.SerializeToString,
             ),
     }
     generic_handler = grpc.method_handlers_generic_handler(
@@ -132,8 +132,8 @@ class Executor(object):
             request,
             target,
             '/mini_pd.v1.Executor/Describe',
-            mini__pd__engine_dot_remote_dot_runtime__pb2.DescribeRequest.SerializeToString,
-            mini__pd__engine_dot_remote_dot_runtime__pb2.Descriptor.FromString,
+            litemaas_dot_remote_dot_runtime__pb2.DescribeRequest.SerializeToString,
+            litemaas_dot_remote_dot_runtime__pb2.Descriptor.FromString,
             options,
             channel_credentials,
             insecure,
@@ -159,8 +159,8 @@ class Executor(object):
             request,
             target,
             '/mini_pd.v1.Executor/SubmitPrefill',
-            mini__pd__engine_dot_remote_dot_runtime__pb2.PrefillRequest.SerializeToString,
-            mini__pd__engine_dot_remote_dot_runtime__pb2.PrefillResult.FromString,
+            litemaas_dot_remote_dot_runtime__pb2.PrefillRequest.SerializeToString,
+            litemaas_dot_remote_dot_runtime__pb2.PrefillResult.FromString,
             options,
             channel_credentials,
             insecure,
@@ -186,8 +186,8 @@ class Executor(object):
             request,
             target,
             '/mini_pd.v1.Executor/SubmitDecode',
-            mini__pd__engine_dot_remote_dot_runtime__pb2.DecodeRequest.SerializeToString,
-            mini__pd__engine_dot_remote_dot_runtime__pb2.TokenEvent.FromString,
+            litemaas_dot_remote_dot_runtime__pb2.DecodeRequest.SerializeToString,
+            litemaas_dot_remote_dot_runtime__pb2.TokenEvent.FromString,
             options,
             channel_credentials,
             insecure,
@@ -213,8 +213,8 @@ class Executor(object):
             request,
             target,
             '/mini_pd.v1.Executor/Cancel',
-            mini__pd__engine_dot_remote_dot_runtime__pb2.CancelRequest.SerializeToString,
-            mini__pd__engine_dot_remote_dot_runtime__pb2.CancelResult.FromString,
+            litemaas_dot_remote_dot_runtime__pb2.CancelRequest.SerializeToString,
+            litemaas_dot_remote_dot_runtime__pb2.CancelResult.FromString,
             options,
             channel_credentials,
             insecure,
@@ -237,28 +237,28 @@ class KVTransferStub(object):
         """
         self.PrepareImport = channel.unary_unary(
                 '/mini_pd.v1.KVTransfer/PrepareImport',
-                request_serializer=mini__pd__engine_dot_remote_dot_runtime__pb2.PrepareImportRequest.SerializeToString,
-                response_deserializer=mini__pd__engine_dot_remote_dot_runtime__pb2.TransferStatus.FromString,
+                request_serializer=litemaas_dot_remote_dot_runtime__pb2.PrepareImportRequest.SerializeToString,
+                response_deserializer=litemaas_dot_remote_dot_runtime__pb2.TransferStatus.FromString,
                 _registered_method=True)
         self.ExportCache = channel.unary_unary(
                 '/mini_pd.v1.KVTransfer/ExportCache',
-                request_serializer=mini__pd__engine_dot_remote_dot_runtime__pb2.ExportCacheRequest.SerializeToString,
-                response_deserializer=mini__pd__engine_dot_remote_dot_runtime__pb2.ExportResult.FromString,
+                request_serializer=litemaas_dot_remote_dot_runtime__pb2.ExportCacheRequest.SerializeToString,
+                response_deserializer=litemaas_dot_remote_dot_runtime__pb2.ExportResult.FromString,
                 _registered_method=True)
         self.CommitImport = channel.unary_unary(
                 '/mini_pd.v1.KVTransfer/CommitImport',
-                request_serializer=mini__pd__engine_dot_remote_dot_runtime__pb2.CommitImportRequest.SerializeToString,
-                response_deserializer=mini__pd__engine_dot_remote_dot_runtime__pb2.TransferStatus.FromString,
+                request_serializer=litemaas_dot_remote_dot_runtime__pb2.CommitImportRequest.SerializeToString,
+                response_deserializer=litemaas_dot_remote_dot_runtime__pb2.TransferStatus.FromString,
                 _registered_method=True)
         self.QueryTransfer = channel.unary_unary(
                 '/mini_pd.v1.KVTransfer/QueryTransfer',
-                request_serializer=mini__pd__engine_dot_remote_dot_runtime__pb2.TransferQuery.SerializeToString,
-                response_deserializer=mini__pd__engine_dot_remote_dot_runtime__pb2.TransferStatus.FromString,
+                request_serializer=litemaas_dot_remote_dot_runtime__pb2.TransferQuery.SerializeToString,
+                response_deserializer=litemaas_dot_remote_dot_runtime__pb2.TransferStatus.FromString,
                 _registered_method=True)
         self.AbortTransfer = channel.unary_unary(
                 '/mini_pd.v1.KVTransfer/AbortTransfer',
-                request_serializer=mini__pd__engine_dot_remote_dot_runtime__pb2.TransferQuery.SerializeToString,
-                response_deserializer=mini__pd__engine_dot_remote_dot_runtime__pb2.TransferStatus.FromString,
+                request_serializer=litemaas_dot_remote_dot_runtime__pb2.TransferQuery.SerializeToString,
+                response_deserializer=litemaas_dot_remote_dot_runtime__pb2.TransferStatus.FromString,
                 _registered_method=True)
 
 
@@ -300,28 +300,28 @@ def add_KVTransferServicer_to_server(servicer, server):
     rpc_method_handlers = {
             'PrepareImport': grpc.unary_unary_rpc_method_handler(
                     servicer.PrepareImport,
-                    request_deserializer=mini__pd__engine_dot_remote_dot_runtime__pb2.PrepareImportRequest.FromString,
-                    response_serializer=mini__pd__engine_dot_remote_dot_runtime__pb2.TransferStatus.SerializeToString,
+                    request_deserializer=litemaas_dot_remote_dot_runtime__pb2.PrepareImportRequest.FromString,
+                    response_serializer=litemaas_dot_remote_dot_runtime__pb2.TransferStatus.SerializeToString,
             ),
             'ExportCache': grpc.unary_unary_rpc_method_handler(
                     servicer.ExportCache,
-                    request_deserializer=mini__pd__engine_dot_remote_dot_runtime__pb2.ExportCacheRequest.FromString,
-                    response_serializer=mini__pd__engine_dot_remote_dot_runtime__pb2.ExportResult.SerializeToString,
+                    request_deserializer=litemaas_dot_remote_dot_runtime__pb2.ExportCacheRequest.FromString,
+                    response_serializer=litemaas_dot_remote_dot_runtime__pb2.ExportResult.SerializeToString,
             ),
             'CommitImport': grpc.unary_unary_rpc_method_handler(
                     servicer.CommitImport,
-                    request_deserializer=mini__pd__engine_dot_remote_dot_runtime__pb2.CommitImportRequest.FromString,
-                    response_serializer=mini__pd__engine_dot_remote_dot_runtime__pb2.TransferStatus.SerializeToString,
+                    request_deserializer=litemaas_dot_remote_dot_runtime__pb2.CommitImportRequest.FromString,
+                    response_serializer=litemaas_dot_remote_dot_runtime__pb2.TransferStatus.SerializeToString,
             ),
             'QueryTransfer': grpc.unary_unary_rpc_method_handler(
                     servicer.QueryTransfer,
-                    request_deserializer=mini__pd__engine_dot_remote_dot_runtime__pb2.TransferQuery.FromString,
-                    response_serializer=mini__pd__engine_dot_remote_dot_runtime__pb2.TransferStatus.SerializeToString,
+                    request_deserializer=litemaas_dot_remote_dot_runtime__pb2.TransferQuery.FromString,
+                    response_serializer=litemaas_dot_remote_dot_runtime__pb2.TransferStatus.SerializeToString,
             ),
             'AbortTransfer': grpc.unary_unary_rpc_method_handler(
                     servicer.AbortTransfer,
-                    request_deserializer=mini__pd__engine_dot_remote_dot_runtime__pb2.TransferQuery.FromString,
-                    response_serializer=mini__pd__engine_dot_remote_dot_runtime__pb2.TransferStatus.SerializeToString,
+                    request_deserializer=litemaas_dot_remote_dot_runtime__pb2.TransferQuery.FromString,
+                    response_serializer=litemaas_dot_remote_dot_runtime__pb2.TransferStatus.SerializeToString,
             ),
     }
     generic_handler = grpc.method_handlers_generic_handler(
@@ -349,8 +349,8 @@ class KVTransfer(object):
             request,
             target,
             '/mini_pd.v1.KVTransfer/PrepareImport',
-            mini__pd__engine_dot_remote_dot_runtime__pb2.PrepareImportRequest.SerializeToString,
-            mini__pd__engine_dot_remote_dot_runtime__pb2.TransferStatus.FromString,
+            litemaas_dot_remote_dot_runtime__pb2.PrepareImportRequest.SerializeToString,
+            litemaas_dot_remote_dot_runtime__pb2.TransferStatus.FromString,
             options,
             channel_credentials,
             insecure,
@@ -376,8 +376,8 @@ class KVTransfer(object):
             request,
             target,
             '/mini_pd.v1.KVTransfer/ExportCache',
-            mini__pd__engine_dot_remote_dot_runtime__pb2.ExportCacheRequest.SerializeToString,
-            mini__pd__engine_dot_remote_dot_runtime__pb2.ExportResult.FromString,
+            litemaas_dot_remote_dot_runtime__pb2.ExportCacheRequest.SerializeToString,
+            litemaas_dot_remote_dot_runtime__pb2.ExportResult.FromString,
             options,
             channel_credentials,
             insecure,
@@ -403,8 +403,8 @@ class KVTransfer(object):
             request,
             target,
             '/mini_pd.v1.KVTransfer/CommitImport',
-            mini__pd__engine_dot_remote_dot_runtime__pb2.CommitImportRequest.SerializeToString,
-            mini__pd__engine_dot_remote_dot_runtime__pb2.TransferStatus.FromString,
+            litemaas_dot_remote_dot_runtime__pb2.CommitImportRequest.SerializeToString,
+            litemaas_dot_remote_dot_runtime__pb2.TransferStatus.FromString,
             options,
             channel_credentials,
             insecure,
@@ -430,8 +430,8 @@ class KVTransfer(object):
             request,
             target,
             '/mini_pd.v1.KVTransfer/QueryTransfer',
-            mini__pd__engine_dot_remote_dot_runtime__pb2.TransferQuery.SerializeToString,
-            mini__pd__engine_dot_remote_dot_runtime__pb2.TransferStatus.FromString,
+            litemaas_dot_remote_dot_runtime__pb2.TransferQuery.SerializeToString,
+            litemaas_dot_remote_dot_runtime__pb2.TransferStatus.FromString,
             options,
             channel_credentials,
             insecure,
@@ -457,8 +457,8 @@ class KVTransfer(object):
             request,
             target,
             '/mini_pd.v1.KVTransfer/AbortTransfer',
-            mini__pd__engine_dot_remote_dot_runtime__pb2.TransferQuery.SerializeToString,
-            mini__pd__engine_dot_remote_dot_runtime__pb2.TransferStatus.FromString,
+            litemaas_dot_remote_dot_runtime__pb2.TransferQuery.SerializeToString,
+            litemaas_dot_remote_dot_runtime__pb2.TransferStatus.FromString,
             options,
             channel_credentials,
             insecure,

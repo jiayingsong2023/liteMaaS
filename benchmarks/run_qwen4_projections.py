@@ -9,10 +9,10 @@ from time import perf_counter_ns
 import torch
 from torch.nn.functional import linear
 
-from mini_pd_engine.gguf import open_qwen4_gguf
-from mini_pd_engine.qwen4 import GGUFWeights
-from mini_pd_engine.qwen4_q8 import Q8Projection, load_q8_projection
-from mini_pd_engine.qwen4_weights import materialize_weight, qwen4_weight_plan
+from litemaas.gguf import open_qwen4_gguf
+from litemaas.qwen4 import GGUFWeights
+from litemaas.qwen4_q8 import Q8Projection, load_q8_projection
+from litemaas.qwen4_weights import materialize_weight, qwen4_weight_plan
 
 
 def measure(call: Callable[[], torch.Tensor], rounds: int) -> list[float]:

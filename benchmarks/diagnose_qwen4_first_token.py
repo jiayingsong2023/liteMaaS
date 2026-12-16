@@ -14,7 +14,7 @@ from unittest.mock import patch
 
 import torch
 
-from mini_pd_engine import qwen4
+from litemaas import qwen4
 import run_qwen4_decode
 
 

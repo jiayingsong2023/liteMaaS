@@ -19,10 +19,10 @@ from m12_arrivals import recipe, references
 from m12_controls import metadata
 from m12_faults import InjectedError
 from run_m12_multi import memory, verify_drain
-from mini_pd_engine import CapacityError
-from mini_pd_engine.qwen4 import GGUFWeights, ReferenceModel
-from mini_pd_engine.qwen4_batch import BatchedDecode
-from mini_pd_engine.qwen4_runtime import Qwen4Runtime, RequestState
+from litemaas import CapacityError
+from litemaas.qwen4 import GGUFWeights, ReferenceModel
+from litemaas.qwen4_batch import BatchedDecode
+from litemaas.qwen4_runtime import Qwen4Runtime, RequestState
 
 
 def workload(seed: int) -> list[str]:

@@ -7,10 +7,10 @@ from typing import Any
 import pytest
 import torch
 
-from mini_pd_engine import CapacityError, qwen4_runtime as rt
-from mini_pd_engine.cache import CacheManager
-from mini_pd_engine.qwen4 import ReferenceModel, generate
-from mini_pd_engine.qwen4_graph import SegmentedDecode, ShortQSAWorkspace
+from litemaas import CapacityError, qwen4_runtime as rt
+from litemaas.cache import CacheManager
+from litemaas.qwen4 import ReferenceModel, generate
+from litemaas.qwen4_graph import SegmentedDecode, ShortQSAWorkspace
 
 
 class Tiny:

@@ -11,7 +11,7 @@ import transformers
 
 from m9_baseline import CHUNK, SETTINGS, load_model, make_prompt
 from run_m11 import trial
-from mini_pd_engine.qwen4_runtime import Qwen4Runtime
+from litemaas.qwen4_runtime import Qwen4Runtime
 
 
 CASES = {f"s{i}": (2113, 201+i) for i in range(8)} | {"long": (32253, 113)}

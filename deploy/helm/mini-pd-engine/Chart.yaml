@@ -1,6 +1,0 @@
-apiVersion: v2
-name: mini-pd-engine
-description: Mini PD Engine shared executor and OpenAI-compatible gateway
-type: application
-version: 0.1.0
-appVersion: "0.0.5"

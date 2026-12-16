@@ -14,7 +14,7 @@ from statistics import median
 import torch
 import torch.nn.functional as F
 
-from mini_pd_engine.paged_cache import BlockPool, PagedCache
+from litemaas.paged_cache import BlockPool, PagedCache
 
 
 PAGE_SIZE = 16
@@ -113,7 +113,7 @@ def profile(length: int, warmup: int, rounds: int, batch: int, *, direct: bool =
         "gather_sdpa": measure(lambda _: gather_sdpa, warmup, rounds, batch),
     }
     if direct:
-        from mini_pd_engine.paged_attention import paged_decode
+        from litemaas.paged_attention import paged_decode
 
         def direct_attention(_: int) -> torch.Tensor:
             return paged_decode(query, cache.pool._layer(0), cache._device_table(), length, 1 / 8)

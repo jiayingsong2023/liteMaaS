@@ -7,9 +7,9 @@ from time import perf_counter_ns
 
 import torch
 
-from mini_pd_engine.gguf import open_qwen4_gguf
-from mini_pd_engine.qwen4 import DiskExperts, ExpertCache, GGUFWeights, PackedExpertCache
-from mini_pd_engine.qwen4_weights import qwen4_weight_plan
+from litemaas.gguf import open_qwen4_gguf
+from litemaas.qwen4 import DiskExperts, ExpertCache, GGUFWeights, PackedExpertCache
+from litemaas.qwen4_weights import qwen4_weight_plan
 
 EXPERT_IDS = [37, 15, 230, 4, 190, 222, 54, 100]
 SEED = 20261211

@@ -4,8 +4,8 @@ import pytest
 from pydantic import ValidationError
 from transformers import PreTrainedTokenizerBase
 
-from mini_pd_engine.gateway import ChatRequest, TextOutput, frame
-from mini_pd_engine.remote.runtime_pb2 import TokenEvent
+from litemaas.gateway import ChatRequest, TextOutput, frame
+from litemaas.remote.runtime_pb2 import TokenEvent
 
 
 def test_stream_keeps_incomplete_utf8_until_tokenizer_completes_character() -> None:

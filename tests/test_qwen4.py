@@ -7,10 +7,10 @@ import pytest
 import torch
 from torch import nn
 
-from mini_pd_engine.qwen4 import (
+from litemaas.qwen4 import (
     BLASPolicy, DiskExperts, ExpertCache, PackedExpertCache, ReferenceModel, configure_qwen4_blas, generate,
 )
-from mini_pd_engine.qwen4_weights import TensorRows, WeightSpec, materialize_weight
+from litemaas.qwen4_weights import TensorRows, WeightSpec, materialize_weight
 
 
 @pytest.mark.parametrize(("device", "hip", "policy", "pinned"), (
@@ -38,7 +38,7 @@ def test_qwen4_blas_policy_at_process_start(
 @pytest.mark.skipif(not torch.cuda.is_available() or not torch.version.hip, reason="requires ROCm")
 @pytest.mark.parametrize(("rows", "width"), ((12288, 2048), (2048, 4096)))
 def test_gdn_q8_global_cache_preserves_projection_bits(rows: int, width: int) -> None:
-    from mini_pd_engine.qwen4_int8 import integer_q8_projection
+    from litemaas.qwen4_int8 import integer_q8_projection
 
     if torch.cuda.get_device_properties(0).gcnArchName.split(":")[0] != "gfx1151":
         pytest.skip("requires gfx1151")
@@ -77,8 +77,8 @@ def test_expert_pair_decodes_only_the_selected_expert() -> None:
 
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="Triton requires a GPU")
 def test_packed_expert_prefill_preserves_reference_bfloat16_outputs() -> None:
-    from mini_pd_engine.gguf_quant import decode_blocks
-    from mini_pd_engine.qwen4_prefill import packed_expert_prefill, unpack_experts
+    from litemaas.gguf_quant import decode_blocks
+    from litemaas.qwen4_prefill import packed_expert_prefill, unpack_experts
 
     rng = torch.Generator().manual_seed(43)
     width = intermediate = 256
@@ -241,7 +241,7 @@ def test_resident_slots_transpose_packed_parts_into_expert_order() -> None:
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="Triton requires a GPU")
 @pytest.mark.parametrize("ids", [[21, 1, 4], [4, 15, 3, 6, 14, 8, 2, 0]])
 def test_device_routing_preserves_sorted_slots_and_scores(ids: list[int]) -> None:
-    from mini_pd_engine.qwen4_q4k import resident_routing
+    from litemaas.qwen4_q4k import resident_routing
 
     base = 39 * 256
     ordered = sorted(enumerate(ids), key=lambda entry: entry[1])
@@ -253,8 +253,8 @@ def test_device_routing_preserves_sorted_slots_and_scores(ids: list[int]) -> Non
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="Triton requires a GPU")
 @pytest.mark.parametrize(("width", "intermediate", "routes"), [(512, 256, 3), (2048, 512, 8)])
 def test_q4k_expert_matvec_matches_bfloat16_reference(width: int, intermediate: int, routes: int) -> None:
-    from mini_pd_engine.gguf_quant import decode_blocks
-    from mini_pd_engine.qwen4_q4k import packed_expert_forward
+    from litemaas.gguf_quant import decode_blocks
+    from litemaas.qwen4_q4k import packed_expert_forward
 
     capacity = routes + 1
     gate_blocks = 2 * intermediate * (width // 256)
@@ -282,9 +282,9 @@ def test_q4k_expert_matvec_matches_bfloat16_reference(width: int, intermediate: 
 
 @pytest.mark.parametrize("operation", ["identity", "qkv", "v_rows", "v_columns"])
 def test_q8_projection_preserves_weight_mapping(operation: str) -> None:
-    from mini_pd_engine.gguf import TensorInfo
-    from mini_pd_engine.gguf_quant import decode_blocks
-    from mini_pd_engine.qwen4_q8 import load_q8_projection
+    from litemaas.gguf import TensorInfo
+    from litemaas.gguf_quant import decode_blocks
+    from litemaas.qwen4_q8 import load_q8_projection
 
     width = 128
     rows = 132 if operation == "qkv" else 128
@@ -310,7 +310,7 @@ def test_q8_projection_preserves_weight_mapping(operation: str) -> None:
 
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="Triton requires a GPU")
 def test_fused_q8_prefill_dequant_preserves_weight_bits_and_projection() -> None:
-    from mini_pd_engine.qwen4_q8 import Q8Projection, dequantize_prefill_weight
+    from litemaas.qwen4_q8 import Q8Projection, dequantize_prefill_weight
 
     rng = torch.Generator().manual_seed(923)
     codes = torch.randint(-128, 128, (19, 128), generator=rng, dtype=torch.int8).to("cuda")
@@ -329,7 +329,7 @@ def test_fused_q8_prefill_dequant_preserves_weight_bits_and_projection() -> None
 
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="Triton requires a GPU")
 def test_q8_prefill_dequant_exhausts_finite_scales_and_codes() -> None:
-    from mini_pd_engine.qwen4_q8 import dequantize_prefill_weight
+    from litemaas.qwen4_q8 import dequantize_prefill_weight
 
     bits = torch.arange(65536, dtype=torch.int32, device="cuda")
     scale = bits[(bits & 0x7C00) != 0x7C00].to(torch.int16).view(torch.float16)
@@ -344,7 +344,7 @@ def test_q8_prefill_dequant_exhausts_finite_scales_and_codes() -> None:
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="Triton requires a GPU")
 @pytest.mark.parametrize(("rows", "width"), [(13, 128), (2048, 4096)])
 def test_q8_gpu_projection_matches_bfloat16_linear(rows: int, width: int) -> None:
-    from mini_pd_engine.qwen4_q8 import Q8Projection
+    from litemaas.qwen4_q8 import Q8Projection
 
     device = torch.device("cuda", 0)
     generator = torch.Generator().manual_seed(18)
@@ -359,7 +359,7 @@ def test_q8_gpu_projection_matches_bfloat16_linear(rows: int, width: int) -> Non
 
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="Triton requires a GPU")
 def test_fused_gdn_recurrence_tracks_float32_reference_state() -> None:
-    from mini_pd_engine.qwen4_gdn import recurrent_step
+    from litemaas.qwen4_gdn import recurrent_step
 
     device = torch.device("cuda", 0)
     rng = torch.Generator().manual_seed(271)
@@ -392,7 +392,7 @@ def test_fused_gdn_recurrence_tracks_float32_reference_state() -> None:
 @pytest.mark.skipif(not torch.cuda.is_available() or not torch.version.hip, reason="requires ROCm")
 @pytest.mark.parametrize("sigmoid", (False, True))
 def test_fused_gdn_output_norm_preserves_bf16_bits(sigmoid: bool) -> None:
-    from mini_pd_engine.qwen4_gdn import decode_output_norm
+    from litemaas.qwen4_gdn import decode_output_norm
 
     if torch.cuda.get_device_properties(0).gcnArchName.split(":")[0] != "gfx1151":
         pytest.skip("requires gfx1151")
@@ -412,7 +412,7 @@ def test_fused_gdn_output_norm_preserves_bf16_bits(sigmoid: bool) -> None:
 
 @pytest.mark.skipif(not torch.cuda.is_available() or not torch.version.hip, reason="requires ROCm")
 def test_integer_expert_row_tuning_preserves_fp32_and_bf16_bits() -> None:
-    from mini_pd_engine.qwen4_int8 import integer_projection
+    from litemaas.qwen4_int8 import integer_projection
 
     if torch.cuda.get_device_properties(0).gcnArchName.split(":")[0] != "gfx1151":
         pytest.skip("requires gfx1151")
@@ -441,7 +441,7 @@ def test_integer_expert_row_tuning_preserves_fp32_and_bf16_bits() -> None:
 
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="Triton requires a GPU")
 def test_gdn_pairwise_decay_fusion_is_bitwise_equal() -> None:
-    from mini_pd_engine.qwen4_gdn_prefill import pairwise_decay_masked
+    from litemaas.qwen4_gdn_prefill import pairwise_decay_masked
 
     for seed, chunks, size in ((19, 1, 64), (23, 3, 64)):
         torch.manual_seed(seed)
@@ -454,7 +454,7 @@ def test_gdn_pairwise_decay_fusion_is_bitwise_equal() -> None:
 
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="Triton requires a GPU")
 def test_gdn_packed_reference_inputs_are_bitwise_equal() -> None:
-    from mini_pd_engine.qwen4_gdn_prefill import pack_reference_inputs
+    from litemaas.qwen4_gdn_prefill import pack_reference_inputs
 
     torch.manual_seed(731)
     batch, length, key_heads, value_heads, width = 1, 65, 2, 4, 128
@@ -484,7 +484,7 @@ def test_gdn_prefill_retains_state_across_chunks_and_decode() -> None:
     hf = pytest.importorskip("transformers.models.qwen4_moe.modeling_qwen4_moe")
     from transformers.cache_utils import DynamicCache
 
-    from mini_pd_engine.qwen4_gdn import SingleTokenGatedDeltaNet
+    from litemaas.qwen4_gdn import SingleTokenGatedDeltaNet
 
     config = hf.Qwen4MoeTextConfig(
         hidden_size=128, num_hidden_layers=1, layer_types=["linear_attention"],
@@ -516,7 +516,7 @@ def test_gdn_prefill_retains_state_across_chunks_and_decode() -> None:
 def test_gdn_prefill_scan_graph_preserves_state_and_falls_back_for_short_inputs() -> None:
     if not torch.version.hip:
         pytest.skip("requires ROCm graph capture")
-    from mini_pd_engine.qwen4_gdn_prefill import PairedPrefillScanGraph, packed_reference_prefill
+    from litemaas.qwen4_gdn_prefill import PairedPrefillScanGraph, packed_reference_prefill
 
     torch.manual_seed(891)
     graph = PairedPrefillScanGraph()
@@ -542,7 +542,7 @@ def test_gdn_prefill_scan_graph_preserves_state_and_falls_back_for_short_inputs(
 
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="Triton requires a GPU")
 def test_joined_shared_expert_matches_separate_projections() -> None:
-    from mini_pd_engine.qwen4_q8 import JoinedSharedExpert, Q8Projection
+    from litemaas.qwen4_q8 import JoinedSharedExpert, Q8Projection
 
     class Shared(nn.Module):
         def __init__(self) -> None:
@@ -567,7 +567,7 @@ def test_joined_shared_expert_matches_separate_projections() -> None:
 @pytest.mark.skipif(not torch.cuda.is_available() or not torch.version.hip, reason="requires ROCm graph capture")
 @torch.inference_mode()
 def test_decode_block_graph_replays_fresh_input_and_preserves_residual_alias() -> None:
-    from mini_pd_engine.qwen4_graph import DecodeBlockGraph
+    from litemaas.qwen4_graph import DecodeBlockGraph
 
     class Block(nn.Module):
         def forward(self, x: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
@@ -585,7 +585,7 @@ def test_decode_block_graph_replays_fresh_input_and_preserves_residual_alias() -
 
 
 def test_recurrent_segments_stop_at_qsa_and_ple() -> None:
-    from mini_pd_engine.qwen4_graph import recurrent_segments
+    from litemaas.qwen4_graph import recurrent_segments
 
     layers = nn.ModuleList(nn.Module() for _ in range(7))
     for index, layer in enumerate(layers):
@@ -599,7 +599,7 @@ def test_recurrent_segments_stop_at_qsa_and_ple() -> None:
 @pytest.mark.skipif(not torch.cuda.is_available() or not torch.version.hip, reason="requires ROCm graph capture")
 @torch.inference_mode()
 def test_segment_replay_restores_capture_state_and_rebinds_new_requests() -> None:
-    from mini_pd_engine.qwen4_graph import RecurrentSegmentGraph
+    from litemaas.qwen4_graph import RecurrentSegmentGraph
 
     def cache_with(value: int) -> SimpleNamespace:
         state = SimpleNamespace(
@@ -659,8 +659,8 @@ def test_segment_replay_restores_capture_state_and_rebinds_new_requests() -> Non
 
 @pytest.mark.skipif(not torch.cuda.is_available() or not torch.version.hip, reason="requires ROCm")
 def test_integer_expert_matches_dequantized_int8_reference() -> None:
-    from mini_pd_engine.gguf_quant import decode_blocks
-    from mini_pd_engine.qwen4_int8 import integer_projection
+    from litemaas.gguf_quant import decode_blocks
+    from litemaas.qwen4_int8 import integer_projection
 
     if torch.cuda.get_device_properties(0).gcnArchName.split(":")[0] != "gfx1151":
         pytest.skip("requires gfx1151 integer dot product")
@@ -694,7 +694,7 @@ def test_integer_expert_matches_dequantized_int8_reference() -> None:
 @pytest.mark.skipif(not torch.cuda.is_available() or not torch.version.hip, reason="requires ROCm")
 @pytest.mark.parametrize(("rows", "width"), [(7, 512), (8193, 2048), (2048, 4096)])
 def test_integer_q8_projection_matches_dequantized_int8_reference(rows: int, width: int) -> None:
-    from mini_pd_engine.qwen4_int8 import integer_q8_projection
+    from litemaas.qwen4_int8 import integer_q8_projection
 
     if torch.cuda.get_device_properties(0).gcnArchName.split(":")[0] != "gfx1151":
         pytest.skip("requires gfx1151 integer dot product")
@@ -716,7 +716,7 @@ def test_integer_q8_projection_matches_dequantized_int8_reference(rows: int, wid
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="requires a visible GPU")
 @pytest.mark.parametrize("gemv", [False, True])
 def test_fused_hyper_connection_preserves_branch_gates_and_prefill(gemv: bool) -> None:
-    from mini_pd_engine.qwen4_hyper import FusedHyperConnection
+    from litemaas.qwen4_hyper import FusedHyperConnection
 
     class Hyper(nn.Module):
         def __init__(self) -> None:
@@ -768,7 +768,7 @@ def test_fused_hyper_connection_preserves_branch_gates_and_prefill(gemv: bool) -
 @pytest.mark.parametrize("normalize", [False, True])
 @torch.inference_mode()
 def test_single_token_router_preserves_selection_and_scores(normalize: bool) -> None:
-    from mini_pd_engine.qwen4 import SingleTokenRouter
+    from litemaas.qwen4 import SingleTokenRouter
 
     class Router(nn.Module):
         def __init__(self) -> None:
@@ -804,7 +804,7 @@ def test_single_token_router_preserves_selection_and_scores(normalize: bool) -> 
 
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="Triton requires a GPU")
 def test_single_token_router_breaks_cutoff_ties_by_expert_id() -> None:
-    from mini_pd_engine.qwen4_q4k import single_token_topk
+    from litemaas.qwen4_q4k import single_token_topk
 
     logits = torch.zeros((1, 256), device="cuda", dtype=torch.bfloat16)
     scores, ids = single_token_topk(logits, 8, normalize=True)
@@ -814,7 +814,7 @@ def test_single_token_router_breaks_cutoff_ties_by_expert_id() -> None:
 
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="requires a visible GPU")
 def test_residual_injection_preserves_bfloat16_rounding() -> None:
-    from mini_pd_engine.qwen4_hyper import inject_residual
+    from litemaas.qwen4_hyper import inject_residual
 
     block = torch.randn((1, 1, 409), device="cuda", dtype=torch.bfloat16)
     residual = torch.randn((1, 1, 1636), device="cuda", dtype=torch.bfloat16)
@@ -825,7 +825,7 @@ def test_residual_injection_preserves_bfloat16_rounding() -> None:
 
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="requires a visible GPU")
 def test_fused_gdn_gates_match_linear_projections() -> None:
-    from mini_pd_engine.qwen4_gdn import decode_gates
+    from litemaas.qwen4_gdn import decode_gates
 
     hidden = torch.randn((1, 1, 2048), device="cuda", dtype=torch.bfloat16)
     alpha, beta = (torch.randn((32, 2048), device="cuda", dtype=hidden.dtype) / 32 for _ in range(2))
@@ -840,7 +840,7 @@ def test_fused_gdn_gates_match_linear_projections() -> None:
 
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="requires a visible GPU")
 def test_fused_gdn_convolution_advances_state_with_reference_math() -> None:
-    from mini_pd_engine.qwen4_gdn import decode_convolution
+    from litemaas.qwen4_gdn import decode_convolution
 
     channels = 131
     x = torch.randn((1, channels, 1), device="cuda", dtype=torch.bfloat16)
@@ -857,7 +857,7 @@ def test_fused_gdn_convolution_advances_state_with_reference_math() -> None:
 
 
 def test_host_ple_hash_preserves_signed_remainder_and_eos() -> None:
-    from mini_pd_engine.qwen4 import ple_row_ids
+    from litemaas.qwen4 import ple_row_ids
 
     eos = 9
     sizes = (31, 37, 41, 43)
@@ -878,7 +878,7 @@ def test_host_ple_hash_preserves_signed_remainder_and_eos() -> None:
 @pytest.mark.parametrize(("rows", "width"), [(8192, 256), (2048, 512), (512, 2048), (1024, 2048),
                                              (260, 8192), (256, 8192), (2048, 4096)])
 def test_wave_projection_matches_ordered_fp32_and_torch(rows: int, width: int) -> None:
-    from mini_pd_engine.qwen4_int8 import integer_q8_projection
+    from litemaas.qwen4_int8 import integer_q8_projection
 
     if torch.cuda.get_device_properties(0).gcnArchName.split(":")[0] != "gfx1151":
         pytest.skip("requires gfx1151 wave reduction order")
@@ -907,9 +907,9 @@ def test_wave_projection_matches_ordered_fp32_and_torch(rows: int, width: int) -
 @pytest.mark.skipif(not torch.cuda.is_available() or not torch.version.hip, reason="requires ROCm")
 @torch.inference_mode()
 def test_resident_mlp_reuses_q8_activations_and_preserves_order() -> None:
-    from mini_pd_engine.qwen4_q4k import packed_expert_forward, resident_routing
-    from mini_pd_engine.qwen4_q8 import JoinedSharedExpert, Q8Projection
-    from mini_pd_engine.qwen4_sparse_graph import decode_mlp
+    from litemaas.qwen4_q4k import packed_expert_forward, resident_routing
+    from litemaas.qwen4_q8 import JoinedSharedExpert, Q8Projection
+    from litemaas.qwen4_sparse_graph import decode_mlp
 
     if torch.cuda.get_device_properties(0).gcnArchName.split(":")[0] != "gfx1151":
         pytest.skip("requires gfx1151")

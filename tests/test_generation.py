@@ -6,7 +6,7 @@ import pytest
 import torch
 from transformers import GenerationConfig, Qwen2Config, Qwen2ForCausalLM
 
-from mini_pd_engine.engine import generate
+from litemaas.engine import generate
 
 
 @pytest.fixture(scope="module")

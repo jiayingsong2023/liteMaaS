@@ -13,9 +13,9 @@ import torch
 
 from m9_baseline import Audit, CHUNK, LENGTHS, _raw, check, load_model, make_prompt
 from run_m9 import drained, expected
-from mini_pd_engine.qwen4_batch import BatchedDecode
-from mini_pd_engine.qwen4_graph import _state_tensors
-from mini_pd_engine.qwen4_runtime import Qwen4Runtime, RequestState
+from litemaas.qwen4_batch import BatchedDecode
+from litemaas.qwen4_graph import _state_tensors
+from litemaas.qwen4_runtime import Qwen4Runtime, RequestState
 
 
 def checkpoint(state: RequestState) -> dict[str, str]:

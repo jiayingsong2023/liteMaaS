@@ -1,6 +1,6 @@
 # For the same node placements without a GPU device plugin.
 executor:
-  image: mini-pd-engine:m5-rocm
+  image: litemaas:m5-rocm
   device: cpu
   gpu:
     enabled: false

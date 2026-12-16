@@ -4,7 +4,7 @@ import pytest
 import torch
 from transformers import DynamicCache
 
-from mini_pd_engine.cache import CacheManager
+from litemaas.cache import CacheManager
 
 
 def test_handle_moves_ownership_without_copying_kv_storage() -> None:

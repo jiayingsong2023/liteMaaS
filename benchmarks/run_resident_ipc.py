@@ -16,9 +16,9 @@ from urllib.request import Request, urlopen
 import grpc
 from google.protobuf.json_format import MessageToDict
 
-from mini_pd_engine.remote import VERSION, runtime_pb2 as pb, runtime_pb2_grpc as rpc
-from mini_pd_engine.remote.distributed import DeviceBudget, DistributedController
-from mini_pd_engine.tokenizer import MODEL_ID, MODEL_REVISION, load_tokenizer
+from litemaas.remote import VERSION, runtime_pb2 as pb, runtime_pb2_grpc as rpc
+from litemaas.remote.distributed import DeviceBudget, DistributedController
+from litemaas.tokenizer import MODEL_ID, MODEL_REVISION, load_tokenizer
 
 from run_baseline import exact_prompt
 
@@ -164,7 +164,7 @@ async def trial(
                       for piece in (f"--{label}-mib", str(size))]
     common = ("--model-dir", args.model_dir)
     async with child(
-        "-m", "mini_pd_engine.remote.cli", *common, "serve-pair",
+        "-m", "litemaas.remote.cli", *common, "serve-pair",
         "--prefill-port", str(args.prefill_port), "--decode-port", str(args.decode_port),
         "--kv-mib", str(KV_MIB), "--staging-mib", str(STAGING_MIB),
         "--prefill-chunk-tokens", "512", "--token-budget", "512", "--kv-transport", mode,
@@ -173,7 +173,7 @@ async def trial(
         assert [s.role for s in before] == ["prefill", "decode"]
         assert all(s.kv_transport == mode for s in before)
         async with child(
-            "-m", "mini_pd_engine.gateway", *common, "--prefill", addresses[0], "--decode", addresses[1],
+            "-m", "litemaas.gateway", *common, "--prefill", addresses[0], "--decode", addresses[1],
             "--port", str(args.http_port), "--request-timeout", str(REQUEST_TIMEOUT), *budget_options,
         ) as gateway:
             async with asyncio.timeout(45):

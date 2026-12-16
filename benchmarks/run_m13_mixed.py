@@ -13,8 +13,8 @@ from m12_arrivals import plan, recipe, references
 from m12_controls import metadata
 from run_m12_multi import execute, verify_drain
 from run_m13 import PrefixAudit, compare, idle
-from mini_pd_engine.qwen4_litecache import LiteCache
-from mini_pd_engine.qwen4_runtime import Qwen4Runtime
+from litemaas.qwen4_litecache import LiteCache
+from litemaas.qwen4_runtime import Qwen4Runtime
 
 MODES = ("off", "private", "shared", "slru")
 CAPACITY = 2 << 30

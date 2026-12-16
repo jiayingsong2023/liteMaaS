@@ -6,10 +6,10 @@ import struct
 import pytest
 import torch
 
-from mini_pd_engine.gguf import Qwen4GGUF, open_qwen4_gguf
-from mini_pd_engine.qwen4 import GGUFWeights, PackedExpertCache, ReferenceModel
-from mini_pd_engine.qwen4_weight_ipc import MAX_EXPERT_OFFER, export_experts, import_experts
-from mini_pd_engine.qwen4_weights import TensorRows
+from litemaas.gguf import Qwen4GGUF, open_qwen4_gguf
+from litemaas.qwen4 import GGUFWeights, PackedExpertCache, ReferenceModel
+from litemaas.qwen4_weight_ipc import MAX_EXPERT_OFFER, export_experts, import_experts
+from litemaas.qwen4_weights import TensorRows
 
 
 _PARTS = (TensorRows("gate", 0, (2, 1, 256)),)
@@ -67,7 +67,7 @@ def test_resident_ownership_and_binding(tmp_path: Path) -> None:
 def test_expert_identity_pins_open_inode(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     from types import SimpleNamespace
 
-    from mini_pd_engine.qwen4_weight_ipc import _identity
+    from litemaas.qwen4_weight_ipc import _identity
 
     path = _fixture(tmp_path / "weights.gguf")
     device = torch.device("cuda", 0)

@@ -8,10 +8,10 @@ import torch
 from transformers import Qwen2Config, Qwen2ForCausalLM
 from transformers.modeling_outputs import CausalLMOutputWithPast
 
-from mini_pd_engine.engine import generate
-from mini_pd_engine import executor as executor_module
-from mini_pd_engine.executor import CapacityError, SharedExecutor
-from mini_pd_engine.paged_cache import PagedCache
+from litemaas.engine import generate
+from litemaas import executor as executor_module
+from litemaas.executor import CapacityError, SharedExecutor
+from litemaas.paged_cache import PagedCache
 
 
 @pytest.fixture

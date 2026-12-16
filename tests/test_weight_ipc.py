@@ -5,7 +5,7 @@ import pytest
 import torch
 from transformers import Qwen2Config, Qwen2ForCausalLM
 
-from mini_pd_engine import weight_ipc
+from litemaas import weight_ipc
 
 
 def tiny_qwen() -> Qwen2ForCausalLM:

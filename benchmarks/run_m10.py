@@ -10,9 +10,9 @@ from typing import Any
 import torch
 
 from m9_baseline import Audit, CHUNK, LENGTHS, check, load_model, make_prompt
-from mini_pd_engine.qwen4 import ReferenceModel
-from mini_pd_engine.qwen4_qsa import _indexed_split, _prefill_indexed_split
-from mini_pd_engine.qwen4_runtime import Qwen4Runtime
+from litemaas.qwen4 import ReferenceModel
+from litemaas.qwen4_qsa import _indexed_split, _prefill_indexed_split
+from litemaas.qwen4_runtime import Qwen4Runtime
 from run_m9 import drained, expected, interleave, local
 
 

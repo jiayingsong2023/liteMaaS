@@ -11,16 +11,16 @@ import subprocess
 import sys
 from time import perf_counter_ns
 
-from mini_pd_engine.ipc_experiment import run_hip_ipc
-from mini_pd_engine.remote import VERSION, runtime_pb2 as pb
-from mini_pd_engine.remote.distributed import DeviceBudget, DistributedController
-from mini_pd_engine.tokenizer import MODEL_REVISION, load_tokenizer
+from litemaas.ipc_experiment import run_hip_ipc
+from litemaas.remote import VERSION, runtime_pb2 as pb
+from litemaas.remote.distributed import DeviceBudget, DistributedController
+from litemaas.tokenizer import MODEL_REVISION, load_tokenizer
 from run_baseline import exact_prompt, vram_samples
 
 
 @contextmanager
 def _tcp_worker(role: str, model_dir: str | None, kv_mib: int) -> Iterator[str]:
-    command = [sys.executable, "-m", "mini_pd_engine.remote.cli"]
+    command = [sys.executable, "-m", "litemaas.remote.cli"]
     if model_dir is not None:
         command.extend(("--model-dir", model_dir))
     command.extend((

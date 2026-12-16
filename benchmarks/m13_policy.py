@@ -7,7 +7,7 @@ import json
 from pathlib import Path
 from typing import Any, Literal
 
-from mini_pd_engine.qwen4_runtime import Qwen4Runtime
+from litemaas.qwen4_runtime import Qwen4Runtime
 from run_m13 import CHUNK, PrefixAudit, cases, compare, drained, idle, request
 
 Policy = Literal["lru", "slru"]

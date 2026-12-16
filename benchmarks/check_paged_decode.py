@@ -9,12 +9,12 @@ import torch
 from transformers import DynamicCache, GenerationConfig, Qwen2ForCausalLM
 
 from run_baseline import exact_prompt
-from mini_pd_engine.engine import append_prefill_chunk, finish_prefill, paged_decode_step
-from mini_pd_engine.executor import SharedExecutor, TokenEvent
-from mini_pd_engine.model import load_model
-from mini_pd_engine.paged_attention import _decode_split, _merge_splits
-from mini_pd_engine.paged_cache import DEFAULT_BLOCK_SIZE, BlockPool, PagedCache
-from mini_pd_engine.tokenizer import MODEL_REVISION
+from litemaas.engine import append_prefill_chunk, finish_prefill, paged_decode_step
+from litemaas.executor import SharedExecutor, TokenEvent
+from litemaas.model import load_model
+from litemaas.paged_attention import _decode_split, _merge_splits
+from litemaas.paged_cache import DEFAULT_BLOCK_SIZE, BlockPool, PagedCache
+from litemaas.tokenizer import MODEL_REVISION
 
 
 def run(model: Qwen2ForCausalLM, ids: torch.Tensor, limit: int) -> tuple[list[TokenEvent], list[torch.Tensor]]:

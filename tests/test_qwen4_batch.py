@@ -3,7 +3,7 @@
 import pytest
 import torch
 
-from mini_pd_engine.qwen4_qsa import indexed_attention
+from litemaas.qwen4_qsa import indexed_attention
 
 
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="GPU")
@@ -30,8 +30,8 @@ def test_heterogeneous_attention(selection: int, width: int) -> None:
 
 @pytest.mark.skipif(not torch.version.hip or not torch.cuda.is_available(), reason="ROCm")
 def test_joint_expert_routes() -> None:
-    from mini_pd_engine.gguf_quant import decode_blocks
-    from mini_pd_engine.qwen4_int8 import integer_projection
+    from litemaas.gguf_quant import decode_blocks
+    from litemaas.qwen4_int8 import integer_projection
 
     if not torch.cuda.get_device_properties(0).gcnArchName.startswith("gfx1151"):
         pytest.skip("gfx1151 integer dot")
@@ -56,8 +56,8 @@ def test_joint_expert_routes() -> None:
 
 
 def test_reject_invalid_groups_and_graph_shape() -> None:
-    from mini_pd_engine.qwen4_batch import BatchedDecode, routed_projections
-    from mini_pd_engine.qwen4_int8 import integer_projection
+    from litemaas.qwen4_batch import BatchedDecode, routed_projections
+    from litemaas.qwen4_int8 import integer_projection
 
     with pytest.raises(ValueError, match="route groups"):
         integer_projection(torch.empty(2, 512), torch.empty(0), torch.empty(3), torch.empty(3, 12))

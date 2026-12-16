@@ -10,7 +10,7 @@ from m9_baseline import load_model
 from m12_arrivals import plan, recipe, references
 from m12_controls import metadata
 from run_m12_multi import execute
-from mini_pd_engine.qwen4_runtime import Qwen4Runtime
+from litemaas.qwen4_runtime import Qwen4Runtime
 
 
 def main() -> None:

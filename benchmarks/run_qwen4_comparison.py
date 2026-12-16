@@ -14,8 +14,8 @@ from urllib.request import Request, urlopen
 import torch
 import transformers
 
-from mini_pd_engine.gguf import open_qwen4_gguf
-from mini_pd_engine.qwen4 import generate, load_reference
+from litemaas.gguf import open_qwen4_gguf
+from litemaas.qwen4 import generate, load_reference
 
 
 PROMPTS = ((100, 1200, 456, 25), (9707, 11, 1268, 527, 499, 30), (100, 1200, 456, 25) * 8)

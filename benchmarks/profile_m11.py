@@ -9,10 +9,10 @@ from typing import Any
 
 import torch
 
-from mini_pd_engine.qwen4_batch import routed_projections
-from mini_pd_engine.qwen4_int8 import _integer_matvec, _q8_grouped_matvec
-from mini_pd_engine.qwen4_q8 import Q8Projection
-from mini_pd_engine.qwen4_qsa import _indexed_split, indexed_attention
+from litemaas.qwen4_batch import routed_projections
+from litemaas.qwen4_int8 import _integer_matvec, _q8_grouped_matvec
+from litemaas.qwen4_q8 import Q8Projection
+from litemaas.qwen4_qsa import _indexed_split, indexed_attention
 
 
 def measure(operation: Callable[[int, int], torch.Tensor], trials: int, repeats: int) -> dict[str, Any]:

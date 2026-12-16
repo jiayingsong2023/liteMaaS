@@ -10,9 +10,9 @@ from unittest.mock import patch
 
 import torch
 
-from mini_pd_engine.gguf import open_qwen4_gguf
-from mini_pd_engine.qwen4 import load_reference
-from mini_pd_engine import qwen4_qsa
+from litemaas.gguf import open_qwen4_gguf
+from litemaas.qwen4 import load_reference
+from litemaas import qwen4_qsa
 
 
 @torch.inference_mode()

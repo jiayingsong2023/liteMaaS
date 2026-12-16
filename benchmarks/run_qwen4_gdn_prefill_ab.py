@@ -9,9 +9,9 @@ from typing import Literal
 import torch
 import transformers
 
-from mini_pd_engine.gguf import open_qwen4_gguf
-from mini_pd_engine.qwen4 import GDNScanMode, generate, load_reference
-from mini_pd_engine.qwen4_gdn import SingleTokenGatedDeltaNet
+from litemaas.gguf import open_qwen4_gguf
+from litemaas.qwen4 import GDNScanMode, generate, load_reference
+from litemaas.qwen4_gdn import SingleTokenGatedDeltaNet
 from run_qwen4_comparison import PROMPTS
 
 

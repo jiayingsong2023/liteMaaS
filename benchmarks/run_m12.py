@@ -12,7 +12,7 @@ import torch
 from m9_baseline import CHUNK, load_model, make_prompt
 from run_m9 import expected
 from run_m11 import trial
-from mini_pd_engine.qwen4_runtime import Qwen4Runtime
+from litemaas.qwen4_runtime import Qwen4Runtime
 
 
 def distribution(ns: list[int]) -> dict[str, float]:

@@ -9,8 +9,8 @@ import pytest
 import torch
 from torch.nn import functional as F
 
-from mini_pd_engine import qwen4, qwen4_prefill, qwen4_qsa
-from mini_pd_engine.gguf_quant import decode_blocks
+from litemaas import qwen4, qwen4_prefill, qwen4_qsa
+from litemaas.gguf_quant import decode_blocks
 
 
 @pytest.mark.skipif(not torch.cuda.is_available() or not torch.version.hip, reason="requires ROCm")

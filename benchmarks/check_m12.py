@@ -8,8 +8,8 @@ from unittest.mock import patch
 
 from m9_baseline import Audit, CHUNK, check, load_model, make_prompt
 from run_m9 import drained, expected
-from mini_pd_engine import CapacityError
-from mini_pd_engine.qwen4_runtime import Qwen4Runtime
+from litemaas import CapacityError
+from litemaas.qwen4_runtime import Qwen4Runtime
 
 
 class InjectedError(RuntimeError):

@@ -6,7 +6,7 @@ import pytest
 import torch
 from torch import nn
 
-from mini_pd_engine.qwen4_hyper import HyperPrefillNorm, _hc_variance
+from litemaas.qwen4_hyper import HyperPrefillNorm, _hc_variance
 
 
 class GroupedNorm(nn.Module):
@@ -104,7 +104,7 @@ def test_hc_prefill_mixer_preserves_intermediate_and_output_bits(norm: HyperPref
     from types import SimpleNamespace
 
     hf = pytest.importorskip("transformers.models.qwen4_moe.modeling_qwen4_moe")
-    from mini_pd_engine.qwen4_hyper import FusedHyperConnection
+    from litemaas.qwen4_hyper import FusedHyperConnection
 
     config = SimpleNamespace(hc_count=4, hidden_size=2048, hc_lowrank=256, rms_norm_eps=norm.eps)
     reference = hf.Qwen4MoeTextGatedResidual(config, use_combine=inject).to(device="cuda", dtype=torch.bfloat16)

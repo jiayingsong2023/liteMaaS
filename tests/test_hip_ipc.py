@@ -2,10 +2,10 @@ import pytest
 import torch
 from transformers import Qwen2Config, Qwen2ForCausalLM
 
-from mini_pd_engine import ipc_experiment
-from mini_pd_engine.hip_ipc import HipIpcSlab
-from mini_pd_engine.ipc_experiment import run_hip_ipc
-from mini_pd_engine.paged_cache import BlockPool, PagedCache
+from litemaas import ipc_experiment
+from litemaas.hip_ipc import HipIpcSlab
+from litemaas.ipc_experiment import run_hip_ipc
+from litemaas.paged_cache import BlockPool, PagedCache
 
 
 def test_adopt_prefix_uses_original_pages_and_preserves_tail() -> None:

@@ -13,10 +13,10 @@ from typing import Any
 import torch
 
 from m9_baseline import Audit, CHUNK, LENGTHS, check, load_model, make_prompt
-from mini_pd_engine.qwen4 import ReferenceModel, generate
-from mini_pd_engine.qwen4_connector import ProcessConnector
-from mini_pd_engine.qwen4_runtime import PrefillExecutor, Qwen4Runtime, RequestState
-from mini_pd_engine.qwen4_weight_ipc import export_experts
+from litemaas.qwen4 import ReferenceModel, generate
+from litemaas.qwen4_connector import ProcessConnector
+from litemaas.qwen4_runtime import PrefillExecutor, Qwen4Runtime, RequestState
+from litemaas.qwen4_weight_ipc import export_experts
 from profile_qwen4_breakdown import snapshot
 
 
@@ -184,7 +184,7 @@ def _decode_worker(args: argparse.Namespace, pipe: Connection) -> None:
             if audited:
                 cache = state.cache
                 if state.lease:
-                    from mini_pd_engine.qwen4_paged import logical_cache
+                    from litemaas.qwen4_paged import logical_cache
 
                     cache = logical_cache(cache)
                 imported = snapshot(torch.empty(0), cache)["cache"]

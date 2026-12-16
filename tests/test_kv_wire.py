@@ -7,8 +7,8 @@ import pytest
 import torch
 from transformers import DynamicCache
 
-from mini_pd_engine.paged_cache import BlockPool, PagedCache
-from mini_pd_engine.remote.kv_wire import (
+from litemaas.paged_cache import BlockPool, PagedCache
+from litemaas.remote.kv_wire import (
     CHUNK_BYTES,
     KVLayout,
     crc32c,

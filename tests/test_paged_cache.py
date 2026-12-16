@@ -8,10 +8,10 @@ import pytest
 import torch
 from transformers import GenerationConfig, Qwen2Config, Qwen2ForCausalLM
 
-from mini_pd_engine.cache import CacheManager
-from mini_pd_engine.engine import LogitsCallback
-from mini_pd_engine.executor import CapacityError, SharedExecutor
-from mini_pd_engine.paged_cache import BlockPool, PagedCache
+from litemaas.cache import CacheManager
+from litemaas.engine import LogitsCallback
+from litemaas.executor import CapacityError, SharedExecutor
+from litemaas.paged_cache import BlockPool, PagedCache
 
 
 def make_pool(capacity: int, block_size: int = 4) -> BlockPool:

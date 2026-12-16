@@ -11,11 +11,11 @@ from unittest.mock import patch
 
 import torch
 
-from mini_pd_engine import qwen4_gdn, qwen4_int8, qwen4_q4k, qwen4_qsa
-from mini_pd_engine.qwen4 import DiskExperts, HostPLEEmbedding, SingleTokenRouter
-from mini_pd_engine.qwen4_gdn import SingleTokenGatedDeltaNet
-from mini_pd_engine.qwen4_sparse_graph import SparseQSAGraph
-from mini_pd_engine.qwen4_graph import RecurrentSegmentGraph, SegmentedDecode
+from litemaas import qwen4_gdn, qwen4_int8, qwen4_q4k, qwen4_qsa
+from litemaas.qwen4 import DiskExperts, HostPLEEmbedding, SingleTokenRouter
+from litemaas.qwen4_gdn import SingleTokenGatedDeltaNet
+from litemaas.qwen4_sparse_graph import SparseQSAGraph
+from litemaas.qwen4_graph import RecurrentSegmentGraph, SegmentedDecode
 
 
 @contextmanager

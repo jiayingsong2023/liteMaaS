@@ -74,7 +74,7 @@ class ExecutorService(rpc.ExecutorServicer):
         self.loader = loader
         self.model_revision = model_revision
         self.output_queue_size = output_queue_size
-        self.worker = ThreadPoolExecutor(max_workers=1, thread_name_prefix="mini-pd-gpu")
+        self.worker = ThreadPoolExecutor(max_workers=1, thread_name_prefix="litemaas-gpu")
         self.lock = asyncio.Lock()
         self.wake = asyncio.Event()
         self.epoch = uuid4().hex

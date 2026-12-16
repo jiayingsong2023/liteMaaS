@@ -1,20 +1,20 @@
 apiVersion: apps/v1
 kind: Deployment
 metadata:
-  name: {{ include "mini-pd-engine.fullname" . }}-gateway
+  name: {{ include "litemaas.fullname" . }}-gateway
   labels:
-    {{- include "mini-pd-engine.selector" . | nindent 4 }}
+    {{- include "litemaas.selector" . | nindent 4 }}
     app.kubernetes.io/component: gateway
 spec:
   replicas: 1
   selector:
     matchLabels:
-      {{- include "mini-pd-engine.selector" . | nindent 6 }}
+      {{- include "litemaas.selector" . | nindent 6 }}
       app.kubernetes.io/component: gateway
   template:
     metadata:
       labels:
-        {{- include "mini-pd-engine.selector" . | nindent 8 }}
+        {{- include "litemaas.selector" . | nindent 8 }}
         app.kubernetes.io/component: gateway
     spec:
       automountServiceAccountToken: false
@@ -31,12 +31,12 @@ spec:
           image: {{ .Values.gateway.image | quote }}
           imagePullPolicy: {{ .Values.gateway.imagePullPolicy }}
           command:
-            - mini-pd-openai
+            - litemaas-openai
           args:
             - --model-dir
             - /models/qwen
             - --executor
-            - {{ printf "%s-executor:50051" (include "mini-pd-engine.fullname" .) | quote }}
+            - {{ printf "%s-executor:50051" (include "litemaas.fullname" .) | quote }}
             - --listen
             - 0.0.0.0
             - --port
@@ -76,19 +76,19 @@ spec:
               mountPath: /models/qwen
               readOnly: true
       volumes:
-        {{- include "mini-pd-engine.modelVolume" . | nindent 8 }}
+        {{- include "litemaas.modelVolume" . | nindent 8 }}
 ---
 apiVersion: v1
 kind: Service
 metadata:
-  name: {{ include "mini-pd-engine.fullname" . }}-gateway
+  name: {{ include "litemaas.fullname" . }}-gateway
   labels:
-    {{- include "mini-pd-engine.selector" . | nindent 4 }}
+    {{- include "litemaas.selector" . | nindent 4 }}
     app.kubernetes.io/component: gateway
 spec:
   type: ClusterIP
   selector:
-    {{- include "mini-pd-engine.selector" . | nindent 4 }}
+    {{- include "litemaas.selector" . | nindent 4 }}
     app.kubernetes.io/component: gateway
   ports:
     - name: http

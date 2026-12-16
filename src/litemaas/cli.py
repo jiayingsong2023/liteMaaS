@@ -12,7 +12,7 @@ def main() -> int:
     parser.add_argument("--prompt", required=True)
     parser.add_argument("--max-new-tokens", type=int, default=16)
     parser.add_argument("--device", choices=("rocm", "cpu"), default="rocm")
-    parser.add_argument("--model-dir", default=os.environ.get("MINI_PD_MODEL_DIR"))
+    parser.add_argument("--model-dir", default=os.environ.get("LITEMAAS_MODEL_DIR"))
     parser.add_argument("--prefill-chunk-tokens", type=int)
     parser.add_argument("--token-budget", type=int)
     parser.add_argument("--kv-block-size", type=int, default=DEFAULT_BLOCK_SIZE)
@@ -35,7 +35,7 @@ def main() -> int:
         while (event := executor.step()) is not None:
             tokens.append(event.token_id)
     except (OSError, RuntimeError, ValueError) as error:
-        print(f"mini-pd-engine: {error}", file=sys.stderr)
+        print(f"litemaas: {error}", file=sys.stderr)
         return 1
     print(tokenizer.decode(tokens, skip_special_tokens=True))
     return 0

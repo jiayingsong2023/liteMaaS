@@ -15,8 +15,8 @@ import torch
 from m9_baseline import Audit, check, load_model, make_prompt
 from m12_controls import CASES, LIMIT, arguments, metadata
 from run_m9 import drained
-from mini_pd_engine.qwen4_batch import BatchedDecode
-from mini_pd_engine.qwen4_runtime import Qwen4Runtime, RequestState
+from litemaas.qwen4_batch import BatchedDecode
+from litemaas.qwen4_runtime import Qwen4Runtime, RequestState
 
 if TYPE_CHECKING:
     from run_m13_mixed import CacheProbe

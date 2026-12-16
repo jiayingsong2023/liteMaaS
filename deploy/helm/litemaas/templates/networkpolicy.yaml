@@ -2,14 +2,14 @@
 apiVersion: networking.k8s.io/v1
 kind: NetworkPolicy
 metadata:
-  name: {{ include "mini-pd-engine.fullname" . }}-executor-ingress
+  name: {{ include "litemaas.fullname" . }}-executor-ingress
   labels:
-    {{- include "mini-pd-engine.selector" . | nindent 4 }}
+    {{- include "litemaas.selector" . | nindent 4 }}
     app.kubernetes.io/component: executor
 spec:
   podSelector:
     matchLabels:
-      {{- include "mini-pd-engine.selector" . | nindent 6 }}
+      {{- include "litemaas.selector" . | nindent 6 }}
       app.kubernetes.io/component: executor
   policyTypes:
     - Ingress
@@ -17,7 +17,7 @@ spec:
     - from:
         - podSelector:
             matchLabels:
-              {{- include "mini-pd-engine.selector" . | nindent 14 }}
+              {{- include "litemaas.selector" . | nindent 14 }}
               app.kubernetes.io/component: gateway
       ports:
         - protocol: TCP

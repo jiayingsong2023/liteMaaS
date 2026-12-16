@@ -3,7 +3,7 @@ from unittest.mock import Mock
 
 import pytest
 
-from mini_pd_engine.remote.registry import ExecutorDescriptor, Registry, RegistryFull
+from litemaas.remote.registry import ExecutorDescriptor, Registry, RegistryFull
 
 
 WORKER = ExecutorDescriptor("worker", "boot-1", "localhost:50051", "revision")

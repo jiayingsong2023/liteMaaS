@@ -8,7 +8,7 @@ from typing import Any
 from m12_controls import CASES, LIMIT, arguments, metadata
 from m9_baseline import load_model, make_prompt
 from run_m11 import trial
-from mini_pd_engine.qwen4_runtime import Qwen4Runtime
+from litemaas.qwen4_runtime import Qwen4Runtime
 
 
 # (length, greedy outputs). Fork the same 2,048-token prefix with independent suffixes.

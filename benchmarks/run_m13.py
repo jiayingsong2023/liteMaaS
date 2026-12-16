@@ -13,8 +13,8 @@ import torch
 import transformers
 
 from m9_baseline import Audit, CHUNK, SETTINGS, _raw, load_model, make_prompt
-from mini_pd_engine import qwen4, qwen4_qsa
-from mini_pd_engine.qwen4_runtime import Qwen4Runtime
+from litemaas import qwen4, qwen4_qsa
+from litemaas.qwen4_runtime import Qwen4Runtime
 from run_m9 import drained
 
 
@@ -225,8 +225,8 @@ def fork(model: Any, controls: dict[str, Any], output: Path, info: dict[str, Any
          shared: bool = False, page_size: int = 16, *, checkpoint_tokens: int = CHUNK,
          policy: Literal["lru", "slru"] = "lru") -> None:
     """Two hot forks under M12 slicing, with a live cross-tenant miss first."""
-    from mini_pd_engine.qwen4_batch import BatchedDecode
-    from mini_pd_engine.qwen4_runtime import RequestState
+    from litemaas.qwen4_batch import BatchedDecode
+    from litemaas.qwen4_runtime import RequestState
 
     engine = Qwen4Runtime(model, context_tokens=32768, max_active=2, token_budget=8192,
                           litecache_shared_pages=shared, page_size=page_size,

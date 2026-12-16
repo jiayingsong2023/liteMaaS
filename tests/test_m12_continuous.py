@@ -25,7 +25,7 @@ def imports(monkeypatch: pytest.MonkeyPatch) -> None:
 def test_cold_ple_is_private_and_restores_owner(tmp_path: Path) -> None:
     from hashlib import sha256
     from run_m12_cold_ple import PLE, cold_table, copy_table
-    from mini_pd_engine.gguf import GGUFShard
+    from litemaas.gguf import GGUFShard
 
     payload = bytes(range(144))
     original = object.__new__(GGUFShard)
@@ -51,7 +51,7 @@ def test_continuous_cpu(monkeypatch: pytest.MonkeyPatch, hour_workload: bool) ->
     cfg = pytest.importorskip("transformers.models.qwen4_moe.configuration_qwen4_moe")
     import run_m12_continuous as runner
     from report_m12_continuous import replay
-    from mini_pd_engine.qwen4_runtime import Qwen4Runtime, RequestState
+    from litemaas.qwen4_runtime import Qwen4Runtime, RequestState
 
     class Model:
         config = cfg.Qwen4MoeTextConfig(num_hidden_layers=2, layer_types=["linear_attention", "indexed_attention"],

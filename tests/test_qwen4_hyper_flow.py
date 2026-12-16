@@ -7,7 +7,7 @@ import pytest
 import torch
 from torch import nn
 
-from mini_pd_engine import qwen4_hyper as hyper
+from litemaas import qwen4_hyper as hyper
 
 
 @pytest.fixture

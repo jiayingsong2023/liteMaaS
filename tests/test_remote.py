@@ -15,11 +15,11 @@ import torch
 from transformers import Qwen2Config, Qwen2ForCausalLM
 from transformers.modeling_outputs import BaseModelOutputWithPast
 
-from mini_pd_engine.engine import generate
-from mini_pd_engine.remote import runtime_pb2 as pb
-from mini_pd_engine.remote import service
-from mini_pd_engine.remote.runtime_pb2_grpc import ExecutorStub
-from mini_pd_engine.remote.service import serve
+from litemaas.engine import generate
+from litemaas.remote import runtime_pb2 as pb
+from litemaas.remote import service
+from litemaas.remote.runtime_pb2_grpc import ExecutorStub
+from litemaas.remote.service import serve
 
 
 RPC_TIMEOUT = 5
@@ -420,7 +420,7 @@ def test_expired_prefill_is_rejected_before_admission(model: Qwen2ForCausalLM) -
 
 
 def test_controller_combines_prefill_and_decode_events(model: Qwen2ForCausalLM) -> None:
-    from mini_pd_engine.remote.controller import Controller
+    from litemaas.remote.controller import Controller
 
     expected = generate(model, torch.tensor([PROMPT]), max_new_tokens=4, eos_token_ids=())
 
@@ -471,7 +471,7 @@ def test_controller_heartbeat_keeps_live_lease_and_expires_after_shutdown(
 ) -> None:
     from contextlib import AsyncExitStack
 
-    from mini_pd_engine.remote.controller import Controller
+    from litemaas.remote.controller import Controller
 
     async def scenario() -> None:
         async with AsyncExitStack() as server:

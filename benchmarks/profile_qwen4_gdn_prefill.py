@@ -10,9 +10,9 @@ from unittest.mock import patch
 
 import torch
 
-from mini_pd_engine import qwen4_gdn_prefill as gdn
-from mini_pd_engine.qwen4 import ReferenceModel, prefill_prompt
-from mini_pd_engine.qwen4_gdn import SingleTokenGatedDeltaNet
+from litemaas import qwen4_gdn_prefill as gdn
+from litemaas.qwen4 import ReferenceModel, prefill_prompt
+from litemaas.qwen4_gdn import SingleTokenGatedDeltaNet
 
 
 def _probe_scan(graph: gdn.PairedPrefillScanGraph) -> dict[str, Any]:

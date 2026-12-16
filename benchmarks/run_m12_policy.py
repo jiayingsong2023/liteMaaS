@@ -9,7 +9,7 @@ from m12_controls import arguments, metadata
 from m12_faults import interrupt
 from m9_baseline import load_model
 from run_m12_multi import run
-from mini_pd_engine.qwen4_runtime import Qwen4Runtime
+from litemaas.qwen4_runtime import Qwen4Runtime
 
 
 def schedule(experiment: str, trial: int) -> list[tuple[bool, str]]:

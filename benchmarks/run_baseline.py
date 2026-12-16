@@ -22,11 +22,11 @@ from urllib.request import Request, urlopen
 import torch
 import transformers
 
-from mini_pd_engine.executor import SharedExecutor
-from mini_pd_engine.gateway import TextOutput
-from mini_pd_engine.model import load_model
-from mini_pd_engine.paged_cache import DEFAULT_BLOCK_SIZE
-from mini_pd_engine.tokenizer import MODEL_ID, MODEL_REVISION, load_tokenizer
+from litemaas.executor import SharedExecutor
+from litemaas.gateway import TextOutput
+from litemaas.model import load_model
+from litemaas.paged_cache import DEFAULT_BLOCK_SIZE
+from litemaas.tokenizer import MODEL_ID, MODEL_REVISION, load_tokenizer
 
 
 CONTEXT = 4096
@@ -144,8 +144,8 @@ class Gateway:
     def stats(self) -> dict[str, int]:
         with urlopen(self.endpoint + "/metrics", timeout=10) as response:
             return {
-                name.removeprefix("mini_pd_").removesuffix("_total"): int(value)
-                for line in response.read().decode().splitlines() if line.startswith("mini_pd_")
+                name.removeprefix("litemaas_").removesuffix("_total"): int(value)
+                for line in response.read().decode().splitlines() if line.startswith("litemaas_")
                 for name, value in [line.split()]
             }
 
