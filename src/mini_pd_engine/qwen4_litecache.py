@@ -12,7 +12,7 @@ from hashlib import sha256
 from io import BytesIO
 from struct import pack
 from time import perf_counter_ns
-from typing import Any
+from typing import Any, Literal
 
 import torch
 
@@ -30,6 +30,7 @@ class _Snapshot:
     payload: torch.Tensor
     digest: bytes
     size: int
+    recurrent_bytes: int
 
     def valid(self, key: bytes, device: torch.device, kv_hash: bytes) -> bool:
         data = self.payload
@@ -114,12 +115,23 @@ def _complete(cache: Any, logits: torch.Tensor, config: Any, length: int, *, ext
 class LiteCache:
     """Charge metadata, packed state and each distinct pinned KV page once."""
 
-    def __init__(self, capacity: int, revision: str, *, pool: Qwen4Memory | None = None) -> None:
+    def __init__(self, capacity: int, revision: str, *, pool: Qwen4Memory | None = None,
+                 checkpoint_tokens: int = CHUNK, policy: Literal["lru", "slru"] = "lru") -> None:
         if type(capacity) is not int or capacity < 1 or not isinstance(revision, str) or not revision:
             raise ValueError("LiteCache requires a byte cap and deployment revision")
+        if type(checkpoint_tokens) is not int or checkpoint_tokens < CHUNK or checkpoint_tokens % CHUNK:
+            raise ValueError("checkpoint interval must be a positive multiple of 2048 tokens")
+        if policy not in ("lru", "slru"):
+            raise ValueError("unknown LiteCache eviction policy")
         self.capacity = capacity
         self.revision = revision
         self.pool = pool
+        self.checkpoint_tokens = checkpoint_tokens
+        self.policy = policy
+        self._hot: OrderedDict[bytes, None] = OrderedDict()
+        self.recurrent_bytes = self.omitted = self.duplicates = 0
+        self.promotions = self.demotions = self.hot_hits = self.hot_evictions = 0
+        self.page_evictions = self.byte_evictions = 0
         # Capabilities stay separate from the serialized snapshot metadata.
         self._pins: dict[bytes, PagePin] = {}
         self._entries: OrderedDict[bytes, _Snapshot] = OrderedDict()
@@ -134,19 +146,78 @@ class LiteCache:
     def stats(self) -> dict[str, int]:
         return dict(prefix_entries=len(self._entries), prefix_bytes=self.used, prefix_peak_bytes=self.peak,
                     prefix_packed_bytes=self.packed,
+                    prefix_recurrent_bytes=self.recurrent_bytes, prefix_omitted=self.omitted,
+                    prefix_duplicates=self.duplicates, prefix_hot_entries=len(self._hot),
+                    prefix_hot_bytes=self._protected_bytes(), prefix_hot_hits=self.hot_hits,
+                    prefix_promotions=self.promotions, prefix_demotions=self.demotions,
+                    prefix_hot_evictions=self.hot_evictions, prefix_page_evictions=self.page_evictions,
+                    prefix_byte_evictions=self.byte_evictions,
                     prefix_hits=self.hits, prefix_misses=self.misses, prefix_skipped_tokens=self.skipped,
                     prefix_published=self.published, prefix_evictions=self.evictions, prefix_invalid=self.invalid,
                     prefix_rejected=self.rejected, prefix_restore_ns=self.restore_ns, prefix_publish_ns=self.publish_ns)
 
+    def _protected_bytes(self) -> int:
+        total = sum(self._entries[k].size for k in self._hot)
+        if self.pool is not None and self._hot:
+            pages = {p for k in self._hot for p in self._pins[k].pages}
+            total += len(pages) * self.pool.page_bytes
+        return total
+
+    def _touch(self, key: bytes) -> None:
+        """Only a validated restore earns protection. Bound it to half the byte cap."""
+        self._entries.move_to_end(key)
+        if self.policy == "lru":
+            return
+        if key in self._hot:
+            self._hot.move_to_end(key)
+            self.hot_hits += 1
+            return
+        size = self._entries[key].size
+        if self.pool is not None:
+            size += len(self._pins[key].pages) * self.pool.page_bytes
+        if size > self.capacity // 2:
+            return
+        self._hot[key] = None
+        self.promotions += 1
+        while self._protected_bytes() > self.capacity // 2:
+            self._hot.popitem(last=False)
+            self.demotions += 1
+
     def _remove(self, key: bytes) -> None:
-        self.packed -= self._entries.pop(key).size
+        entry = self._entries.pop(key)
+        self.packed -= entry.size
+        self.recurrent_bytes -= entry.recurrent_bytes
+        self._hot.pop(key, None)
         if self.pool is not None:
             self.pool.unpin(self._pins.pop(key))
 
-    def evict_one(self) -> bool:
+    def _victim(self, page_pressure: bool) -> bytes:
+        if self.policy == "lru":
+            return next(iter(self._entries))
+        cold = [k for k in self._entries if k not in self._hot]
+        order = cold + list(self._hot)
+        pool = self.pool
+        if page_pressure and pool is not None:
+            # A parent may own no page exclusively. Dropping it frees packed
+            # bytes but cannot satisfy an arena allocation. Prefer a leaf.
+            for key in order:
+                if any(pool.refs[p] == 1 for p in self._pins[key].pages):
+                    return key
+            # Releasing all pins on a cache-only page also makes progress.
+            for key in order:
+                if any(pool.refs[p] == pool.pin_refs[p] for p in self._pins[key].pages):
+                    return key
+        # All pages may be live. Unpinning can still make a COW tail private.
+        return order[0]
+
+    def evict_one(self, *, page_pressure: bool = True) -> bool:
         if not self._entries:
             return False
-        self._remove(next(iter(self._entries)))
+        key = self._victim(page_pressure)
+        self.hot_evictions += int(key in self._hot)
+        self._remove(key)
+        self.page_evictions += int(page_pressure)
+        self.byte_evictions += int(not page_pressure)
         self.evictions += 1
         return True
 
@@ -154,7 +225,8 @@ class LiteCache:
         while self._entries:
             self._remove(next(iter(self._entries)))
 
-    def publish(self, key: bytes, lease: Lease, cache: Any, logits: torch.Tensor, config: Any) -> None:
+    def publish(self, key: bytes, lease: Lease, cache: Any, logits: torch.Tensor, config: Any,
+                *, last_boundary: bool = False) -> None:
         from .qwen4_paged import logical_cache
 
         start = perf_counter_ns()
@@ -163,6 +235,12 @@ class LiteCache:
             if pool is not None and lease.pool is not pool:
                 raise ValueError("foreign page pool")
             if key in self._entries:
+                self.duplicates += 1
+                return
+            # Absolute positions preserve checkpoint alignment after a partial hit.
+            # Never skip the bootstrap block or last complete block of a prompt.
+            if lease.length != CHUNK and not last_boundary and lease.length % self.checkpoint_tokens:
+                self.omitted += 1
                 return
             if (lease.partial_start is not None or lease.pool.caches.get(lease.slot) is not cache
                     or not _complete(cache, logits, config, lease.length)):
@@ -186,13 +264,15 @@ class LiteCache:
                 extra = sum(pool.pin_refs[p] == 0 for p in pages) * pool.page_bytes if pool else 0
                 if self.used + size + extra <= self.capacity:
                     break
-                if not self.evict_one():
+                if not self.evict_one(page_pressure=False):
                     self.rejected += 1
                     return
             data = codec.materialize()
             kv_hash = _kv_digest(pool, pages, lease.length) if pool else b""
             digest = _digest(key, metadata, data, kv_hash)
-            entry = _Snapshot(_LAYOUT, metadata, data, digest, size)
+            recurrent = sum(t.nbytes for layer in cache.layers
+                            for t in getattr(layer, "recurrent_states", {}).values() if t is not None)
+            entry = _Snapshot(_LAYOUT, metadata, data, digest, size, recurrent)
             pin = lease.pin() if pool else None
             try:
                 if pin is not None:
@@ -204,6 +284,7 @@ class LiteCache:
                     lease.pool.unpin(pin)
                 raise
             self.packed += size
+            self.recurrent_bytes += recurrent
             self.peak = max(self.peak, self.used)
             self.published += 1
         except torch.OutOfMemoryError:
@@ -243,7 +324,7 @@ class LiteCache:
                 cache = receive_cache(lease, config, cache, length, pin=pin)
                 if entry.payload.is_cuda:
                     torch.cuda.current_stream(entry.payload.device).synchronize()
-                self._entries.move_to_end(key)
+                self._touch(key)
                 self.hits += 1
                 self.skipped += length
                 return cache, logits

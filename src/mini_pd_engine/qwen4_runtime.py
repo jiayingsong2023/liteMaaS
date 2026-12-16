@@ -163,8 +163,9 @@ class PrefillExecutor:
             state.offset = end
             if self.prefixes is not None and end % self.chunk_tokens == 0:
                 assert lease is not None and logits is not None
-                key = state.prefix_path[end // self.chunk_tokens - 1]
-                self.prefixes.publish(key, lease, state.cache, logits, lm.config)
+                depth = end // self.chunk_tokens
+                self.prefixes.publish(state.prefix_path[depth - 1], lease, state.cache, logits, lm.config,
+                                      last_boundary=depth == len(state.prefix_path))
         if state.offset < len(state.prompt):
             if device.type == "cuda":
                 torch.cuda.current_stream(device).synchronize()
@@ -375,6 +376,7 @@ class Qwen4Runtime:
         adaptive_decode: bool = False, chunk_round: bool = False, stable_slots: bool = False,
         reuse_graph_warmup: bool = False, litecache_bytes: int = 0, litecache_revision: str = "",
         litecache_shared_pages: bool = False,
+        litecache_checkpoint_tokens: int = 2048, litecache_policy: Literal["lru", "slru"] = "lru",
     ) -> None:
         if not 1 <= context_tokens <= model.model.config.max_position_embeddings or min(max_active, decode_burst) < 1:
             raise ValueError("invalid runtime limits")
@@ -401,6 +403,8 @@ class Qwen4Runtime:
             paged = bool(model.qsa_decode and device.type == "cuda" and model.weights.dtype == torch.bfloat16)
         if litecache_shared_pages and not litecache_bytes:
             raise ValueError("shared pages require LiteCache")
+        if not litecache_bytes and (litecache_checkpoint_tokens != 2048 or litecache_policy != "lru"):
+            raise ValueError("checkpoint and eviction options require LiteCache")
         if litecache_bytes:
             from .qwen4_litecache import CHUNK, LiteCache
 
@@ -421,8 +425,10 @@ class Qwen4Runtime:
         elif memory_budget_bytes is not None:
             raise ValueError("memory budget requires paging")
         if litecache_bytes:
-            self.prefill.prefixes = LiteCache(litecache_bytes, litecache_revision,
-                                               pool=self.memory if litecache_shared_pages else None)
+            self.prefill.prefixes = LiteCache(
+                litecache_bytes, litecache_revision, pool=self.memory if litecache_shared_pages else None,
+                checkpoint_tokens=litecache_checkpoint_tokens, policy=litecache_policy,
+            )
         self._stream = torch.cuda.current_stream(device) if device.type == "cuda" else None
         self._running = False
         self._manager = CacheManager("qwen4")

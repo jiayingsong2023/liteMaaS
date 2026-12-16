@@ -6,7 +6,7 @@ from hashlib import sha256
 import json
 from pathlib import Path
 from time import perf_counter_ns
-from typing import Any
+from typing import Any, Literal
 from unittest.mock import patch
 
 import torch
@@ -69,9 +69,13 @@ def main() -> None:
         parser.add_argument("--" + name, type=Path, required=True)
     parser.add_argument("--controls", type=Path)
     parser.add_argument("--fork", action="store_true")
+    parser.add_argument("--policies", action="store_true",
+                        help="compare M13.4 policies, or use 4096-token SLRU with --fork")
     parser.add_argument("--shared-pages", action="store_true")
     parser.add_argument("--page-size", type=int, choices=(16, 4096), default=16)
     args = parser.parse_args()
+    if args.policies and (not args.controls or args.shared_pages):
+        parser.error("--policies needs --controls and uses its own shared-page configuration")
     if (args.fork or args.shared_pages) and not args.controls:
         parser.error("replay requires --controls")
     if args.page_size != 16 and not (args.fork and args.shared_pages):
@@ -95,7 +99,14 @@ def main() -> None:
             reference = json.loads(args.controls.read_text())
             if reference["info"] != json.loads(json.dumps(info)):
                 raise ValueError("control metadata differs")
-            if args.fork:
+            if args.policies and args.fork:
+                fork(model, reference["controls"], args.output, info, shared=True,
+                     checkpoint_tokens=4096, policy="slru")
+            elif args.policies:
+                from m13_policy import evaluate
+
+                evaluate(model, reference["controls"], args.output, info)
+            elif args.fork:
                 fork(model, reference["controls"], args.output, info, args.shared_pages, args.page_size)
             else:
                 run(model, reference["controls"], args.output, info, args.shared_pages)
@@ -211,13 +222,15 @@ def run(model: Any, controls: dict[str, Any], output: Path, info: dict[str, Any]
 
 
 def fork(model: Any, controls: dict[str, Any], output: Path, info: dict[str, Any],
-         shared: bool = False, page_size: int = 16) -> None:
+         shared: bool = False, page_size: int = 16, *, checkpoint_tokens: int = CHUNK,
+         policy: Literal["lru", "slru"] = "lru") -> None:
     """Two hot forks under M12 slicing, with a live cross-tenant miss first."""
     from mini_pd_engine.qwen4_batch import BatchedDecode
     from mini_pd_engine.qwen4_runtime import RequestState
 
     engine = Qwen4Runtime(model, context_tokens=32768, max_active=2, token_budget=8192,
                           litecache_shared_pages=shared, page_size=page_size,
+                          litecache_checkpoint_tokens=checkpoint_tokens, litecache_policy=policy,
                           prefill_slice_layers=4, slice_round=True, chunk_round=True,
                           litecache_bytes=512 << 20, litecache_revision=info["config_sha256"])
     warm = [request(engine, "2048", controls["2048"], 0, tenant=t) for t in ("local", "other")]
@@ -259,6 +272,9 @@ def fork(model: Any, controls: dict[str, Any], output: Path, info: dict[str, Any
                         raise RuntimeError("wrong physical aliasing")
                     snapshots["after_warmup"] = warm_stats
                     snapshots["before_clear"] = engine.stats()
+                    if policy == "slru" and (snapshots["before_clear"]["prefix_promotions"] != 1
+                                             or snapshots["before_clear"]["prefix_hot_hits"] != 1):
+                        raise RuntimeError("fork did not exercise hot restoration")
                     engine.clear_litecache()
                     after = snapshots["after_clear"] = engine.stats()
                     pool = a.lease.pool
@@ -286,6 +302,7 @@ def fork(model: Any, controls: dict[str, Any], output: Path, info: dict[str, Any
     for key, report in reports.items():
         compare(report, controls[key], CHUNK)
     output.write_text(json.dumps(dict(info=info, shared=shared, warm=warm, forks=reports,
+                                      policy=policy, checkpoint_tokens=checkpoint_tokens,
                                       snapshots=snapshots, stats=stats), indent=2) + "\n")
     print("forks verified", stats, flush=True)
 

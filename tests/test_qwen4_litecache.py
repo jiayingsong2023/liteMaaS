@@ -63,11 +63,11 @@ class Tiny:
         return SimpleNamespace(cache=cache, logits=logits)
 
 
-def engine(cap: int = 2 << 20, **kwargs: Any) -> Qwen4Runtime:
+def engine(cap: int = 2 << 20, *, context: int = 4098, **kwargs: Any) -> Qwen4Runtime:
     model = SimpleNamespace(weights=SimpleNamespace(device=torch.device("cpu"), dtype=torch.bfloat16),
                             model=Tiny(), qsa_decode="indexed", eos=frozenset({9}), segments=None,
                             sparse_segments=None, short_segments=None, supports_verification=False)
-    return Qwen4Runtime(model, context_tokens=4098, paged=True, litecache_bytes=cap,
+    return Qwen4Runtime(model, context_tokens=context, paged=True, litecache_bytes=cap,
                         litecache_revision="test", **kwargs)
 
 
@@ -403,3 +403,122 @@ def test_shared_gpu_archives_preserve_reference_and_ownership() -> None:
             assert a["retained"] < b["retained"]
     assert shared["stats"]["free_pages"] == shared["stats"]["total_pages"]
     assert shared["stats"]["prefix_peak_bytes"] <= 2 << 30
+
+
+def test_policy_validation() -> None:
+    for interval in (-CHUNK, 0, 1, 2049, True, 4096.0):
+        with pytest.raises(ValueError, match="interval"):
+            LiteCache(1024, "t", checkpoint_tokens=interval)
+    with pytest.raises(ValueError, match="policy"):
+        LiteCache(1024, "t", policy="unknown")
+
+
+@pytest.mark.parametrize("stride,depths", [(1, [1, 2, 3, 4, 5, 6, 7]), (2, [1, 2, 4, 6, 7]), (4, [1, 4, 7])])
+def test_absolute_checkpoint_spacing_after_restore(stride: int, depths: list[int]) -> None:
+    rt = engine(context=8 * CHUNK, litecache_shared_pages=True, litecache_checkpoint_tokens=stride * CHUNK)
+    p = [3] * CHUNK
+    emit(rt, p)
+    assert emit(rt, p * 7 + [4]) == 4
+    cache = rt.prefill.prefixes
+    assert cache is not None
+    keys = prefix_keys("a", tuple(p * 7), "test")
+    assert list(cache._entries) == [keys[i - 1] for i in depths]
+    stats = rt.stats()
+    assert stats["prefix_omitted"] == 7 - len(depths)
+    assert stats["prefix_recurrent_bytes"] == 4 * len(depths)
+    assert stats["pinned_pages"] == 7 * CHUNK // 16
+    assert emit(rt, p * 3) == 3
+    expected = max(d for d in depths if d <= 3)
+    assert rt.stats()["prefix_skipped_tokens"] == (1 + expected) * CHUNK
+    assert emit(rt, p * 3) == 3 and rt.stats()["prefix_skipped_tokens"] == (4 + expected) * CHUNK
+    rt.clear_litecache()
+    assert not rt.stats()["prefix_recurrent_bytes"] and not rt.stats()["pinned_pages"]
+
+
+@pytest.mark.parametrize("shared", [False, True])
+@pytest.mark.parametrize("policy", ["lru", "slru"])
+def test_hot_prefix_survives_one_pass_scan(shared: bool, policy: str) -> None:
+    p = [2] * CHUNK
+    sizing = engine(litecache_shared_pages=shared)
+    emit(sizing, p)
+    size = sizing.stats()["prefix_bytes"]
+    rt = engine(cap=2 * size, litecache_shared_pages=shared, litecache_policy=policy)
+    for domain in ("hot", "hot", "cold1", "cold2", "hot"):
+        emit(rt, p, domain)
+    stats = rt.stats()
+    assert stats["prefix_hits"] == (2 if policy == "slru" else 1)
+    assert stats["prefix_hot_hits"] == (1 if policy == "slru" else 0)
+    assert stats["prefix_byte_evictions"] == (1 if policy == "slru" else 2)
+    assert stats["prefix_bytes"] == 2 * size and not stats["prefix_page_evictions"]
+    if policy == "slru":
+        emit(rt, p, "cold2")
+        assert rt.stats()["prefix_demotions"] == 1
+        assert rt.stats()["prefix_hot_bytes"] == size
+    rt.clear_litecache()
+    assert rt.stats()["prefix_hot_bytes"] == rt.stats()["prefix_hot_entries"] == 0
+
+
+@pytest.mark.parametrize("policy", ["lru", "slru"])
+def test_arena_pressure_prefers_a_reclaimable_leaf(policy: str) -> None:
+    rt = engine(litecache_shared_pages=True, litecache_policy=policy, max_active=1)
+    p = [2] * CHUNK
+    emit(rt, p * 2)
+    emit(rt, p, "other")
+    assert rt.stats()["prefix_page_evictions"] == (1 if policy == "slru" else 2)
+    assert not rt.stats()["prefix_byte_evictions"]
+    emit(rt, p)
+    assert rt.stats()["prefix_skipped_tokens"] == (CHUNK if policy == "slru" else 0)
+
+
+def test_same_prefix_publication_retains_one_pin_per_checkpoint() -> None:
+    rt = engine(litecache_shared_pages=True, litecache_policy="slru", litecache_checkpoint_tokens=8192)
+    p = [2] * CHUNK
+    for name in ("first", "second"):
+        rt.submit(name, p * 2, 1, tenant="local")
+    assert rt.advance() is None
+    assert rt.advance().request_id == "second"
+    assert rt.advance().request_id == "first"
+    stats = rt.stats()
+    assert stats["prefix_duplicates"] == 1 and stats["prefix_hits"] == 1
+    assert stats["prefix_published"] == stats["page_pins"] == 2
+    assert stats["prefix_promotions"] == 1 and stats["prefill_chunks"] == 3
+    assert stats["pinned_pages"] == 256 and stats["prefix_skipped_tokens"] == CHUNK
+    emit(rt, p * 2, "local")
+    assert rt.stats()["prefix_hot_bytes"] == rt.stats()["prefix_bytes"]
+    rt.clear_litecache()
+    assert rt.memory and not any(rt.memory.refs)
+
+
+def test_corruption_removes_protection_and_keeps_active_lease() -> None:
+    rt = engine(litecache_shared_pages=True, litecache_policy="slru", decode_burst=1)
+    p = [3] * CHUNK
+    emit(rt, p)
+    rt.submit("active", p, 5, tenant="a")
+    assert rt.advance().token_id == 3
+    cache = rt.prefill.prefixes
+    assert cache and cache.stats()["prefix_hot_entries"] == 1
+    key = prefix_keys("a", tuple(p), "test")[0]
+    cache._entries[key] = replace(cache._entries[key], version=0)
+    rt.submit("new", p, 1, tenant="a")
+    assert rt.advance().request_id == "active"
+    assert rt.advance().request_id == "new"
+    assert cache.stats()["prefix_hot_entries"] == 0 and cache.invalid == 1
+    assert cache.stats()["prefix_recurrent_bytes"] == 4
+    rt.clear_litecache()
+    while rt.next_request:
+        assert rt.advance().token_id == 3
+    assert not rt.stats()["assigned_pages"]
+
+
+def test_protection_cannot_block_a_required_page_allocation() -> None:
+    rt = engine(litecache_shared_pages=True, litecache_policy="slru", max_active=1, token_budget=2049)
+    p = [3] * CHUNK
+    emit(rt, p)
+    emit(rt, p)
+    assert rt.stats()["prefix_hot_entries"] == 1
+    assert emit(rt, [4] * CHUNK) == 4
+    stats = rt.stats()
+    assert stats["prefix_page_evictions"] == stats["prefix_hot_evictions"] == 1
+    assert not stats["prefix_hot_bytes"]
+    rt.clear_litecache()
+    assert not rt.stats()["assigned_pages"]
