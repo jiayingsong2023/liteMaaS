@@ -68,6 +68,16 @@ def _state_tensors(layer: Any) -> tuple[torch.Tensor, ...]:
     return *conv, layer.recurrent_states[0], layer.cumulative_length_linear
 
 
+def copy_recurrent_state(fixed: Any, incoming: Any) -> None:
+    """Restore the private slot without changing addresses captured by HIP Graphs."""
+    for target, source in zip(_state_tensors(fixed), _state_tensors(incoming), strict=True):
+        target.copy_(source)
+    # DynamicCache.reset() leaves the storage in place but clears these flags.
+    # A later joint capture asks get_recurrent_state() before launching GDN.
+    if hasattr(fixed, "has_previous_state"):
+        fixed.has_previous_state.update(incoming.has_previous_state)
+
+
 class RecurrentSegmentGraph:
     """Own one captured span and its fixed convolution, recurrence and count tensors."""
 
@@ -108,8 +118,7 @@ class RecurrentSegmentGraph:
         for index, fixed in self.layers:
             incoming = cache.layers[index]
             if incoming is not fixed:
-                for target, source in zip(_state_tensors(fixed), _state_tensors(incoming), strict=True):
-                    target.copy_(source)
+                copy_recurrent_state(fixed, incoming)
                 cache.layers[index] = fixed
 
     def replay(self, x: torch.Tensor) -> torch.Tensor:

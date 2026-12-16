@@ -166,6 +166,8 @@ def logical_cache(cache: DynamicCache, *, include_kv: bool = True) -> DynamicCac
 def receive_cache(lease: Lease, config: Any, incoming: DynamicCache, length: int,
                   *, pin: PagePin | None = None) -> DynamicCache:
     """Keep the local lease, scatter compact KV, or attach a pinned prefix."""
+    from .qwen4_graph import copy_recurrent_state
+
     if pin is None and incoming is lease.pool.caches.get(lease.slot):
         if lease.partial_start is not None or lease.length != length or any(
             incoming.layers[i].lease is not lease or incoming.layers[i].length != length
@@ -189,8 +191,15 @@ def receive_cache(lease: Lease, config: Any, incoming: DynamicCache, length: int
         lease.attach(pin)
     for i, src in enumerate(incoming.layers):
         if i not in lease.pool.layout.layers:
-            # ProcessConnector already isolated GDN state from the packed buffer.
-            cache.layers[i] = src
+            # Keep warmed scalar and joint graphs bound to the same private slot.
+            fixed = cache.layers[i]
+            if (fixed.recurrent_states[0] is not None and src.recurrent_states[0] is not None
+                    and fixed.is_conv_states_initialized == src.is_conv_states_initialized
+                    and fixed.conv_kernel_size == src.conv_kernel_size):
+                copy_recurrent_state(fixed, src)
+            else:
+                # A new slot can adopt the already isolated incoming layer.
+                cache.layers[i] = src
             continue
         dest = cache.layers[i]
         if pin is None:

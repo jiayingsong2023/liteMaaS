@@ -57,7 +57,9 @@ class Tiny:
         gdn.cumulative_length_linear.add_(length)
         for i in range(3):
             gdn.conv_states[i] = input_ids[:, -1:].clone()
+            gdn.is_conv_states_initialized[i] = gdn.has_previous_state[i] = True
         gdn.recurrent_states[0] = input_ids[:, -1:].float()
+        gdn.is_recurrent_states_initialized[0] = True
         logits = torch.zeros(1, 1, 16)
         logits[..., input_ids[0, -1]] = 1
         return SimpleNamespace(cache=cache, logits=logits)
@@ -103,6 +105,35 @@ def test_exact_partial_longest_and_cross_tenant() -> None:
     assert not rt.stats()["prefix_bytes"] and emit(rt, p) == 3 and len(calls) == 7
     with pytest.raises(ValueError, match="2048"):
         engine(chunk_tokens=512)
+
+
+@pytest.mark.parametrize("shared", [False, True])
+def test_restored_slot_preserves_graph_addresses_and_history(shared: bool) -> None:
+    from mini_pd_engine.qwen4_graph import RecurrentSegmentGraph, _state_tensors
+
+    rt = engine(litecache_shared_pages=shared)
+    emit(rt, [5] * CHUNK)
+    cache = rt.memory.caches[0]
+    fixed = cache.layers[0]
+    addresses = [t.data_ptr() for t in _state_tensors(fixed)]
+    with torch.inference_mode():
+        fixed.recurrent_states[0].zero_()
+        assert emit(rt, [5] * CHUNK) == 5
+        assert cache.layers[0] is fixed
+        assert [t.data_ptr() for t in _state_tensors(fixed)] == addresses
+        assert cache.get_recurrent_state(0).item() == 5
+        assert all(fixed.has_previous_state.values())
+        # A single-row graph may also bind a different incoming layer before
+        # the first joint graph is captured for this physical slot combination.
+        from copy import deepcopy
+        incoming = deepcopy(fixed)
+        fixed.reset()
+        cache.layers[0] = incoming
+        graph = RecurrentSegmentGraph.__new__(RecurrentSegmentGraph)
+        graph.layers = ((0, fixed),)
+        graph.bind(cache)
+        assert cache.get_recurrent_state(0).item() == 5
+        assert all(fixed.has_previous_state.values())
 
 
 @pytest.mark.parametrize("damage", ["metadata", "payload", "version", "identity"])
