@@ -2441,3 +2441,37 @@ The three timed blocks in the single-slot replay each use 4,096 input and eight 
 Full-hit TTFT fell 97.7% relative to disabled. Cold TTFT rose 5.0%. The two entries retain 260,868,998 bytes because each stores a complete prefix. The byte limit excludes temporary gathering, active pages, Python overhead and allocator reserves. Both runtimes remain resident during the timing blocks, so their process peaks cannot establish savings. This is a repeated-prompt screen on one Radeon 8060S. It does not estimate a service hit rate, sustained throughput, or Decode speedup. Keep reuse opt-in pending physical page sharing and the M12 mixed-workload comparison.
 
 The locked suite passed 447 tests with 33 overlay-dependent skips. The targeted overlay suite passed 345 tests. Both reported the two existing experimental AMD SDPA warnings. GPU model runs retained the CK warning and reference convolution fallback. The fork run was repeated after tightening the snapshot device and metadata checks. The single-slot timing screen preceded that guard change.
+
+## M13.3 shared KV pages
+
+Enable `litecache_shared_pages=True` together with a positive LiteCache budget and a deployment revision. The default remains off. Use the [M13 setup](#m13-litecache-private-prefix-snapshots) above with its independent controls and shell function.
+
+```bash
+run_m13 --controls "$out/controls.json" --shared-pages --fork --output "$out/shared-fork.json"
+run_m13 --controls "$out/controls.json" --shared-pages --output "$out/shared.json"
+run_m13 --controls "$out/controls.json" --shared-pages --fork --page-size 4096 --output "$out/shared-cow.json"
+```
+
+### Page ownership
+
+[Qwen4Memory](../src/mini_pd_engine/qwen4_memory.py) counts every active lease and every retained snapshot separately. A pin is local to its issuing arena. On a hit the [paged adapter](../src/mini_pd_engine/qwen4_paged.py) binds the same physical KV through the request's stable table. Compressed indices, compression tails, GDN, PLE and logits remain private. The integrity check still reads all committed KV rows in logical order, staged one layer and up to 2,048 rows at a time. A hit avoids a second persistent KV copy. It still incurs hashing and synchronization costs.
+
+Before appending, the lease checks whether the last page is partial and has other owners. If so, it copies only the committed rows of both K and V across all attention layers. The new mapping is in place before forming Prefill rows or the Decode write position. Full pages never need this copy. Release fences the request's stream. Clearing the index only drops snapshot references. Pages return to the free list on the final release. On allocation pressure the lease evicts LRU entries and rechecks whether the tail has become private. Admission still reserves worst-case private capacity.
+
+`prefix_bytes` includes packed state plus the union of pinned page IDs. `active_physical_pages` counts the union of live requests' IDs. A page may count toward both. `assigned_pages` counts their union once. The fixed arena stays allocated, so fewer occupied pages do not imply a smaller process allocation.
+
+### Measurements on Radeon 8060S
+
+The [shared fork](../benchmarks/results/2026-12-16/m13/shared-fork.json) uses the two 3,583-token prompts from the [private fork](../benchmarks/results/2026-12-16/m13/fork.json). Both reuse 2,048 inputs under the same tenant. The separate tenant's warmup missed. At the first paired step, the two leases had 449 logical pages and 321 distinct active physical pages. They shared exactly 128 ordered prefix pages, saving 40 MiB at 320 KiB per page. Clearing the cache released the other tenant's 128 pages and left both live references on each shared page. No tail copy was needed. Both 512-output branches passed the original full bit audits through 501 paired steps. All 513 pages returned.
+
+The [single-slot replay](../benchmarks/results/2026-12-16/m13/shared.json) exercised partial and full restoration, one-token suffixes, A → B → A, and the 32,760 + 8 limit. At 16,384 input tokens both modes retained eight complete checkpoints. The [private snapshots](../benchmarks/results/2026-12-16/m13/copy.json) occupied 2,081,566,232 bytes. Shared snapshots charged 571,612,952 packed bytes plus 1,024 unique pages (335,544,320 bytes), totaling 907,157,272 bytes. The longer prompt reused 16,384 inputs. A subsequent different-tenant miss evicted 15 entries under pressure. The final clear returned all 2,048 pages.
+
+The three same-process 4,096 + 8 timing blocks had median TTFT of 4,166.26 ms disabled, 4,391.03 ms cold and 96.05 ms fully matched. The cold penalty was 5.4%. These measurements cover one repeated input. Compare shared and copied storage at equal checkpoint counts. The earlier private timing run was a different process. A controlled throughput comparison on M12 traces remains open.
+
+### Forced partial page and pressure
+
+The [COW replay](../benchmarks/results/2026-12-16/m13/shared-cow.json) sets 4,096 tokens per page so the 2,048-token checkpoint ends halfway through a page. This is a correctness stress case. Each of the two warmup requests published a partial page and then started Decode, producing two COW operations. Each hot fork copied its own 2,048 committed rows before suffix Prefill, producing two more. The three-page arena evicted one snapshot under pressure. Both concurrent 512-output audits matched the independent references, including 501 joint steps. All three pages returned.
+
+The initial benchmark assertion compared cumulative copies with just the two fork copies. The corrected gate checks both the warmup totals and the fork deltas, in pages and tokens. [Allocator tests](../tests/test_qwen4_memory.py) exercise interrupted allocation, multi-layer copying, stale pins and randomized ownership. [Runtime tests](../tests/test_qwen4_litecache.py) cover cancellation, failed callbacks, corrupt KV, publication and unpack allocation failures, cache eviction and a one-page arena that must drop the last snapshot reference before appending in place. Fault injection and cancellation use CPU fixtures. No device reset was simulated. The single-slot and standard fork runs preceded the defensive unpack allocation fallback. The large-page run includes it.
+
+The locked suite passed 451 tests with 40 overlay-dependent skips. The Qwen4, M9, M12 and GGUF overlay suite passed 356 tests. Both suites emitted the existing two experimental AMD SDPA warnings. Model runs retained the existing CK warning and reference convolution fallback.

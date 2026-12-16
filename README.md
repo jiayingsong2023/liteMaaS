@@ -368,6 +368,14 @@ runtime.clear_litecache()
 
 Only complete 2,048-token chunks are eligible. A full hit uses the saved last logits for the first output. Partial hits resume at the longest saved boundary. Each hit restores private KV pages and independent recurrent state. Capacity covers retained packed snapshots and their metadata, separately from the M10 pool, allocator overhead, temporary buffers and weights. Long entries duplicate earlier KV. Check `prefix_bytes`, `prefix_evictions`, `prefix_restore_ns` and `prefix_publish_ns`. The [M13 audits and measurements](docs/verification.md#m13-litecache-private-prefix-snapshots) include both hot hits and the cost of cold misses.
 
+### M13.3 shared KV pages
+
+Add `litecache_shared_pages=True` to the preceding runtime configuration to enable read-only prefix pages. Keep the same deployment revision and trusted tenant rules. GDN, PLE history, QSA index buffers and tails remain private. The default 16-token pages align with every checkpoint. A larger partial page is copied on the first append while another owner still references it.
+
+The `litecache_bytes` limit charges packed state and distinct pinned pages. The latter already belong to the M10 arena. Avoid adding `pinned_bytes` to the arena size again. The scheduler keeps the original worst-case private reservation for each admitted request. It can evict cached prefixes when an append needs space.
+
+Use `active_physical_pages` and `saved_active_pages` to measure live sharing. An idle runtime can retain `pinned_pages`. After `clear_litecache()` and the last request release, all pages must return. See the [shared-page and copy-on-write audits](docs/verification.md#m133-shared-kv-pages).
+
 ## Qwen4 Q4_K_M text reference
 
 The experimental single-process runner accepts the `ggml-org/Qwen4-35B-A3B-GGUF` Q4_K_M split set and raw text token IDs. It uses its own GGUF reader and Torch dequantization with the Transformers Qwen4 forward. It memory-maps PLE and reads the requested rows. Routed experts are decoded on demand and held in a bounded device cache. Non-expert tensors are dequantized during loading. The runner supports text-only greedy generation up to 4,096 tokens.
