@@ -2301,3 +2301,97 @@ The workload used 227 distinct slot combinations. The engine captured 895 groups
 There was no sustained increase across these windows. Peak PyTorch allocations and reservations reached 24.20 and 32.97 GiB. After drain the allocator retained 31.78 GiB with the model, arena and Graphs still resident. All ten runs returned all 3,847 pages and cleared request slots, handles, reservations, waiting queues and page tables. Peak live KV use in the hour was 1,483 pages. This evidence is limited to one GPU, the tested request distribution and application-level faults. Sixteen active slots remain deferred.
 
 The locked suite passed 438 tests with 22 overlay-dependent skips. With the Qwen4 overlay, the Qwen4, M9 baseline and M12 suites passed 293 tests. Each suite reported two experimental AMD SDPA warnings. The model runs retained the existing CK warning and reference convolution fallback.
+
+## M12 PLE page prefetch and refill ordering
+
+### Two independent changes
+
+**Refill.** With four-layer slicing, `slice_round` and `chunk_round`, the old scheduler took a snapshot at the end of a chunk only if more Prefill was already queued. A partial Decode group could free a slot, admit another Prefill and consume the burst budget before the remaining rows got their turn. The scheduler now records the ready attempt IDs immediately after the chunk, including any new T1. Completion, cancellation, expiry and failure remove attempts from this set. Replacements cannot inherit a previous attempt's turn.
+
+Compare zero-based dispatches 1052–1057 in the [old trace](../benchmarks/results/2026-12-15/m12/continuous/reuse-audit.json) and [new trace](../benchmarks/results/2026-12-16/m12/round-audit.json). After the five-row group, requests 23, 22 and 24 now get a turn before request 25 starts Prefill. The old clean trace had two intervals that crossed two Prefill turns. The two new clean audits had zero. A CPU test also replays the previous 732-request workload and fault seed with synthetic logits and ten turns per sliced chunk. Against the old scheduler at `81b39f6` it reproduced all four double waits in the prior hour. With the new scheduler it saw none. Dispatch membership and the number of failed rows may change with ordering. This is a scheduling check. The new GPU tests below use 48-request traces.
+
+**PLE.** The second chunk can spend most of its first four-layer turn fetching the layer-2 n-gram table. The slow request changes with file-page residency. A separate pair of bit audits times `GGUFWeights.gather` on the submission thread and counts major faults and input blocks using `getrusage(RUSAGE_THREAD)`. The wall time includes index materialization, mapped reads and device submissions. It does not measure GPU kernel duration. During the [baseline audit](../benchmarks/results/2026-12-16/m12/round-audit.report.json), dispatch 228 took 3,976 ms. The gather occupied 3,732 ms of wall time, 595 ms of thread CPU and incurred 22,412 major faults. The [prefetch audit](../benchmarks/results/2026-12-16/m12/hint-audit.json) measured 161 ms and zero major faults in that same gather.
+
+The optional path issues `MADV_WILLNEED` for the pages covered by the current sorted, unique PLE IDs, including rows that span pages and the final partial file page. It suppresses duplicate page hints within a gather. The usual read-only row views, inverse permutation and dequantization perform the actual read. Unsupported or rejected advice falls back to ordinary mapped reads. There is no new persistent page buffer or worker holding a request lease.
+
+Across the 80 gathers with Decode waiting, wall time fell from 20.52 to 4.67 s, thread CPU changed from 4.47 to 4.65 s and major faults fell from 133,185 to zero. Input blocks fell from 21,698,016 to 3,335,352. Zero major faults can still involve storage I/O. The seven immediate repeats of the initial shared 2,048-token prefix cost a median 51.8 ms without hints and 78.7 ms with hints. The option defaults to off. These are observations on this host with its normal OS file cache. The test never flushes the system cache.
+
+### Reproduction
+
+Use the same overlay, model, hardware and [controls](#m12-continuous-adaptive-decode) as the continuous runs. The following commands keep the corrected scheduler and warmup reuse enabled throughout. Three pairs alternate the order of independent processes. Only the first two bit audits time individual gathers. All other timing comes from the ordinary dispatch records.
+
+```bash
+set -e
+export PYTHONPATH="$QWEN4_OVERLAY"
+base=benchmarks/results/2026-12-15/m12
+controls="$base/multi/controls.json"
+extra="$base/arrival/extra.json"
+out=$(mktemp -d)
+run_tail_trial() {
+  local name=$1
+  shift
+  uv run --locked --offline python -u benchmarks/run_m12_continuous.py \
+    --model "$MODEL" --config "$CONFIG" --controls "$controls" --extra "$extra" \
+    --reuse-graph-warmup --output "$out/$name.json" "$@"
+}
+run_tail_trial round-audit --audit --trace-ple
+run_tail_trial hint-audit --audit --trace-ple --prefetch-ple
+run_tail_trial hint-fault --audit --faults --prefetch-ple
+for trial in round-1 hint-1 hint-2 round-2 round-3 hint-3; do
+  case "$trial" in
+    hint-*) run_tail_trial "$trial" --prefetch-ple ;;
+    *) run_tail_trial "$trial" ;;
+  esac
+done
+env -u PYTHONPATH uv run --locked --offline python benchmarks/report_m12_continuous.py \
+  --controls "$controls" --extra "$extra" --compare "$out" --ple \
+  "$out"/{round,hint}-audit.json "$out/hint-fault.json" "$out"/{round,hint}-{1,2,3}.json
+```
+
+### Normal file cache
+
+The [six fresh-process timings](../benchmarks/results/2026-12-16/m12/comparison.json) include all 48 requests per run. Each row gives the median of three runs. Competing Prefill times cover dispatches starting with at least one request ready for Decode. The maximum interval is the median of the three individual maxima. The reporter checks identical scheduling, Graph captures, outputs and retirement across the timed and bit-audited arms.
+
+| Metric | Corrected rounds | Corrected rounds with hints | Change |
+|---|---:|---:|---:|
+| End-to-end tok/s | 21.83 | 22.24 | +1.8% |
+| Saturated tok/s | 20.01 | 20.56 | +2.7% |
+| Longest competing Prefill, ms | 1,883 | 367 | −80.5% |
+| Competing Prefill P99, ms | 684 | 336 | −50.9% |
+| Interval P95, ms | 414 | 435 | +5.1% |
+| Interval P99, ms | 816 | 628 | −23.0% |
+| Longest interval, ms | 2,030 | 964 | −52.5% |
+| TTFT P95, s | 88.86 | 82.20 | −7.5% |
+
+The baseline's longest competing Prefill took 316, 1,883 and 1,997 ms. With hints it took 365, 367 and 395 ms. In the first pair the baseline had higher throughput and lower P99. Interval P95 increased in all three pairs. Peak PyTorch reservations were identical across arms. In the first two hinted trials the longest interval included 780 and 843 ms respectively in a joint Decode dispatch with a new capture. The third included an 832 ms scalar Decode and no Prefill. The trace cannot isolate the source of that scalar delay.
+
+### Controlled cold reads
+
+To reduce cross-trial file-cache effects, the [cold benchmark](../benchmarks/run_m12_cold_ple.py) uses one loaded model with a fresh runtime for each 24-request trial. It copies only the 11,520,258,048 PLE bytes to an unlinked temporary file on the output filesystem, retaining the original page alignment. It verifies the copy by SHA-256, requests eviction of that private file before each trial and reopens a read-only mapping. The original model files and global cache settings are untouched. The temporary file is released on exit. Budget at least 11 GiB of extra disk space. The OS treats eviction and prefetch as advisory. Compare arms within this experiment. The smaller request count and shared model change the timing relative to the 48-request runs.
+
+```bash
+cold="$out/cold"
+uv run --locked --offline python -u benchmarks/run_m12_cold_ple.py \
+  --model "$MODEL" --config "$CONFIG" --controls "$controls" --extra "$extra" --output "$cold"
+env -u PYTHONPATH uv run --locked --offline python benchmarks/report_m12_continuous.py \
+  --controls "$controls" --extra "$extra" --compare "$cold" --ple "$cold"/{round,hint}-{audit,1,2,3}.json
+```
+
+In the cold [control](../benchmarks/results/2026-12-16/m12/cold/round-audit.json) and [candidate](../benchmarks/results/2026-12-16/m12/cold/hint-audit.json) audits, dispatch 30 is the first four layers of request 2's second chunk. It fetched 24,560 PLE rows. Gather time fell from 1,552 to 129 ms, major faults from 12,808 to zero and the complete dispatch from 1,721 to 310 ms. Across 35 competing gathers the total host wall time fell from 10.96 to 2.80 s while CPU time increased from 2.14 to 2.74 s. The reduction in waiting accounts for the benefit.
+
+[Cold median results](../benchmarks/results/2026-12-16/m12/cold/comparison.json) across three alternating pairs follow. All six timed runs start with the same private table digest. The longest competing Prefill fell in each pair, from 1,832–1,838 ms to 403–407 ms.
+
+| Metric | Corrected rounds | Corrected rounds with hints | Change |
+|---|---:|---:|---:|
+| End-to-end tok/s | 20.04 | 21.43 | +6.9% |
+| Longest competing Prefill, ms | 1,837 | 404 | −78.0% |
+| Interval P95, ms | 474 | 434 | −8.4% |
+| Interval P99, ms | 1,055 | 640 | −39.3% |
+| Longest interval, ms | 1,886 | 900 | −52.3% |
+| TTFT P95, s | 96.20 | 86.02 | −10.6% |
+
+### Correctness and scope
+
+In the two experiments together, 184 complete audited requests matched the independent reference bit for bit. The 432 timed requests matched all 52,800 output IDs. The [separate fault audit](../benchmarks/results/2026-12-16/m12/hint-fault.report.json) contributes 40 of the 184 complete audits. It checked 5,476 emitted IDs including prefixes before a six-row injected exception, one cancellation and one timeout. All 17 GPU runs saw at most one Prefill turn and seven other Decode rows between successive emissions. Every run returned all 3,847 pages. No new 16-slot run or hour-long GPU run was performed.
+
+The locked suite passed 444 tests with 25 overlay-dependent skips. With the Qwen4 overlay, the Qwen4, M9 baseline, M12 and GGUF suites passed 313 tests. Each suite reported the existing two AMD SDPA warnings. Model runs retained the CK warning and reference convolution fallback.

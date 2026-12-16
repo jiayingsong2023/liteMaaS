@@ -339,11 +339,13 @@ runtime = Qwen4Runtime(model, context_tokens=32768, token_budget=61440,
                        adaptive_decode=True, stable_slots=True)
 ```
 
-`adaptive_decode` enables wide execution and advances the compatible FIFO prefix. An incompatible or expired head takes a scalar turn. With slicing and `slice_round` enabled, `chunk_round` extends the ready round to whole chunk boundaries when more Prefill is waiting. `stable_slots` restores the free-slot order after a drain to improve reuse across similar bursts. It leaves active slots and the physical page order untouched.
+`adaptive_decode` enables wide execution and advances the compatible FIFO prefix. An incompatible or expired head takes a scalar turn. With slicing and `slice_round` enabled, `chunk_round` snapshots the ready Decode attempts at each whole chunk boundary, including the last queued chunk. A replacement Prefill waits for those attempts to get a turn. `stable_slots` restores the free-slot order after a drain to improve reuse across similar bursts. It leaves active slots and the physical page order untouched.
 
 The runtime retains at most 24 joint Graph groups. Check `joint_groups`, `joint_evictions` and `wide_captures` in `stats()`. Two-row steps in a four- or eight-slot runtime count toward `wide_rows`. The original two-slot path keeps its paired counters. New groups can be expensive on first use. See the [three-way comparison, cold costs and memory limits](docs/verification.md#m12-adaptive-decode-and-chunk-boundaries).
 
 For workloads with frequent slot replacement, add `reuse_graph_warmup=True` to the example above. After a successful joint step, the executor can skip two eager warmup passes per segment when capturing another group of the same width on its dedicated stream. New groups still capture their own addresses. Failed bindings clear the warmup history. The option defaults to off. See `joint_warmup_reuses` in `stats()` and the [continuous refill benchmark](docs/verification.md#m12-continuous-adaptive-decode).
+
+For cold, scattered PLE reads, pass `prefetch_ple=True` to `load_reference` or `--prefetch-ple` to the Qwen4 runner. This opt-in Linux file-page hint uses the actual sorted PLE row IDs. Already resident rows can cost extra system calls. See [PLE measurements and refill ordering](docs/verification.md#m12-ple-page-prefetch-and-refill-ordering).
 
 ## Qwen4 Q4_K_M text reference
 

@@ -160,7 +160,11 @@ PYTHONPATH="$QWEN4_OVERLAY" uv run --locked --offline pytest -q -rs \
 
 **运行范围**　使用 `prefill_slice_layers=4, slice_round=True, chunk_round=True, adaptive_decode=True, stable_slots=True` 显式启用。每次排空后恢复固定槽位顺序，按物理槽位组合最多保留 24 组 Graph。固定到达实验中，8 路预热后保留 22 组，分配器保留量约 32.73 GiB，36 次正式运行均无新增捕获。
 
-**持续换槽**　可另加 `reuse_graph_warmup=True`，在同一执行器和捕获流上按批宽复用预热。物理槽位组合变化时仍按新地址捕获，执行异常时清除预热记录。[三对冷启动实测](../benchmarks/results/2026-12-15/m12/continuous/comparison.json)每轮覆盖 62 种组合、43 次淘汰。8 路端到端吞吐从 20.13 提至 21.16 tok/s，输出间隔 P95 从 594 降至 443 ms，P99 从 914 降至 788 ms。最长间隔仍约 2 秒，六轮中有五轮的最长间隔主要耗在一次 Prefill 调度。下一步拆测这次等待，并验证最后一个 Prefill 结束后，Decode 释放槽位触发补位时的轮转边界。
+**持续换槽**　可另加 `reuse_graph_warmup=True`，在同一执行器和捕获流上按批宽复用预热。物理槽位组合变化时仍按新地址捕获，执行异常时清除预热记录。[三对冷启动实测](../benchmarks/results/2026-12-15/m12/continuous/comparison.json)每轮覆盖 62 种组合、43 次淘汰。8 路端到端吞吐从 20.13 提至 21.16 tok/s，输出间隔 P95 从 594 降至 443 ms，P99 从 914 降至 788 ms。六轮中有五轮的最长间隔主要耗在一次约 2 秒的 Prefill 调度。
+
+**补位轮转修复**　启用 `chunk_round` 后，最后一个 Prefill 分块结束时也记录就绪请求。即使部分 Decode 批释放槽位并触发补位，剩余请求仍先走完当前轮。回放原 732 个请求的负载和故障种子，CPU 调度测试的双重等待从 4 次降至 0 次。新一轮 17 次 GPU 实测也均未出现双重等待。[复现步骤与范围](verification.md#m12-ple-page-prefetch-and-refill-ordering)。
+
+**PLE 冷读**　长等待集中在第 2 层 PLE 的随机文件缺页。加载模型时显式启用 `prefetch_ple=True`，按实际索引预读文件页。[受控冷读](../benchmarks/results/2026-12-16/m12/cold/comparison.json)中，Decode 等待期间最长 Prefill 调度从 1,837 降至 404 ms，输出间隔 P99 降低 39.3%，吞吐提高 6.9%。[普通文件缓存](../benchmarks/results/2026-12-16/m12/comparison.json)下，P99 降低 23.0%，P95 升高 5.1%。预读默认关闭，优先用于冷读频繁的场景。后续可按实测缺页情况决定是否预读，并拆测剩余的 Decode 长间隔。
 
 - [ ] M12.1 固定请求内容、到达时间和租户分布。按[统一验收](#统一验收)覆盖等长、异长、突发到达和相同长前缀，按容量逐级测试并发 1、2、4、8。16 路容量验证暂缓。超额拒绝单列。
   - [x] 固定 4、8 路插入长请求与四组连续补位，用[独立单请求对照](../benchmarks/results/2026-12-15/m12/multi/controls.json)核对输出。归档[4 路报告](../benchmarks/results/2026-12-15/m12/multi/report-4.json)与[8 路报告](../benchmarks/results/2026-12-15/m12/multi/report-8.json)。
@@ -169,6 +173,7 @@ PYTHONPATH="$QWEN4_OVERLAY" uv run --locked --offline pytest -q -rs \
   - [x] 归档 [4 路联合补位](../benchmarks/results/2026-12-15/m12/policy/refill-cached-4.report.json)与 [8 路混合、补位和恢复](../benchmarks/results/2026-12-15/m12/policy/endurance-8.report.json)。
   - [x] 归档[带宽校准](../benchmarks/results/2026-12-15/m12/arrival/calibration.report.json)、[4 路](../benchmarks/results/2026-12-15/m12/arrival/slots-4.report.json)和 [8 路](../benchmarks/results/2026-12-15/m12/arrival/slots-8.report.json)固定到达报告。固件计数器按秒平滑，无法分辨单个内核的瞬时带宽。
 - [x] M12.3 按实测瓶颈逐项调整批大小、Prefill 预算或内核。每次只改变一个因素，先过逐位审计，再成对复测，保留未采纳结果。
+  - [x] 修复动态补位打断当前轮次的问题，归档 [PLE 预读的两组交替对照和故障审计](../benchmarks/results/2026-12-16/m12/)。
   - [x] 归档 [4 路](../benchmarks/results/2026-12-15/m12/adaptive/slots-4.report.json)和 [8 路](../benchmarks/results/2026-12-15/m12/adaptive/slots-8.report.json)固定批宽、自适应批宽、分块交界轮转三组实测与 Graph 缓存回放。
   - [x] 双槽位 4K 与 32K 混合请求的 [Prefill 层预算 A/B](../benchmarks/results/2026-12-15/m12/ab-32768.json)和[部分层中断与槽位复用](../benchmarks/results/2026-12-15/m12/interruptions.json)。
   - [x] 对比[片间调度](../benchmarks/results/2026-12-15/m12/policy/round-4.report.json)与联合执行，保留[按批宽缓存导致重复捕获的结果](../benchmarks/results/2026-12-15/m12/policy/refill-4.report.json)。
@@ -348,3 +353,4 @@ M9–M12 以独立请求为对照，共享前缀只作为输入特征，实际�
 | M12 · 固定到达与硬件采样 | 2026-12-15 · `035b0aa` | [复现与测量口径](verification.md#m12-fixed-arrivals-and-apu-telemetry) · [校准、采样与请求轨迹](../benchmarks/results/2026-12-15/m12/arrival/) | 64 个并发请求逐位通过，192 个计时请求共 24,192 个 ID 一致，32 次排空均完整回收 | 同一突发负载 4、8 路联合吞吐分别为 20.92、19.83 tok/s。8 路联合执行比例为 47.7%，P99 为 578 ms | 暂缓 16 路，优先研究小批量执行与分块交界调度 |
 | M12 · 自适应 Decode 与分块交界 | 2026-12-15 · `80c4b03` | [复现与限制](verification.md#m12-adaptive-decode-and-chunk-boundaries) · [硬件采样及请求轨迹](../benchmarks/results/2026-12-15/m12/adaptive/) | 96 个请求逐位通过，288 个计时请求共 36,288 个 ID 一致，48 次排空完整回收 | 8 路混合突发吞吐提高 8.5%，长请求竞争期间短请求 P99 降低 37.1% | 新策略显式启用。继续验证持续换槽与 Graph 淘汰 |
 | M12 · 持续换槽与故障恢复 | 2026-12-16 · `61dcf8c` | [复现与边界](verification.md#m12-continuous-adaptive-decode) · [轨迹及统计](../benchmarks/results/2026-12-15/m12/continuous/) | 136 个完整请求逐位通过。连续满载一小时，93 次故障注入，所有未中断请求完成 | 三对实测吞吐提高 5.1%，间隔 P95 降低 25.5%，P99 降低 13.7% | 按批宽复用预热可选。继续定位约 2 秒的 Prefill 等待及补位边界 |
+| M12 · 补位轮转与 PLE 预读 | 2026-12-16 · `e655035` | [复现与边界](verification.md#m12-ple-page-prefetch-and-refill-ordering) · [两组实测与审计](../benchmarks/results/2026-12-16/m12/) | 184 个完成请求逐位一致，52,800 个计时输出 ID 全部匹配，17 次 GPU 实测均无双重等待 | 受控冷读 P99 降低 39.3%，普通缓存 P99 降低 23.0%，普通缓存 P95 升高 5.1% | 修复已纳入分块轮转。PLE 预读按需启用 |
