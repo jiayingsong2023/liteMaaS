@@ -391,6 +391,10 @@ The interval is a positive multiple of 2,048 tokens. Prefill still executes in 2
 
 Segmented LRU promotes a checkpoint after a validated restore, with at most half the cache byte cap protected. It can demote old entries or evict a protected entry under pressure. Physical page pressure favors entries that actually release pages. Check `prefix_recurrent_bytes`, `prefix_omitted`, `prefix_hot_hits`, `prefix_byte_evictions` and `prefix_page_evictions` alongside skipped tokens and latency. See the [M13.4 comparisons](docs/verification.md#m134-checkpoint-spacing-and-eviction).
 
+### M13.5 mixed service replay
+
+Keep LiteCache off by default. On the [four- and eight-slot M12 replays](docs/verification.md#m135-mixed-service-replay), shared pages with 4K checkpoints and segmented LRU skipped 29.49% of burst inputs and raised output throughput by 14.29% and 15.45%. At eight slots, TTFT P95 fell 21.77% while inter-token P99 rose 6.00%. Long documents with zero reuse lost 5.40% and 4.63% throughput. Measure tenant-local reuse and both latency distributions before enabling this option. These synthetic measurements include runtime queueing and exclude HTTP and tokenization.
+
 ## Qwen4 Q4_K_M text reference
 
 The experimental single-process runner accepts the `ggml-org/Qwen4-35B-A3B-GGUF` Q4_K_M split set and raw text token IDs. It uses its own GGUF reader and Torch dequantization with the Transformers Qwen4 forward. It memory-maps PLE and reads the requested rows. Routed experts are decoded on demand and held in a bounded device cache. Non-expert tensors are dequantized during loading. The runner supports text-only greedy generation up to 4,096 tokens.

@@ -2525,3 +2525,99 @@ Two overlapping 4,096 inputs under the same tenant produced three executed chunk
 The policy run audited 32 requests against independent full recomputation and checked all 288 timed output IDs across 36 requests. The [two-slot fork](../benchmarks/results/2026-12-16/m13/policy-fork.json) adds two tenants' warmups and two different 512-output suffix branches. The first local restore promoted the shared 2,048-token prefix and the second hit the protected entry. The fork checks numerical isolation under the candidate configuration. Its prompt length does not exercise intermediate checkpoint omission.
 
 The two branches matched the original reference through 501 joint steps and returned all 513 pages. The locked suite passed 457 tests with 52 overlay-dependent skips. The Qwen4, M9, M12, M13 and GGUF overlay suite passed 374 tests. Both emitted the existing AMD SDPA warnings. Model runs retained the CK warning and reference convolution fallback.
+
+## M13.5 mixed service replay
+
+### Protocol and reproduction
+
+Use the same Qwen4-35B-A3B Q4_K_M checkpoint, configuration and Transformers overlay as [M13](#m13-litecache-private-prefix-snapshots). The [runner](../benchmarks/run_m13_mixed.py) uses the [M12 service loop](../benchmarks/run_m12_multi.py), [fixed arrival plans](../benchmarks/m12_arrivals.py) and independent nonpaged controls. Run the four processes serially on an otherwise idle device. The reporting command also works offline under the locked dependencies with the saved JSON files.
+
+```bash
+base=benchmarks/results/2026-12-15/m12
+out=benchmarks/results/2026-12-16/m13
+for trace in burst late; do
+  for n in 4 8; do
+    raw="$out/$trace-$n.json"
+    PYTHONPATH="$QWEN4_OVERLAY" uv run --locked --offline python -u benchmarks/run_m13_mixed.py \
+      --model "$MODEL" --config "$CONFIG" --slots "$n" --scenario "$trace" --rounds 4 \
+      --controls "$base/multi/controls.json" --extra "$base/arrival/extra.json" --output "$raw"
+    uv run --locked --offline python benchmarks/report_m13_mixed.py \
+      "$raw" "$base/multi/controls.json" "$base/arrival/extra.json"
+  done
+done
+```
+
+Each process owns a resident model, paged arena and warmed Decode graphs. All modes use 16-token pages, 2,048-token Prefill chunks, four-layer slicing, chunk-boundary rotation, stable slots, adaptive joint Decode, eight waiting positions and a token budget of 32,768 + (slots − 1) × 4,096. Each replay begins with an empty prefix index. Off disables prefix reuse. Private stores copies of KV. Shared pins physical pages. Both use 2K checkpoints and LRU. SLRU uses the same shared pages, the M13.4 4K stride with first and final complete blocks retained, and a protected segment. Each enabled mode has a 2 GiB charge limit.
+
+One untimed audit of every mode precedes four timed rounds. In those rounds each mode occupies each position once and follows each other mode once within rounds. All requests have fixed output lengths. Publication, lookup, validation, recomputation and scheduler delays are inside the timed window. Clearing the index between runs is outside. Throughput divides all output IDs including first tokens by time from replay start to the last emission. TTFT and request latency start at scheduled arrival. ITL measures adjacent emissions within one request. The [reporter](../benchmarks/report_m13_mixed.py) gives per-round nearest-rank percentiles, their medians, pooled percentiles and paired changes versus off. At 4–10 requests per replay, request P95 is the slowest request in that replay. ITL has many more samples. These are synthetic in-process service measurements. HTTP, tokenization, network buffering, client cancellation and live traffic distributions remain outside this test.
+
+### Correctness and ownership
+
+The first private restore exposed a stale GDN binding during joint graph capture. Resetting a previously used slot clears the per-stream history flags. Rebinding tensor contents alone left the previous state inaccessible through the cache API. [Paged restore](../src/mini_pd_engine/qwen4_paged.py) now copies compatible layers into the existing private slot. [Graph binding](../src/mini_pd_engine/qwen4_graph.py) also restores the flags. [Regression tests](../tests/test_qwen4_litecache.py) check the addresses, state and history for both restore paths. All reported arms were restarted after the fix.
+
+The off audit compares all Prefill and Decode hashes with the original M12 controls and records individual QSA selection hashes. Each restored audit compares the ordered executed suffix against this verified sequence, removing ten calls per skipped block. First logits, 132 logical cache tensors, all subsequent logits, Decode selections and IDs still have to match full recomputation. Every timed replay checks attempts, token indices, termination and IDs. The archive preserves scheduled and actual arrival times, dispatches, per-request restores, token timestamps, charge before clear and ownership after clear. Offline validation also reconstructs FIFO rotation, checks that at most one Prefill turn intervenes in a stream gap, and rejects incomplete or mismatched rounds.
+
+### Control for graph interference
+
+The first [8-slot burst comparison](../benchmarks/results/2026-12-16/m13/burst-8.json) alternates modes inside one runtime. The default limit of 24 joint graph groups is enough for either scheduling pattern alone. The two patterns together exceeded it. During the first audit, off captured 15 groups, private captured 12 more and three were evicted. In timed trials off incurred 13 captures every time. Private, shared and SLRU each incurred either zero or 12, depending on the preceding arm. Their respective median throughputs of 20.24, 25.52, 25.55 and 24.50 output tokens/s therefore include a mode-switching penalty. This exaggerates the steady-state benefit of caching and distorts ITL.
+
+For the primary eight-slot burst comparison, give each mode its own runtime and graph cache on the same loaded model. Keep the same 24-group limit, order and empty prefix starts. Only one runtime executes at a time. Absolute allocated bytes include all four resident runtimes in this follow-up. Use the single-runtime experiment for absolute memory comparisons.
+
+```bash
+PYTHONPATH="$QWEN4_OVERLAY" uv run --locked --offline python -u benchmarks/run_m13_mixed.py \
+  --model "$MODEL" --config "$CONFIG" --slots 8 --scenario burst --rounds 4 --isolate-modes \
+  --controls "$base/multi/controls.json" --extra "$base/arrival/extra.json" --output "$out/isolated-8.json"
+uv run --locked --offline python benchmarks/report_m13_mixed.py \
+  "$out/isolated-8.json" "$base/multi/controls.json" "$base/arrival/extra.json"
+```
+
+### Reusable burst
+
+[Four slots](../benchmarks/results/2026-12-16/m13/burst-4.json) and [eight isolated slots](../benchmarks/results/2026-12-16/m13/isolated-8.json) replay the same ten requests, 27,780 inputs and 1,248 outputs. Four tenants each submit one branch at zero and another at 1.5 s. A chat and an unrelated document arrive at 12 s. Only the four returning branches hit. Each reuses exactly 2,048 tokens. In all enabled arms 8,192 inputs (29.49%) were skipped and 15 chunks ran instead of 19. Each ITL distribution contains 1,238 intervals per replay. All primary timed runs had zero joint graph captures.
+
+Values below are medians of four rounds. The request columns are in seconds. ITL is in milliseconds. Percent changes below use ratios of unrounded medians. The reporter also returns every paired delta.
+
+| Slots | Mode | Output tok/s | TTFT P50 | TTFT P95 | Request P95 | ITL P95 | ITL P99 |
+|---:|---|---:|---:|---:|---:|---:|---:|
+| 4 | Off | 21.44 | 24.46 | 41.29 | 54.83 | 286 | 358 |
+| 4 | Private | 24.64 | 22.41 | 33.97 | 46.76 | 285 | 350 |
+| 4 | Shared | 24.50 | 22.54 | 34.27 | 47.05 | 285 | 357 |
+| 4 | 4K + SLRU | 24.50 | 22.58 | 34.30 | 47.05 | 284 | 356 |
+| 8 | Off | 22.03 | 24.12 | 37.90 | 53.90 | 357 | 437 |
+| 8 | Private | 25.47 | 14.50 | 29.55 | 48.03 | 365 | 462 |
+| 8 | Shared | 25.41 | 14.61 | 29.71 | 48.14 | 364 | 461 |
+| 8 | 4K + SLRU | 25.43 | 14.57 | 29.65 | 48.10 | 363 | 463 |
+
+With 4K + SLRU, paired throughput improves in all four rounds by 13.7–14.6% at four slots and 15.1–16.0% at eight. Aggregate Prefill dispatch time falls from 29.61 to 22.54 s and 29.91 to 22.73 s respectively. Decode dispatch time changes from 28.51 to 28.32 s and 26.67 to 26.25 s. At four slots median first-wave TTFT increases from 10.27 to 10.91 s while returning-branch TTFT falls from 28.19 to 23.79 s. At eight slots the corresponding changes are 20.13 to 18.25 s and 25.40 to 10.46 s. Returning requests can now start while the first wave is still active. Eight-slot ITL P99 increases in every pair by 5.1–6.5%. A shorter wait for the first token does not guarantee smoother streaming.
+
+Private and shared restore have similar throughput. Sharing saves up to 128 / 512 active physical pages (40 / 160 MiB) at the first-dispatch observations, in addition to avoiding packed KV copies. The fixed arena remains allocated. Peak cache charges are 663.85 MiB private and 623.85 MiB shared. All three enabled arms retain 360 MiB of GDN matrices. Neither shared mode omits checkpoints or evicts entries on this trace. SLRU promotes four prefixes but sees zero subsequent hot hits. There is no evidence here for an incremental speedup from SLRU. On the 4K + SLRU arm, lookup and restore total 319 / 323 ms per replay, and publication totals 598 / 596 ms.
+
+### Zero-reuse long document
+
+[Four slots](../benchmarks/results/2026-12-16/m13/late-4.json) start three independent 2,113-token prompts, followed at 9 s by a 32,253-token document. [Eight slots](../benchmarks/results/2026-12-16/m13/late-8.json) start seven, followed at 26 s by the document. The arrival plans differ across widths and are identical across arms within each width. All requests generate 128 outputs, giving 512 / 1,024 outputs and 508 / 1,016 ITLs. All modes run 22 / 30 chunks and skip zero tokens. The long request sets TTFT P95.
+
+| Slots | Mode | Output tok/s | TTFT P50 s | TTFT P95 s | Request P95 s | ITL P95 ms | ITL P99 ms | Publish s |
+|---:|---|---:|---:|---:|---:|---:|---:|---:|
+| 4 | Off | 9.35 | 7.33 | 41.81 | 45.73 | 347 | 360 | 0 |
+| 4 | Private | 8.63 | 7.64 | 46.39 | 50.32 | 373 | 532 | 4.01 |
+| 4 | Shared | 8.63 | 7.68 | 46.40 | 50.31 | 370 | 522 | 3.89 |
+| 4 | 4K + SLRU | 8.85 | 7.70 | 44.78 | 48.86 | 364 | 481 | 2.44 |
+| 8 | Off | 13.88 | 17.65 | 43.86 | 55.48 | 358 | 420 | 0 |
+| 8 | Private | 12.92 | 18.65 | 49.35 | 60.45 | 441 | 494 | 4.39 |
+| 8 | Shared | 12.94 | 18.66 | 49.26 | 60.45 | 446 | 489 | 4.28 |
+| 8 | 4K + SLRU | 13.24 | 18.70 | 47.47 | 59.38 | 424 | 485 | 2.84 |
+
+The 4K stride omits six intermediate checkpoints. Four-slot shared peak charge falls from 1,999 to 1,564 MiB. At eight slots it falls from 1,999 to 1,979 MiB and evictions fall from four to zero. Despite less publication work, throughput still falls by 5.40% / 4.63% against off. ITL P99 rises by 33.79% / 15.49%.
+
+### Memory and deployment decision
+
+Median per-replay PyTorch peak allocated GiB in the single-runtime runs, including the resident model, arena and graphs. This differs from both cache charge and allocator reservations.
+
+| Trace | Off | Private | Shared | 4K + SLRU |
+|---|---:|---:|---:|---:|
+| Burst 4 | 23.32 | 23.82 | 23.63 | 23.63 |
+| Burst 8, switching | 24.18 | 24.68 | 24.48 | 24.48 |
+| Late 4 | 23.44 | 25.31 | 24.61 | 24.18 |
+| Late 8 | 24.36 | 26.22 | 25.59 | 25.35 |
+
+Across all five archives, including the switching diagnostic, 168 requests passed full audits. All 84,480 output IDs from 672 timed requests matched. All 100 replays drained and returned 2,819 / 3,847 physical pages after clear. Keep prefix reuse off by default. For verified tenant-local reuse, shared pages and 4K + SLRU offer a bounded opt-in with lower cold publication costs than 2K shared. A production choice still needs actual reuse distributions and sustained client-side tails at the gateway.
