@@ -1,0 +1,197 @@
+{
+  "requests": 24,
+  "completed": 24,
+  "outcomes": {
+    "length": 24
+  },
+  "failures": 0,
+  "audited": 24,
+  "seconds": 154.040082594,
+  "saturated_s": 81.542013464,
+  "outputs": 2912,
+  "tok_s": 18.904170596136936,
+  "quarters": [
+    {
+      "outputs": 0,
+      "itl": null,
+      "samples": 0,
+      "full": 0,
+      "median_bytes": {},
+      "full_bytes": {}
+    },
+    {
+      "outputs": 224,
+      "itl": {
+        "p50_ms": 174.074159,
+        "p95_ms": 684.714971,
+        "p99_ms": 1425.098738,
+        "p100_ms": 1771.917319
+      },
+      "samples": 0,
+      "full": 0,
+      "median_bytes": {},
+      "full_bytes": {}
+    },
+    {
+      "outputs": 640,
+      "itl": {
+        "p50_ms": 155.938462,
+        "p95_ms": 383.685074,
+        "p99_ms": 1351.781395,
+        "p100_ms": 1431.302012
+      },
+      "samples": 2,
+      "full": 0,
+      "median_bytes": {
+        "allocated": 25475787264.0,
+        "reserved": 29476519936.0,
+        "device_used": 33266135040.0,
+        "rss": 14623131648.0
+      },
+      "full_bytes": {}
+    },
+    {
+      "outputs": 352,
+      "itl": {
+        "p50_ms": 381.634502,
+        "p95_ms": 618.264872,
+        "p99_ms": 1085.715398,
+        "p100_ms": 1093.63038
+      },
+      "samples": 6,
+      "full": 0,
+      "median_bytes": {
+        "allocated": 25514998784.0,
+        "reserved": 31548506112.0,
+        "device_used": 35386535936.0,
+        "rss": 16866893824.0
+      },
+      "full_bytes": {}
+    }
+  ],
+  "saturated_outputs": 1216,
+  "saturated_tok_s": 14.912557936000098,
+  "saturated_completed": 8,
+  "itl": {
+    "p50_ms": 186.235958,
+    "p95_ms": 491.111915,
+    "p99_ms": 991.662842,
+    "p100_ms": 1771.917319
+  },
+  "live_itl": {
+    "p50_ms": 176.738468,
+    "p95_ms": 618.264872,
+    "p99_ms": 1237.63039,
+    "p100_ms": 1771.917319
+  },
+  "max_intervening_decodes": 7,
+  "max_prefill_turns": 1,
+  "multiple_prefill_turns": 0,
+  "worst": {
+    "ns": 1771917319,
+    "request": 0,
+    "previous_record": 29,
+    "record": 31,
+    "prefill_ns": 1721069130,
+    "capture_dispatch_ns": 0
+  },
+  "intervals_with_capture": 173,
+  "itl_with_capture": {
+    "p50_ms": 430.150302,
+    "p95_ms": 984.754159,
+    "p99_ms": 1431.302012,
+    "p100_ms": 1431.302012
+  },
+  "itl_without_capture": {
+    "p50_ms": 180.218849,
+    "p95_ms": 396.915933,
+    "p99_ms": 977.137423,
+    "p100_ms": 1771.917319
+  },
+  "queue": {
+    "p50_ms": 45257.956677,
+    "p95_ms": 87745.287452,
+    "p99_ms": 91629.551488,
+    "p100_ms": 91629.551488
+  },
+  "ttft": {
+    "p50_ms": 55248.115541,
+    "p95_ms": 101798.032378,
+    "p99_ms": 103108.516017,
+    "p100_ms": 103108.516017
+  },
+  "widths": {
+    "2": 84,
+    "3": 103,
+    "4": 41,
+    "5": 100,
+    "6": 109,
+    "7": 51,
+    "8": 55
+  },
+  "joint_rows": 2592,
+  "joint_pct": 89.75069252077563,
+  "unique_groups": 33,
+  "captures": 33,
+  "evictions": 9,
+  "invalidated": 0,
+  "warmup_reuses": 26,
+  "rejections": 1,
+  "recaptures": 0,
+  "hits_after_recapture": 0,
+  "cold": {
+    "p50_ms": 220.813904,
+    "p95_ms": 537.049295,
+    "p99_ms": 650.589272,
+    "p100_ms": 650.589272
+  },
+  "warm": {
+    "p50_ms": 105.183858,
+    "p95_ms": 154.121419,
+    "p99_ms": 157.760853,
+    "p100_ms": 161.089797
+  },
+  "cold_s": 8.231120882,
+  "peak_pages": 1465,
+  "free_pages": 3847,
+  "full_cache_samples": 0,
+  "full_cache_bytes": {},
+  "drained": {
+    "allocated": 25522891264,
+    "reserved": 33613152256,
+    "peak_allocated": 25966025728,
+    "peak_reserved": 34372321280,
+    "rss": 19034968064,
+    "device_used": 37951258624,
+    "active": 0,
+    "waiting": 0,
+    "pages": 0,
+    "tail_tokens": 0,
+    "caches": 8,
+    "graphs": 623
+  },
+  "competing_prefill": {
+    "p50_ms": 147.572592,
+    "p95_ms": 321.041005,
+    "p99_ms": 1120.296745,
+    "p100_ms": 1721.06913
+  },
+  "slowest_competing_record": 30,
+  "ple": {
+    "calls": 35,
+    "wall_s": 10.963096261,
+    "cpu_s": 2.143590592,
+    "major": 79377,
+    "input_blocks": 14702760,
+    "slowest": {
+      "index": 30,
+      "name": "per_layer_token_embd.weight",
+      "rows": 24560,
+      "wall_ns": 1552469988,
+      "cpu_ns": 229788366,
+      "major": 12808,
+      "input_blocks": 2811472
+    },
+    "slowest_turn_ms": 1721.06913
+  }
+}

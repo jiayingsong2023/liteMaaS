@@ -7,7 +7,8 @@ from hashlib import sha256
 import json
 from pathlib import Path
 from random import Random
-from time import perf_counter_ns
+import resource
+from time import perf_counter_ns, thread_time_ns
 from typing import Any
 from unittest.mock import patch
 
@@ -19,6 +20,7 @@ from m12_controls import metadata
 from m12_faults import InjectedError
 from run_m12_multi import memory, verify_drain
 from mini_pd_engine import CapacityError
+from mini_pd_engine.qwen4 import GGUFWeights, ReferenceModel
 from mini_pd_engine.qwen4_batch import BatchedDecode
 from mini_pd_engine.qwen4_runtime import Qwen4Runtime, RequestState
 
@@ -35,7 +37,7 @@ def workload(seed: int) -> list[str]:
 
 
 def run(engine: Qwen4Runtime, refs: dict[str, Any], *, jobs: int, seconds: int,
-        audit: bool, faults: bool, seed: int) -> dict[str, Any]:
+        audit: bool, faults: bool, seed: int, trace_ple: bool = False) -> dict[str, Any]:
     recipes = workload(seed)
     prompts = {name: recipe(name) for name in recipes}
     rng = Random(seed)
@@ -51,6 +53,21 @@ def run(engine: Qwen4Runtime, refs: dict[str, Any], *, jobs: int, seconds: int,
     errors = []
     verified = []
     observed = 0
+    gathers: list[dict[str, Any]] = []
+    gather = GGUFWeights.gather
+
+    def timed_gather(weights: GGUFWeights, name: str, indices: torch.Tensor) -> torch.Tensor:
+        before = resource.getrusage(resource.RUSAGE_THREAD)
+        cpu = thread_time_ns()
+        start_ns = perf_counter_ns()
+        result = gather(weights, name, indices)
+        elapsed = perf_counter_ns()-start_ns
+        after = resource.getrusage(resource.RUSAGE_THREAD)
+        gathers.append(dict(index=len(records), name=name, rows=indices.numel(), wall_ns=elapsed,
+                            cpu_ns=thread_time_ns()-cpu, major=after.ru_majflt-before.ru_majflt,
+                            input_blocks=after.ru_inblock-before.ru_inblock))
+        return result
+
     step = BatchedDecode.step
     next_fault = 2
     modes = deque(["error", "cancel", "timeout"])
@@ -168,7 +185,8 @@ def run(engine: Qwen4Runtime, refs: dict[str, Any], *, jobs: int, seconds: int,
             context = nullcontext()
             if audit:
                 context = patch.object(BatchedDecode, "step", record) if width else checks[key].capture()
-            with context:
+            probe = patch.object(GGUFWeights, "gather", timed_gather) if trace_ple and not decode else nullcontext()
+            with context, probe:
                 events = engine.advance_batch()
             if (decode or events) and [e.request_id for e in events] != members:
                 raise RuntimeError("wrong event order")
@@ -220,8 +238,20 @@ def run(engine: Qwen4Runtime, refs: dict[str, Any], *, jobs: int, seconds: int,
     return dict(audit=audit, jobs=jobs, seconds=seconds, faults=faults, seed=seed, arrivals=arrivals,
                 submitted_ns=submitted, cutoff_ns=cutoff, elapsed_ns=end, records=records,
                 terminal=terminal, samples=samples, stats=stats, drained=memory(engine), errors=errors,
-                verified=verified, observed=observed,
+                verified=verified, observed=observed, ple_gathers=gathers,
                 outputs={k: sha256(json.dumps(v).encode()).hexdigest() for k, v in tokens.items()})
+
+
+def collect(args: argparse.Namespace, model: ReferenceModel, refs: dict[str, Any]) -> dict[str, Any]:
+    engine = Qwen4Runtime(model, context_tokens=32768, max_active=8, max_waiting=8, token_budget=61440,
+                          prefill_slice_layers=4, slice_round=True, chunk_round=True,
+                          adaptive_decode=True, stable_slots=True, reuse_graph_warmup=args.reuse_graph_warmup)
+    result = run(engine, refs, jobs=args.jobs, seconds=args.seconds, audit=args.audit,
+                 faults=args.faults, seed=args.seed, trace_ple=args.trace_ple)
+    result.update(prefetch_ple=model.weights.prefetch_ple,
+                  controls=[sha256(p.read_bytes()).hexdigest() for p in (args.controls, args.extra)],
+                  reuse_graph_warmup=args.reuse_graph_warmup, limit=engine.decode.GROUP_LIMIT)
+    return result
 
 
 def main() -> None:
@@ -234,19 +264,15 @@ def main() -> None:
     parser.add_argument("--faults", action="store_true")
     parser.add_argument("--audit", action="store_true")
     parser.add_argument("--reuse-graph-warmup", action="store_true")
+    parser.add_argument("--trace-ple", action="store_true")
+    parser.add_argument("--prefetch-ple", action="store_true")
     parser.set_defaults(context_tokens=32768)
     args = parser.parse_args()
     if args.jobs < 24 or args.seconds < 0:
         parser.error("expected at least 24 requests or a positive duration")
     refs = references(args.controls, args.extra, metadata(args))
-    with load_model(args) as model:
-        engine = Qwen4Runtime(model, context_tokens=32768, max_active=8, max_waiting=8, token_budget=61440,
-                              prefill_slice_layers=4, slice_round=True, chunk_round=True,
-                              adaptive_decode=True, stable_slots=True, reuse_graph_warmup=args.reuse_graph_warmup)
-        result = run(engine, refs, jobs=args.jobs, seconds=args.seconds, audit=args.audit,
-                     faults=args.faults, seed=args.seed)
-        result.update(controls=[sha256(p.read_bytes()).hexdigest() for p in (args.controls, args.extra)],
-                      reuse_graph_warmup=args.reuse_graph_warmup, limit=engine.decode.GROUP_LIMIT)
+    with load_model(args, prefetch_ple=args.prefetch_ple) as model:
+        result = collect(args, model, refs)
         args.output.parent.mkdir(exist_ok=True, parents=True)
         args.output.write_text(json.dumps(result, separators=(",", ":"))+"\n")
         print("done", result["elapsed_ns"]/1e9, result["stats"], flush=True)

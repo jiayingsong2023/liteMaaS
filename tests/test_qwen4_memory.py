@@ -389,8 +389,7 @@ def test_partial_prefill_ownership(outcome: str, monkeypatch: pytest.MonkeyPatch
     assert not runtime.stats()["assigned_pages"] and not runtime.stats()["active_handles"]
 
 
-@pytest.mark.parametrize("boundary", [False, True])
-def test_chunk_round_and_stable_reuse(boundary: bool) -> None:
+def _round_model() -> SimpleNamespace:
     config = _config()
 
     class FakeModel:
@@ -403,10 +402,39 @@ def test_chunk_round_and_stable_reuse(boundary: bool) -> None:
                 cache.layers[i].append_paged(keys, -keys)
             return SimpleNamespace(logits=torch.ones(1, 1, 8), cache=cache)
 
-    model = SimpleNamespace(weights=SimpleNamespace(device=CPU, dtype=torch.bfloat16), model=FakeModel(),
-                            qsa_decode="indexed", eos=frozenset(), segments=None, sparse_segments=None,
-                            short_segments=None, supports_verification=False)
-    runtime = Qwen4Runtime(model, context_tokens=32, max_active=4, paged=True, chunk_tokens=4,
+    return SimpleNamespace(weights=SimpleNamespace(device=CPU, dtype=torch.bfloat16), model=FakeModel(),
+                           qsa_decode="indexed", eos=frozenset(), segments=None, sparse_segments=None,
+                           short_segments=None, supports_verification=False)
+
+
+@pytest.mark.parametrize("waiting", [False, True])
+def test_last_chunk_protects_decode_suffix_during_refill(monkeypatch: pytest.MonkeyPatch, waiting: bool) -> None:
+    runtime = Qwen4Runtime(_round_model(), context_tokens=32, max_active=4, max_waiting=1, paged=True,
+                           adaptive_decode=True, prefill_slice_layers=4, slice_round=True, chunk_round=True)
+    attempts = {k: runtime.submit(k, [1], 5 if k == "a" else 20, tenant="test") for k in "abcd"}
+    if waiting:
+        runtime.submit("e", [1], 1, tenant="test")
+    while not runtime._requests["d"].output:
+        runtime.advance_batch()
+    assert not runtime._prefill
+    monkeypatch.setattr(runtime.decode, "can_batch", lambda states: len(states) == 2)
+    monkeypatch.setattr(runtime.decode, "advance_joint", lambda states: [runtime.decode.advance(s) for s in states])
+    a, b = runtime.advance_batch()
+    assert (a.request_id, a.finish_reason, b.request_id) == ("a", "length", "b")
+    if not waiting:
+        runtime.submit("e", [1], 1, tenant="test")
+    assert runtime._pending_round == {attempts["c"], attempts["d"]}
+    assert [event.request_id for event in runtime.advance_batch()] == ["c", "d"]
+    assert not runtime._pending_round
+    assert runtime.advance_batch()[0].request_id == "e"
+    while runtime.next_request:
+        runtime.advance_batch()
+    assert not runtime._pending_round and not runtime.memory.active
+
+
+@pytest.mark.parametrize("boundary", [False, True])
+def test_chunk_round_and_stable_reuse(boundary: bool) -> None:
+    runtime = Qwen4Runtime(_round_model(), context_tokens=32, max_active=4, paged=True, chunk_tokens=4,
                            prefill_slice_layers=4, slice_round=True, chunk_round=boundary, stable_slots=True)
     for cycle in range(2):
         attempts = {k: runtime.submit(k, [1], 20, tenant="test", ignore_eos=True) for k in "abc"}

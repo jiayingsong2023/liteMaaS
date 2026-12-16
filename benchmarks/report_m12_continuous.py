@@ -54,6 +54,7 @@ def replay(row: dict[str, Any], refs: dict[str, Any]) -> dict[str, Any]:
     without_capture: list[int] = []
     samples = []
     cold, warm = [], []
+    competing: dict[int, int] = {}
     for i, (start, end, kind, keys, physical, emitted, miss, eviction, retained, occupancy) in enumerate(records):
         if not last <= start < end or not keys or len(set(keys)) != len(keys):
             raise ValueError("invalid dispatch")
@@ -70,6 +71,8 @@ def replay(row: dict[str, Any], refs: dict[str, Any]) -> dict[str, Any]:
         first.setdefault(keys[0], start)
         if kind == "prefill":
             turns += 1
+            if ready:
+                competing[i] = end-start
             if len(keys) != 1 or stamps[keys[0]] or emitted not in (0, 1):
                 raise ValueError("invalid Prefill")
         elif kind in ("decode", "cancel", "timeout", "error"):
@@ -208,7 +211,7 @@ def replay(row: dict[str, Any], refs: dict[str, Any]) -> dict[str, Any]:
                                            ("allocated", "reserved", "device_used", "rss")} if interval else {},
                              full_bytes={field: median(s[field] for s in steady) for field in
                                          ("allocated", "reserved", "device_used", "rss")} if steady else {}))
-    return dict(requests=count, completed=len(completed), outcomes=counts, failures=len(faults),
+    summary = dict(requests=count, completed=len(completed), outcomes=counts, failures=len(faults),
                 audited=len(row["verified"]), seconds=last/1e9, saturated_s=cut/1e9,
                 outputs=sum(map(len, stamps)), tok_s=sum(map(len, stamps))*1e9/last, quarters=quarters,
                 saturated_outputs=live_outputs, saturated_tok_s=live_outputs*1e9/cut,
@@ -227,6 +230,36 @@ def replay(row: dict[str, Any], refs: dict[str, Any]) -> dict[str, Any]:
                 warm=distribution(warm) if warm else None, cold_s=sum(cold)/1e9,
                 peak_pages=stats["peak_pages"], free_pages=stats["free_pages"],
                 full_cache_samples=len(live), full_cache_bytes=memory, drained=row["drained"])
+    if "ple_gathers" in row and competing:
+        summary["competing_prefill"] = distribution(list(competing.values()))
+        summary["slowest_competing_record"] = max(competing, key=competing.__getitem__)
+        if row["ple_gathers"]:
+            summary["ple"] = ple_summary(row, competing)
+    return summary
+
+
+def ple_summary(row: dict[str, Any], competing: dict[int, int]) -> dict[str, Any]:
+    """Account for host gather calls inside Prefill dispatches with Decode ready."""
+    gathers = row["ple_gathers"]
+    records = row["records"]
+    indices = [g["index"] for g in gathers]
+    if len(gathers) != row["stats"]["prefill_chunks"] or indices != sorted(set(indices)):
+        raise ValueError("missing or duplicate PLE gather")
+    live = []
+    for g in gathers:
+        i = g["index"]
+        if (not 0 <= i < len(records) or records[i][2] != "prefill"
+                or g["name"] != "per_layer_token_embd.weight" or g["rows"] <= 0
+                or not 0 < g["wall_ns"] <= records[i][1]-records[i][0]
+                or min(g["major"], g["input_blocks"], g["cpu_ns"]) < 0):
+            raise ValueError("inconsistent PLE measurement")
+        if i in competing:
+            live.append(g)
+    peak = max(live, key=lambda g: g["wall_ns"])
+    return dict(calls=len(live), wall_s=sum(g["wall_ns"] for g in live)/1e9,
+                cpu_s=sum(g["cpu_ns"] for g in live)/1e9, major=sum(g["major"] for g in live),
+                input_blocks=sum(g["input_blocks"] for g in live), slowest=peak,
+                slowest_turn_ms=competing[peak["index"]]/1e6)
 
 
 def report(path: Path, controls: Path, extra: Path) -> dict[str, Any]:
@@ -237,19 +270,25 @@ def report(path: Path, controls: Path, extra: Path) -> dict[str, Any]:
     return replay(row, refs)
 
 
-def compare(directory: Path, controls: Path, extra: Path) -> dict[str, Any]:
+def compare(directory: Path, controls: Path, extra: Path, *, ple: bool = False) -> dict[str, Any]:
     """Match each timed dispatch to both bit-audited executions, ignoring timestamps."""
-    arms = ("lru", "reuse")
+    arms = ("round", "hint") if ple else ("lru", "reuse")
     trials: dict[str, list[dict[str, float]]] = {arm: [] for arm in arms}
     signature = None
+    copies: set[tuple[str | None, int | None]] = set()
     for trial in ("audit", "1", "2", "3"):
         for arm in arms:
             path = directory/f"{arm}-{trial}.json"
             row = json.loads(path.read_bytes())
             result = report(path, controls, extra)
+            copies.add((row.get("private_ple_sha256"), row.get("private_ple_bytes")))
             if (row["audit"] != (trial == "audit") or row["seconds"] or row["faults"]
-                    or row.get("reuse_graph_warmup", False) != (arm == "reuse")):
+                    or row.get("reuse_graph_warmup", False) != (ple or arm == "reuse")
+                    or row.get("prefetch_ple", False) != (arm == "hint")
+                    or bool(row.get("ple_gathers")) != (ple and trial == "audit")):
                 raise ValueError(f"wrong comparison arm {path.name}")
+            if ple and result["multiple_prefill_turns"]:
+                raise ValueError(f"repeated Prefill wait {path.name}")
             digest = sha256(json.dumps([row["arrivals"], row["terminal"], row["outputs"],
                                         [r[2:] for r in row["records"]]]).encode()).hexdigest()
             if signature is not None and signature != digest:
@@ -264,10 +303,22 @@ def compare(directory: Path, controls: Path, extra: Path) -> dict[str, Any]:
                                         itl_p99_ms=result["itl"]["p99_ms"], worst_ms=result["itl"]["p100_ms"],
                                         ttft_p95_ms=result["ttft"]["p95_ms"],
                                         peak_reserved=result["drained"]["peak_reserved"]))
-    keys = trials["lru"][0].keys()
+                if ple:
+                    times = result["competing_prefill"]
+                    trials[arm][-1].update(prefill_p99_ms=times["p99_ms"], prefill_max_ms=times["p100_ms"])
+    baseline, candidate = arms
+    keys = trials[baseline][0].keys()
     medians = {arm: {key: median(t[key] for t in trials[arm]) for key in keys} for arm in arms}
-    change = {key: 100*(medians["reuse"][key]/medians["lru"][key]-1) for key in keys}
-    return dict(schedule_and_outputs_sha256=signature, trials=trials, medians=medians, change_pct=change)
+    change = {key: 100*(medians[candidate][key]/medians[baseline][key]-1) for key in keys}
+    summary = dict(schedule_and_outputs_sha256=signature, trials=trials, medians=medians, change_pct=change)
+    if len(copies) != 1:
+        raise ValueError("mismatched PLE copies")
+    digest, size = copies.pop()
+    if digest is not None or size is not None:
+        if not digest or len(digest) != 64 or not size or size < 0:
+            raise ValueError("invalid private PLE metadata")
+        summary.update(private_ple_sha256=digest, private_ple_bytes=size)
+    return summary
 
 
 def main() -> None:
@@ -275,6 +326,7 @@ def main() -> None:
     parser.add_argument("--controls", type=Path, required=True)
     parser.add_argument("--extra", type=Path, required=True)
     parser.add_argument("--compare", type=Path, help="directory with two audits and three timed pairs")
+    parser.add_argument("--ple", action="store_true", help="compare round/hint instead of lru/reuse")
     parser.add_argument("traces", type=Path, nargs="+")
     args = parser.parse_args()
     for path in args.traces:
@@ -282,7 +334,7 @@ def main() -> None:
         path.with_suffix(".report.json").write_text(json.dumps(result, indent=2)+"\n")
         print(path.name, result["tok_s"], result["outcomes"], result["captures"], result["evictions"])
     if args.compare:
-        summary = compare(args.compare, args.controls, args.extra)
+        summary = compare(args.compare, args.controls, args.extra, ple=args.ple)
         (args.compare/"comparison.json").write_text(json.dumps(summary, indent=2)+"\n")
 
 

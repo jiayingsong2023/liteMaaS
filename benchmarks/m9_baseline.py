@@ -41,7 +41,8 @@ def make_prompt(length: int, seed: int = 113) -> list[int]:
 
 
 @contextmanager
-def load_model(args: argparse.Namespace, *, expert_pipe: Connection | None = None) -> Iterator[qwen4.ReferenceModel]:
+def load_model(args: argparse.Namespace, *, expert_pipe: Connection | None = None,
+               prefetch_ple: bool = False) -> Iterator[qwen4.ReferenceModel]:
     """Use the same pinned rocBLAS and HC-flow settings as the archived comparison."""
     device = torch.device("cuda", 0)
     policy = qwen4.configure_qwen4_blas(device, "rocblas")
@@ -53,7 +54,7 @@ def load_model(args: argparse.Namespace, *, expert_pipe: Connection | None = Non
             options["shared_experts"] = shared
         model = qwen4.load_reference(
             checkpoint, args.config, device, 4096, sparse_qsa_capacity=args.context_tokens,
-            blas_policy=policy, **options,
+            blas_policy=policy, prefetch_ple=prefetch_ple, **options,
         )
         if expert_pipe is not None and model.experts.slab.data_ptr() != shared.data_ptr():
             raise RuntimeError("imported expert slab was not bound")

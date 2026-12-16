@@ -57,6 +57,7 @@ class GGUFWeights:
         self.device = device
         self.dtype = dtype
         self.packed_bytes_read = 0
+        self.prefetch_ple = False
 
     def read_packed(self, name: str, start: int, count: int) -> torch.Tensor:
         with self.checkpoint.tensor_rows(name, start, count) as data:
@@ -87,7 +88,10 @@ class GGUFWeights:
         tensor = self.checkpoint.tensors[name]
         unique, inverse = indices.flatten().unique(sorted=True, return_inverse=True)
         packed = bytearray()
-        for row in unique.tolist():
+        rows = unique.tolist()
+        if self.prefetch_ple and name == "per_layer_token_embd.weight" and len(rows) > 1:
+            self.checkpoint.prefetch_rows(name, rows)
+        for row in rows:
             with self.checkpoint.tensor_rows(name, row, 1) as data:
                 packed.extend(data)
         vectors = self._decode(packed, tensor.type_id).view(-1, tensor.dimensions[0])
@@ -467,6 +471,7 @@ def load_reference(
     sparse_qsa_capacity: int = 0,
     blas_policy: BLASPolicy = "inherit",
     shared_experts: torch.Tensor | None = None,
+    prefetch_ple: bool = False,
 ) -> ReferenceModel:
     """Load weights. Pass the startup result of configure_qwen4_blas for pinned Prefill."""
     try:
@@ -541,6 +546,7 @@ def load_reference(
     if shared_experts is not None and not resident_routing:
         raise ValueError("shared experts require resident routing")
     weights = GGUFWeights(checkpoint, device, dtype)
+    weights.prefetch_ple = prefetch_ple
     budget = expert_mib * 1024**2
     packed_decode = packed_decode or resident_routing is not None
     if expert_activation != "bf16" or integer_q8_projections:
@@ -979,6 +985,7 @@ def main() -> int:
     parser.add_argument("--optimize-qsa-index", action="store_true", help="Reuse FP32 index history and fuse KV index expansion")
     parser.add_argument("--joined-quantized-projections", action="store_true")
     parser.add_argument("--host-ple", action="store_true")
+    parser.add_argument("--prefetch-ple", action="store_true", help="Hint the mapped PLE pages before gathering rows")
     parser.add_argument("--bf16-hyper-gemv", action="store_true")
     args = parser.parse_args()
     try:
@@ -1003,7 +1010,7 @@ def main() -> int:
                 fused_hyper_connection=args.fused_hyper_connection, integer_q8_projections=args.integer_q8_projections,
                 short_qsa_graph=args.short_qsa_graph, fused_gdn_conv=args.fused_gdn_conv,
                 direct_qsa_index=args.direct_qsa_index, joined_quantized_projections=args.joined_quantized_projections,
-                host_ple=args.host_ple, bf16_hyper_gemv=args.bf16_hyper_gemv,
+                host_ple=args.host_ple, prefetch_ple=args.prefetch_ple, bf16_hyper_gemv=args.bf16_hyper_gemv,
                 packed_expert_prefill=args.packed_expert_prefill, indexed_qsa_prefill=args.indexed_qsa_prefill,
                 blas_policy=blas_policy,
                 fused_gdn_prefill=args.fused_gdn_prefill,
@@ -1051,6 +1058,7 @@ def main() -> int:
                 "fused_gdn_conv": args.fused_gdn_conv, "direct_qsa_index": args.direct_qsa_index,
                 "joined_quantized_projections": args.joined_quantized_projections,
                 "host_ple": args.host_ple,
+                "prefetch_ple": args.prefetch_ple,
                 "bf16_hyper_gemv": args.bf16_hyper_gemv,
                 **model.counters(),
                 "expert_cache_bytes": model.experts.bytes,

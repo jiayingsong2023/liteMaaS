@@ -217,6 +217,32 @@ class GGUFShard:
         width = self.tensors[name].row_bytes
         return self.tensor_bytes(name, offset=start * width, size=count * width)
 
+    def prefetch_rows(self, name: str, rows: list[int]) -> None:
+        """Hint only the file pages touched by sorted row IDs. Reads remain authoritative."""
+        if not rows or not hasattr(mmap, "MADV_WILLNEED") or not hasattr(self._mapping, "madvise"):
+            return
+        tensor = self.tensors[name]
+        width = tensor.row_bytes
+        base = self.header.data_offset + tensor.offset
+        page = mmap.PAGESIZE
+        limit = tensor.nbytes // width
+        previous = -1
+        end = 0
+        for row in rows:
+            if not 0 <= row < limit or row < previous:
+                raise GGUFError(f"invalid sorted row IDs for {name}")
+            previous = row
+            offset = base + row * width
+            start = max(end, offset // page * page)
+            if offset + width <= start:
+                continue
+            end = min(len(self._mapping), (offset + width + page - 1) // page * page)
+            try:
+                self._mapping.madvise(mmap.MADV_WILLNEED, start, end-start)
+            except OSError:
+                # Advisory I/O can be unavailable on a file system or under memory pressure.
+                return
+
 
 class Qwen4GGUF:
     """A complete Qwen4 Q4_K_M GGUF split set with unified tensor lookup."""
@@ -265,6 +291,9 @@ class Qwen4GGUF:
 
     def tensor_rows(self, name: str, start: int, count: int) -> memoryview:
         return self._owners[name].tensor_rows(name, start, count)
+
+    def prefetch_rows(self, name: str, rows: list[int]) -> None:
+        self._owners[name].prefetch_rows(name, rows)
 
 
 def open_qwen4_gguf(path: str | Path) -> Qwen4GGUF:

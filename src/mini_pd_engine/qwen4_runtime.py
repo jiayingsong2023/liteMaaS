@@ -653,9 +653,9 @@ class Qwen4Runtime:
                         self._burst = self._max_burst - 1
         event = self._emit(state, index, token, decoding)
         if (not decoding and self.chunk_round and self.slice_round and self.prefill_slice_layers
-                and self.memory is not None and state.partial is None and self._prefill and self._decode):
-            # Include a just-emitted T1. Allow one complete round before the
-            # next chunk, even when that chunk belongs to another request.
+                and self.memory is not None and state.partial is None and self._decode):
+            # Snapshot even at an empty Prefill queue. A partial Decode batch
+            # can release a slot and admit the next Prefill before its suffix runs.
             self._pending_round = {self._requests[k].attempt_id for k in self._decode}
             self._burst = self._max_burst
         return event

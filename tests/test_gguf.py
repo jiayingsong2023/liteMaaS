@@ -1,4 +1,5 @@
 import io
+import mmap
 from pathlib import Path
 import struct
 
@@ -124,3 +125,64 @@ def test_qwen4_split_open_handles_metadata_only_first_shard(tmp_path: Path) -> N
     paths[2].write_bytes(_gguf(_split_metadata(2, tensor_count=9), (("expert", (256,), 12, 0),), bytes(144)))
     with pytest.raises(GGUFError, match="split tensor count"):
         open_qwen4_gguf(paths[0])
+
+
+def test_prefetch_sorted_rows_cross_page_and_end_of_file(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    name = "per_layer_token_embd.weight"
+    page = mmap.PAGESIZE
+    path = tmp_path/"rows.gguf"
+    count = 4*page//72 + 4
+    path.write_bytes(_gguf((), ((name, (128, count), 20, 0),), bytes(72*count)))
+    size = path.stat().st_size
+    calls: list[tuple[int, int]] = []
+
+    class Mapping:
+        def __len__(self) -> int:
+            return size
+
+        def madvise(self, mode: int, start: int, length: int) -> None:
+            assert mode == mmap.MADV_WILLNEED
+            calls.append((start, length))
+
+    with GGUFShard(path) as shard, monkeypatch.context() as patch:
+        patch.setattr(shard, "_mapping", Mapping())
+        split = (page-shard.header.data_offset)//72
+        if (page-shard.header.data_offset) % 72 == 0:
+            split = (2*page-shard.header.data_offset)//72
+        start = (shard.header.data_offset + split*72)//page*page
+        shard.prefetch_rows(name, [])
+        shard.prefetch_rows(name, [split, split, split+1, count-1])
+        assert calls == [(start, 2*page), (4*page, size-4*page)]
+        for invalid in ([-1], [count], [1, 0]):
+            with pytest.raises(GGUFError):
+                shard.prefetch_rows(name, invalid)
+
+
+def test_ple_prefetch_preserves_gather_order_and_falls_back(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    import torch
+    from mini_pd_engine.qwen4 import GGUFWeights
+
+    name = "per_layer_token_embd.weight"
+    paths = [tmp_path/f"m-{index:05d}-of-00003.gguf" for index in range(1, 4)]
+    paths[0].write_bytes(_gguf(_split_metadata(0), ()))
+    payload = b"".join((struct.pack("<e", i+1) + bytes(16))*4 for i in range(4))
+    paths[1].write_bytes(_gguf(_split_metadata(1), ((name, (128, 4), 20, 0),), payload))
+    paths[2].write_bytes(_gguf(_split_metadata(2), (("b", (1,), 0, 0),), bytes(4)))
+    with open_qwen4_gguf(paths[0]) as model:
+        weights = GGUFWeights(model, torch.device("cpu"), torch.bfloat16)
+        ids = torch.tensor([[3, 0, 3, 1]])
+        expected = weights.gather(name, ids)
+        weights.prefetch_ple = True
+        assert torch.equal(expected, weights.gather(name, ids))
+        assert weights.packed_bytes_read == 2*3*72
+        calls = []
+
+        class FailingMapping(bytes):
+            def madvise(self, mode: int, start: int, length: int) -> None:
+                calls.append(start)
+                raise OSError("advice unavailable")
+
+        with monkeypatch.context() as patch:
+            patch.setattr(model.shards[1], "_mapping", FailingMapping(paths[1].read_bytes()))
+            assert torch.equal(expected, weights.gather(name, ids))
+            assert calls == [0]
