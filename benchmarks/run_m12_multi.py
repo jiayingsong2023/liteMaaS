@@ -7,7 +7,7 @@ import json
 import os
 from pathlib import Path
 from time import perf_counter_ns, sleep
-from typing import Any
+from typing import Any, TYPE_CHECKING
 from unittest.mock import patch
 
 import torch
@@ -17,6 +17,9 @@ from m12_controls import CASES, LIMIT, arguments, metadata
 from run_m9 import drained
 from mini_pd_engine.qwen4_batch import BatchedDecode
 from mini_pd_engine.qwen4_runtime import Qwen4Runtime, RequestState
+
+if TYPE_CHECKING:
+    from run_m13_mixed import CacheProbe
 
 
 def memory(runtime: Qwen4Runtime) -> dict[str, int]:
@@ -59,11 +62,12 @@ def run(runtime: Qwen4Runtime, refs: dict[str, Any], *, mixed: bool, waves: int,
 
 def execute(runtime: Qwen4Runtime, refs: dict[str, Any], jobs: dict[str, str],
             inputs: dict[str, list[int]], limits: dict[str, int], *, mixed: bool, audit: bool,
-            arrivals: dict[str, tuple[int, str]] | None = None) -> dict[str, Any]:
+            arrivals: dict[str, tuple[int, str]] | None = None,
+            probe: "CacheProbe | None" = None) -> dict[str, Any]:
     n = runtime._max_active
     pending = deque(sorted(arrivals, key=lambda k: arrivals[k][0])) if arrivals else deque()
     dispatches = []
-    checks = {k: Audit() for k in jobs}
+    checks = {k: probe.checker(k) if probe and audit else Audit() for k in jobs}
     ids: dict[str, list[int]] = {k: [] for k in jobs}
     stamps: dict[str, list[int]] = {k: [] for k in jobs}
     first: dict[str, int] = {}
@@ -138,6 +142,8 @@ def execute(runtime: Qwen4Runtime, refs: dict[str, Any], jobs: dict[str, str],
             dispatches.append([now, end, width or int(decoding)])
         if not decoding:
             turns.append([key, offset, layer, now, end])
+            if probe and not offset and not layer:
+                probe.observe(runtime, key)
         if not events and not decoding:
             continue
         if len(events) != (width or 1) or events[0].request_id != key:
@@ -156,6 +162,7 @@ def execute(runtime: Qwen4Runtime, refs: dict[str, Any], jobs: dict[str, str],
                 samples.append(dict(key=name, index=event.token_index, ns=end, **memory(runtime)))
         if arrivals is None and mixed and "long" not in attempts and all(len(ids[k]) >= 8 for k in attempts):
             submit("long")
+    cache = probe.finish(runtime) if probe else {}
     stats = verify_drain(runtime)
     rows = sum(len(keys) for _, keys in batches)
     if (rows != stats["wide_rows"]-before["wide_rows"] or (audit and observed != rows)
@@ -166,7 +173,9 @@ def execute(runtime: Qwen4Runtime, refs: dict[str, Any], jobs: dict[str, str],
     for key, recipe in jobs.items():
         if ids[key] != refs[recipe]["output_ids"] or len(ids[key]) != limits[key]:
             raise RuntimeError(f"ID drift or incomplete output for {key}")
-        if audit:
+        if audit and probe:
+            probe.validate(key, ids[key], refs[recipe])
+        elif audit:
             check(checks[key].report(ids[key]), refs[recipe])
     result = dict(mixed=mixed, audit=audit, jobs=jobs, slots=slots, stats=stats, initial=initial,
                   joint_rows=rows, observed_rows=observed, captures=stats["wide_captures"]-before["wide_captures"],
@@ -174,6 +183,8 @@ def execute(runtime: Qwen4Runtime, refs: dict[str, Any], jobs: dict[str, str],
                           for w in (range(2, n+1) if runtime.adaptive_decode else (n-1, n))},
                   elapsed_ns=max(ts[-1] for ts in stamps.values()),
                   drained=memory(runtime), yields=stats["prefill_yields"]-before["prefill_yields"])
+    if probe:
+        result.update(cache=cache, chunks=stats["prefill_chunks"]-before["prefill_chunks"])
     if arrivals is not None:
         result.update(start_ns=start, arrivals=arrivals, limits=limits, dispatches=dispatches,
                       output_sha256={k: sha256(json.dumps(v).encode()).hexdigest() for k, v in ids.items()})
