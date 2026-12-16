@@ -8,7 +8,7 @@ import torch
 from transformers.cache_utils import DynamicCache, DynamicCompressedLayer
 from transformers.masking_utils import create_compression_mask, create_recurrent_attention_mask
 
-from .qwen4_memory import Lease
+from .qwen4_memory import Lease, PagePin
 
 
 class PrefillSlice:
@@ -143,7 +143,7 @@ def bind_cache(lease: Lease, config: Any) -> DynamicCache:
     return cache
 
 
-def logical_cache(cache: DynamicCache) -> DynamicCache:
+def logical_cache(cache: DynamicCache, *, include_kv: bool = True) -> DynamicCache:
     """Compact committed Prefill rows for auditing or packing. Never serialize a lease."""
     view = copy(cache)
     view.layers = list(cache.layers)
@@ -152,19 +152,21 @@ def logical_cache(cache: DynamicCache) -> DynamicCache:
             if layer.lease.partial_start is not None or layer.length != layer.lease.length:
                 raise ValueError("can only export a committed Prefill state")
             logical = DynamicCompressedLayer()
-            logical.keys, logical.values = layer.logical()
-            logical.is_initialized = True
+            if include_kv:
+                logical.keys, logical.values = layer.logical()
+                logical.is_initialized = True
             logical.device = layer.device
-            logical.dtype = logical.keys.dtype
+            logical.dtype = layer.keys.dtype
             logical.compressed_states = dict(layer.compressed_states)
             logical.compression_tails = dict(layer.compression_tails)
             view.layers[i] = logical
     return view
 
 
-def receive_cache(lease: Lease, config: Any, incoming: DynamicCache, length: int) -> DynamicCache:
-    """Keep the local lease, or scatter a private connector payload into a new one."""
-    if incoming is lease.pool.caches.get(lease.slot):
+def receive_cache(lease: Lease, config: Any, incoming: DynamicCache, length: int,
+                  *, pin: PagePin | None = None) -> DynamicCache:
+    """Keep the local lease, scatter compact KV, or attach a pinned prefix."""
+    if pin is None and incoming is lease.pool.caches.get(lease.slot):
         if lease.partial_start is not None or lease.length != length or any(
             incoming.layers[i].lease is not lease or incoming.layers[i].length != length
             for i in lease.pool.layout.layers
@@ -175,18 +177,28 @@ def receive_cache(lease: Lease, config: Any, incoming: DynamicCache, length: int
         raise ValueError("incompatible paged handoff")
     for i in lease.pool.layout.layers:
         layer = incoming.layers[i]
-        if isinstance(layer, PagedQSA) or layer.get_seq_length() != length:
+        if isinstance(layer, PagedQSA) or (pin is None and layer.get_seq_length() != length):
             raise ValueError("expected compact Prefill rows")
+        if pin is not None and (pin.length != length or layer.keys is not None or layer.values is not None):
+            raise ValueError("invalid shared Prefill state")
     cache = bind_cache(lease, config)
-    lease.grow(length)
-    lease.append_rows = lease.rows(0, length)
+    if pin is None:
+        lease.grow(length)
+        lease.append_rows = lease.rows(0, length)
+    else:
+        lease.attach(pin)
     for i, src in enumerate(incoming.layers):
         if i not in lease.pool.layout.layers:
             # ProcessConnector already isolated GDN state from the packed buffer.
             cache.layers[i] = src
             continue
         dest = cache.layers[i]
-        dest.append_paged(src.keys, src.values)
+        if pin is None:
+            dest.append_paged(src.keys, src.values)
+        else:
+            dest.keys, dest.values = lease.pool.kv[i].unbind(0)
+            dest.length = length
+            dest.is_initialized = True
         dest.update_compressed_states(
             src.compressed_states["indexer"], None, length, config.indexer_compress_ratio,
             tail=src.compression_tails["indexer"].clone(),

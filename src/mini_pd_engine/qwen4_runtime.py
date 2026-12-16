@@ -374,6 +374,7 @@ class Qwen4Runtime:
         prefill_slice_layers: int = 0, slice_round: bool = False, wide_decode: bool = False,
         adaptive_decode: bool = False, chunk_round: bool = False, stable_slots: bool = False,
         reuse_graph_warmup: bool = False, litecache_bytes: int = 0, litecache_revision: str = "",
+        litecache_shared_pages: bool = False,
     ) -> None:
         if not 1 <= context_tokens <= model.model.config.max_position_embeddings or min(max_active, decode_burst) < 1:
             raise ValueError("invalid runtime limits")
@@ -398,12 +399,13 @@ class Qwen4Runtime:
         device = model.weights.device
         if paged is None:
             paged = bool(model.qsa_decode and device.type == "cuda" and model.weights.dtype == torch.bfloat16)
+        if litecache_shared_pages and not litecache_bytes:
+            raise ValueError("shared pages require LiteCache")
         if litecache_bytes:
             from .qwen4_litecache import CHUNK, LiteCache
 
             if not paged or chunk_tokens != CHUNK:
                 raise ValueError("LiteCache requires paging and 2048-token chunks")
-            self.prefill.prefixes = LiteCache(litecache_bytes, litecache_revision)
         self.memory: Qwen4Memory | None = None
         self._rejections = 0
         if paged:
@@ -418,6 +420,9 @@ class Qwen4Runtime:
             )
         elif memory_budget_bytes is not None:
             raise ValueError("memory budget requires paging")
+        if litecache_bytes:
+            self.prefill.prefixes = LiteCache(litecache_bytes, litecache_revision,
+                                               pool=self.memory if litecache_shared_pages else None)
         self._stream = torch.cuda.current_stream(device) if device.type == "cuda" else None
         self._running = False
         self._manager = CacheManager("qwen4")
@@ -482,6 +487,9 @@ class Qwen4Runtime:
             if self.stable_slots and not self._requests:
                 self.memory.slots.sort(reverse=True)
             state.lease = self.memory.reserve(state.reservation)
+            prefixes = self.prefill.prefixes
+            if prefixes is not None and prefixes.pool is not None:
+                state.lease.reclaim = prefixes.evict_one
         self._requests[state.request_id] = state
         self._reserved += state.reservation
         self._prefill.append(state.request_id)

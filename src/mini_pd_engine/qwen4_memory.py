@@ -1,8 +1,9 @@
-"""Single-stream, exclusive page leases for the Qwen4 text Runtime."""
+"""Single-stream Qwen4 page leases with immutable prefix pins and private appends."""
 
 from __future__ import annotations
 
 from collections import deque
+from collections.abc import Callable
 from dataclasses import dataclass, field
 from typing import Any
 
@@ -38,6 +39,14 @@ class Layout:
         return cls(qsa, cfg.num_key_value_heads, cfg.head_dim, gdn, index)
 
 
+@dataclass(frozen=True, slots=True, eq=False)
+class PagePin:
+    """Identity capability. The issuing pool holds it live until unpin()."""
+
+    pages: tuple[int, ...]
+    length: int
+
+
 @dataclass(slots=True, weakref_slot=True)
 class Lease:
     pool: Qwen4Memory
@@ -48,6 +57,7 @@ class Lease:
     length: int = 0
     append_rows: torch.Tensor | None = None
     partial_start: int | None = None
+    reclaim: Callable[[], bool] | None = None
 
     def _live(self) -> None:
         if self.pool.active.get(self.slot) is not self:
@@ -65,25 +75,78 @@ class Lease:
         self._live()
         return self.pool.tables[self.slot]
 
+    def pin(self) -> PagePin:
+        self._live()
+        if self.partial_start is not None or not self.length:
+            raise ValueError("expected a committed prefix")
+        pin = PagePin(tuple(self.pages), self.length)
+        pool = self.pool
+        pool.pins.add(pin)
+        for page in pin.pages:
+            pool.refs[page] += 1
+            pool.pin_refs[page] += 1
+            if pool.pin_refs[page] == 1:
+                pool.pinned_pages += 1
+        return pin
+
+    def attach(self, pin: PagePin) -> None:
+        """Acquire separate request references without writing any KV."""
+        self._live()
+        pool = self.pool
+        if self.length or self.pages or pin not in pool.pins or pin.length > self.limit:
+            raise ValueError("incompatible or expired page pin")
+        pages = list(pin.pages)
+        self.table[:len(pages)].copy_(torch.tensor(pages, dtype=torch.int32))
+        for page in pages:
+            pool.refs[page] += 1
+        self.pages = pages
+        self.length = pin.length
+        pool.peak_tail = max(pool.peak_tail, pool.tail_tokens())
+
     def grow(self, end: int) -> None:
         self._live()
         pool = self.pool
         if not self.length <= end <= self.limit:
             raise ValueError("invalid page growth")
-        start = len(self.pages)
-        needed = pool.blocks(end) - start
+        if self.length == end:
+            return
+        tail = self.length % pool.page_size
+        # A cache eviction can turn the last partial page private, even if
+        # no free page was produced. Re-evaluate before taking a COW credit.
+        while True:
+            cow = bool(tail and pool.refs[self.pages[-1]] > 1)
+            start = len(self.pages) - int(cow)
+            needed = pool.blocks(end) - start
+            if needed <= len(pool.free):
+                break
+            if not self.reclaim or not self.reclaim():
+                pool.failures += 1
+                raise CapacityError("insufficient pages for private append")
         if needed:
             fresh: list[int] = []
             try:
                 for _ in range(needed):
                     fresh.append(pool.free.popleft())
-                # One stable table per Graph slot. Only publish newly assigned rows.
+                if cow:
+                    old = self.pages[-1]
+                    src, dst = old * pool.page_size, fresh[0] * pool.page_size
+                    # [K/V, batch, heads, physical rows, dim]. Copy only
+                    # committed rows, in every layer, before remapping.
+                    for arena in pool.kv.values():
+                        arena.narrow(3, dst, tail).copy_(arena.narrow(3, src, tail))
+                # Keep the captured table address stable for Graph replay.
                 self.table[start:start + needed].copy_(torch.tensor(fresh, dtype=torch.int32))
-                self.pages.extend(fresh)
+                self.pages[start:] = fresh
             except BaseException:
                 pool.free.extendleft(reversed(fresh))
                 pool.failures += 1
                 raise
+            for page in fresh:
+                pool.refs[page] = 1
+            if cow:
+                pool._drop(old)
+                pool.cow_pages += 1
+                pool.cow_tokens += tail
             pool.peak_pages = max(pool.peak_pages, pool.capacity - len(pool.free))
         self.length = end
         pool.peak_tail = max(pool.peak_tail, pool.tail_tokens())
@@ -108,7 +171,9 @@ class Lease:
         self.table.fill_(-1)
         if failed:
             pool.caches.pop(self.slot, None)
-        pool.free.extend(self.pages)
+        for page in self.pages:
+            pool._drop(page)
+        self.reclaim = None
         pool.reserved -= self.reserved
         del pool.active[self.slot]
         pool.slots.append(self.slot)
@@ -149,6 +214,10 @@ class Qwen4Memory:
         # even and odd pages so tests and production both exercise nonidentity.
         self.free = deque(range(0, capacity, 2))
         self.free.extend(range(1, capacity, 2))
+        self.refs = [0] * capacity
+        self.pin_refs = [0] * capacity
+        self.pins: set[PagePin] = set()
+        self.pinned_pages = self.cow_pages = self.cow_tokens = 0
         self.slots = list(reversed(range(max_active)))
         self.active: dict[int, Lease] = {}
         self.caches: dict[int, Any] = {}
@@ -161,6 +230,21 @@ class Qwen4Memory:
 
     def blocks(self, tokens: int) -> int:
         return (tokens + self.page_size - 1) // self.page_size
+
+    def _drop(self, page: int) -> None:
+        self.refs[page] -= 1
+        if self.refs[page] == 0:
+            self.free.append(page)
+
+    def unpin(self, pin: PagePin) -> None:
+        if pin not in self.pins:
+            raise ValueError("foreign or expired page pin")
+        self.pins.remove(pin)
+        for page in pin.pages:
+            self.pin_refs[page] -= 1
+            if self.pin_refs[page] == 0:
+                self.pinned_pages -= 1
+            self._drop(page)
 
     def reserve(self, limit: int) -> Lease:
         if not 0 < limit <= self.context:
@@ -179,7 +263,12 @@ class Qwen4Memory:
 
     def stats(self) -> dict[str, int]:
         free = set(self.free)
+        live = [p for lease in self.active.values() for p in lease.pages]
+        unique = len(set(live))
         return dict(
+            pinned_pages=self.pinned_pages, pinned_bytes=self.pinned_pages * self.page_bytes,
+            page_pins=len(self.pins), active_physical_pages=unique, saved_active_pages=len(live) - unique,
+            cow_pages=self.cow_pages, cow_tokens=self.cow_tokens,
             page_size=self.page_size, page_bytes=self.page_bytes, total_pages=self.capacity,
             reserved_pages=self.reserved, free_pages=len(self.free), peak_pages=self.peak_pages,
             assigned_pages=self.capacity - len(self.free), tail_tokens=self.tail_tokens(),

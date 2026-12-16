@@ -455,3 +455,135 @@ def test_chunk_round_and_stable_reuse(boundary: bool) -> None:
         assert runtime.advance_batch()[0].finish_reason == "length"
         assert not runtime.next_request and not runtime.memory.active
         assert runtime.stats()["free_pages"] == runtime.stats()["total_pages"]
+
+
+def test_shared_page_pins_and_multilayer_cow() -> None:
+    pool = Qwen4Memory(LAYOUT, CPU, 64, 2, 128)
+    owner, reader = pool.reserve(64), pool.reserve(64)
+    owner.grow(21)
+    for i, arena in pool.kv.items():
+        arena.fill_(-1)
+        arena.index_fill_(3, owner.rows(0, 21), i)
+    pin = owner.pin()
+    reader.attach(pin)
+    table = reader.table.data_ptr()
+    common, tail = owner.pages
+    assert pool.refs[common] == pool.refs[tail] == 3
+    assert pool.stats()["saved_active_pages"] == 2
+    pool.unpin(pin)
+    assert pool.refs[tail] == 2
+    reader.grow(40)
+    assert reader.table.data_ptr() == table
+    assert pool.refs[common] == 2 and pool.refs[tail] == 1
+    assert reader.pages[0] == common and reader.pages[1] != tail
+    assert pool.cow_tokens == 5 and pool.cow_pages == 1
+    for i, arena in pool.kv.items():
+        assert arena.index_select(3, reader.rows(0, 21)).eq(i).all()
+        assert arena.index_select(3, reader.rows(21, 40)).eq(-1).all()
+        arena.index_fill_(3, reader.rows(21, 40), 7)
+        assert arena.index_select(3, owner.rows(0, 21)).eq(i).all()
+    reader.grow(41)
+    assert pool.cow_pages == 1
+    owner.release()
+    assert pool.refs[common] == 1 and pool.refs[tail] == 0
+    reader.release()
+    with pytest.raises(ValueError, match="expired"):
+        pool.unpin(pin)
+    empty = pool.reserve(64)
+    with pytest.raises(ValueError, match="expired"):
+        empty.attach(pin)
+    empty.release()
+    assert not any(pool.refs) and sorted(pool.free) == list(range(pool.capacity))
+
+
+def test_cow_pressure_and_failed_growth_do_not_publish() -> None:
+    pool = Qwen4Memory(LAYOUT, CPU, 16, 1, 16)
+    a = pool.reserve(16)
+    a.grow(7)
+    a.partial_start = 0
+    with pytest.raises(ValueError, match="committed"):
+        a.pin()
+    a.partial_start = None
+    pin = a.pin()
+    foreign = Qwen4Memory(LAYOUT, CPU, 16, 1, 16).reserve(16)
+    with pytest.raises(ValueError, match="incompatible"):
+        foreign.attach(pin)
+    foreign.release()
+    with pytest.raises(CapacityError):
+        a.grow(8)
+    assert a.length == 7 and pool.refs == [2] and a.table.tolist() == [0]
+    pool.unpin(pin)
+    a.grow(8)
+    assert pool.refs == [1] and not pool.cow_pages
+    a.release()
+
+    class Fault(deque[int]):
+        def popleft(self) -> int:
+            if len(self) == 2:
+                raise MemoryError("injected COW allocation failure")
+            return super().popleft()
+
+    pool = Qwen4Memory(LAYOUT, CPU, 64, 1, 64)
+    a = pool.reserve(64)
+    a.grow(7)
+    pin = a.pin()
+    before = a.table.clone()
+    free = list(pool.free)
+    pool.free = Fault(free)
+    with pytest.raises(MemoryError, match="COW"):
+        a.grow(18)
+    assert a.pages == list(pin.pages) and a.length == 7 and pool.refs[a.pages[0]] == 2
+    assert list(pool.free) == free and torch.equal(before, a.table) and not pool.cow_pages
+    a.release(failed=True)
+    pool.unpin(pin)
+    assert sorted(pool.free) == list(range(pool.capacity))
+
+
+def test_random_pins_forks_and_recycling_preserve_ownership() -> None:
+    from collections import Counter
+    from mini_pd_engine.qwen4_memory import PagePin
+
+    rng = Random(133)
+    pool = Qwen4Memory(LAYOUT, CPU, 64, 4, 256)
+    leases: list[Lease] = []
+    pins: list[PagePin] = []
+    for _ in range(1200):
+        op = rng.randrange(5)
+        if op == 0 and pool.slots:
+            lease = pool.reserve(64)
+            if pins and rng.randrange(2):
+                lease.attach(rng.choice(pins))
+            leases.append(lease)
+        elif op == 1 and leases:
+            lease = rng.choice(leases)
+            end = rng.randint(lease.length, 64)
+            before = lease.length
+            try:
+                lease.grow(end)
+            except CapacityError:
+                assert lease.length == before
+            else:
+                if end > before:
+                    assert all(pool.refs[p] == 1 for p in lease.pages[before // 16:])
+        elif op == 2 and leases:
+            lease = rng.choice(leases)
+            if lease.length:
+                pins.append(lease.pin())
+        elif op == 3 and pins:
+            pool.unpin(pins.pop(rng.randrange(len(pins))))
+        elif op == 4 and leases:
+            leases.pop(rng.randrange(len(leases))).release()
+        pinned = Counter(p for pin in pins for p in pin.pages)
+        active = Counter(p for lease in leases for p in lease.pages)
+        assert set(pins) == pool.pins and len(pinned) == pool.pinned_pages
+        assert len(pool.free) == len(set(pool.free))
+        for p in range(pool.capacity):
+            assert pool.refs[p] == active[p] + pinned[p] and pool.pin_refs[p] == pinned[p]
+            assert (p in pool.free) == (pool.refs[p] == 0)
+        for lease in leases:
+            assert lease.table[:len(lease.pages)].tolist() == lease.pages
+    for pin in pins:
+        pool.unpin(pin)
+    for lease in leases:
+        lease.release()
+    assert not any(pool.refs) and sorted(pool.free) == list(range(pool.capacity))

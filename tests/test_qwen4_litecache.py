@@ -222,3 +222,184 @@ def test_archived_gpu_audits_match_independent_process() -> None:
     assert copy["stats"]["prefix_evictions"] and copy["stats"]["prefix_peak_bytes"] <= 2 << 30
     for item in (copy, fork):
         assert not any(item["stats"][k] for k in ("prefix_bytes", "active_handles", "reserved_pages"))
+
+
+def test_shared_forks_cancel_clear_and_independent_state() -> None:
+    rt = engine(litecache_shared_pages=True, decode_burst=1)
+    p = [3] * CHUNK
+    emit(rt, p)
+    pool = rt.memory
+    assert pool is not None and pool.pinned_pages == 128
+    first = rt.submit("a", p, 6, tenant="a")
+    rt.submit("b", p, 3, tenant="a")
+    assert [rt.advance().token_index for _ in range(3)] == [0, 1, 0]
+    a, b = rt._requests["a"], rt._requests["b"]
+    assert a.lease and b.lease and a.lease.pages[:128] == b.lease.pages
+    common = b.lease.pages[0]
+    assert pool.refs[common] == 3 and rt.stats()["saved_active_pages"] == 128
+    with torch.inference_mode():
+        a.cache.layers[0].conv_states[2].zero_()
+        a.cache.layers[0].recurrent_states[0].zero_()
+        a.cache.layers[1].compressed_states["indexer"].zero_()
+        a.cache.layers[1].compression_tails["indexer"].zero_()
+    assert rt.cancel("a", first) and pool.refs[common] == 2
+    rt.clear_litecache()
+    assert pool.refs[common] == 1 and not pool.pins
+    assert b.cache.layers[0].conv_states[2].eq(3).all()
+    assert b.cache.layers[0].recurrent_states[0].eq(3).all()
+    assert b.cache.layers[1].compressed_states["indexer"].eq(3).all()
+    assert b.cache.layers[1].compression_tails["indexer"].eq(3).all()
+    assert [rt.advance().token_index for _ in range(2)] == [1, 2]
+    assert not any(pool.refs) and not rt.stats()["active_handles"]
+
+
+def test_nested_checkpoints_charge_unique_pages_and_validate_kv() -> None:
+    rt = engine(litecache_shared_pages=True)
+    p = [3] * CHUNK
+    assert emit(rt, p * 2) == 3
+    pool = rt.memory
+    assert pool is not None
+    stats = rt.stats()
+    assert stats["prefix_entries"] == stats["page_pins"] == 2
+    assert stats["pinned_pages"] == 256 and sum(pool.pin_refs) == 384
+    assert stats["prefix_bytes"] == stats["prefix_packed_bytes"] + 256 * pool.page_bytes
+    assert emit(rt, p * 2) == 3 and rt.stats()["prefix_skipped_tokens"] == 4096
+    # Corrupt one page exclusive to the longer entry. No partial binding
+    # and no fallback to a shorter prefix on integrity failure.
+    page = next(i for i, n in enumerate(pool.pin_refs) if n == 1)
+    with torch.inference_mode():
+        pool.kv[1][:, :, :, page * pool.page_size].zero_()
+    assert emit(rt, p * 2) == 3 and rt.stats()["prefix_invalid"] == 1
+    assert rt.stats()["prefill_chunks"] == 4
+    assert emit(rt, p, "t2") == 3 and rt.stats()["prefix_hits"] == 1
+    rt.clear_litecache()
+    assert not any(pool.refs) and not any(pool.pin_refs)
+    assert sorted(pool.free) == list(range(pool.capacity))
+
+
+@pytest.mark.parametrize("max_pages", [1, 2])
+def test_tail_cow_or_reclaim_sole_pin_before_decode(max_pages: int) -> None:
+    rt = engine(litecache_shared_pages=True, page_size=4096, max_active=1,
+                token_budget=max_pages * 4096)
+    p = [3] * CHUNK
+    assert emit(rt, p) == 3
+    pool = rt.memory
+    assert pool is not None and pool.capacity == max_pages
+    pin = next(iter(pool.pins))
+    rt.submit("q", p, 2, tenant="a")
+    assert rt.advance().token_id == 3 and rt.advance().token_id == 3
+    if max_pages == 1:
+        assert rt.stats()["prefix_evictions"] == 1 and not pool.pins and pool.cow_pages == 0
+    else:
+        assert pool.cow_pages == 1 and pool.cow_tokens == CHUNK and pin in pool.pins
+        assert emit(rt, p + [5]) == 5 and pool.cow_pages == 2
+        assert emit(rt, p) == 3 and rt.stats()["prefix_hits"] == 3
+    rt.clear_litecache()
+    assert not any(pool.refs) and not rt.stats()["assigned_pages"]
+
+
+def test_shared_cache_eviction_pressure_and_failed_restore(monkeypatch: pytest.MonkeyPatch) -> None:
+    rt = engine(litecache_shared_pages=True, token_budget=CHUNK + 1, max_active=1)
+    p = [3] * CHUNK
+    assert emit(rt, p) == 3 and emit(rt, p, "other") == 3
+    pool = rt.memory
+    assert pool is not None and len(pool.pins) == 1 and rt.stats()["prefix_evictions"] == 1
+
+    def fail(*args: Any) -> None:
+        raise RuntimeError("fault after shared restore")
+
+    rt.submit("x", p, 1, tenant="other", on_prefill=fail)
+    with pytest.raises(RuntimeError, match="after shared"):
+        rt.advance()
+    assert not pool.active and sum(pool.refs) == pool.pinned_pages == 128
+    assert emit(rt, p, "other") == 3
+    rt.clear_litecache()
+    from mini_pd_engine.qwen4_connector import _Pack
+
+    def oom(*args: Any) -> None:
+        raise torch.OutOfMemoryError("injected cache allocation failure")
+
+    monkeypatch.setattr(_Pack, "materialize", oom)
+    assert emit(rt, p) == 3 and rt.stats()["prefix_rejected"] == 1
+    assert not pool.pins and not any(pool.refs)
+    assert not rt.stats()["prefix_bytes"] and len(pool.free) == pool.capacity
+
+
+def test_three_page_arena_distinguishes_producer_and_fork_cow() -> None:
+    rt = engine(litecache_shared_pages=True, page_size=4096, token_budget=8192, decode_burst=1)
+    p = [3] * CHUNK
+    for tenant in ("a", "b"):
+        rt.submit("q", p, 2, tenant=tenant)
+        assert [rt.advance().token_id for _ in range(2)] == [3, 3]
+    pool = rt.memory
+    assert pool is not None and pool.capacity == 3
+    assert pool.cow_pages == 2 and pool.pinned_pages == 2 and len(pool.free) == 1
+    for key, suffix in (("x", 4), ("y", 5)):
+        rt.submit(key, p + [suffix], 4, tenant="a")
+    assert [rt.advance().token_id for _ in range(3)] == [4, 4, 5]
+    assert pool.cow_pages == 4 and pool.cow_tokens == 4 * CHUNK
+    assert rt.stats()["prefix_evictions"] == 1 and pool.pinned_pages == 1 and not pool.free
+    pin = next(iter(pool.pins))
+    for lease in pool.active.values():
+        assert lease.pages != list(pin.pages)
+        assert pool.kv[1][0].index_select(2, lease.rows(0, CHUNK)).eq(3).all()
+    rt.clear_litecache()
+    assert len(pool.free) == 1
+    while rt.next_request:
+        event = rt.advance()
+        assert event and event.token_id == {"x": 4, "y": 5}[event.request_id]
+    assert sorted(pool.free) == [0, 1, 2] and not any(pool.refs)
+
+
+def test_shared_unpack_oom_recomputes_from_empty_lease(monkeypatch: pytest.MonkeyPatch) -> None:
+    rt = engine(litecache_shared_pages=True)
+    p = [3] * CHUNK
+    assert emit(rt, p) == 3
+
+    def oom(*args: Any) -> None:
+        raise torch.OutOfMemoryError("injected private clone failure")
+
+    monkeypatch.setattr("mini_pd_engine.qwen4_litecache._isolate_recurrent", oom)
+    assert emit(rt, p) == 3
+    stats = rt.stats()
+    assert stats["prefix_hits"] == 0 and stats["prefix_misses"] == 2
+    assert stats["prefill_chunks"] == 2 and stats["prefix_evictions"] == 1
+    assert stats["prefix_entries"] == 1 and stats["pinned_pages"] == 128
+    rt.clear_litecache()
+    assert not rt.stats()["assigned_pages"]
+
+
+def test_shared_gpu_archives_preserve_reference_and_ownership() -> None:
+    import json
+
+    root = Path(__file__).resolve().parents[1] / "benchmarks/results/2026-12-16/m13"
+    private = json.loads((root / "fork.json").read_text())
+    for file in ("shared-fork.json", "shared-cow.json"):
+        data = json.loads((root / file).read_text())
+        assert data["shared"] and data["info"] == private["info"] and data["forks"] == private["forks"]
+        before = data["snapshots"]["before_clear"]
+        after = data["snapshots"]["after_clear"]
+        assert after["active_physical_pages"] == before["active_physical_pages"]
+        assert after["pinned_pages"] == after["page_pins"] == after["prefix_bytes"] == 0
+        if file == "shared-fork.json":
+            assert after["saved_active_pages"] == 128 and after["cow_pages"] == 0
+            assert after["saved_active_pages"] * after["page_bytes"] == 40 << 20
+        else:
+            warm = data["snapshots"]["after_warmup"]
+            assert after["cow_pages"] - warm["cow_pages"] == 2
+            assert after["cow_tokens"] - warm["cow_tokens"] == 4096
+            assert after["saved_active_pages"] == 0 and after["prefix_evictions"] == 1
+        assert data["stats"]["free_pages"] == data["stats"]["total_pages"]
+    shared = json.loads((root / "shared.json").read_text())
+    copy = json.loads((root / "copy.json").read_text())
+    assert shared["shared"] and shared["info"] == copy["info"]
+    for a, b in zip(shared["rows"], copy["rows"], strict=True):
+        assert a["free_pages"] + a["pinned_pages"] == a["total_pages"]
+        assert a["retained"] == a["packed"] + a["pinned_pages"] * shared["stats"]["page_bytes"]
+        for field in ("case", "tenant", "skipped", "chunks", "outputs", "audit_sha256", "mode"):
+            assert a.get(field) == b.get(field)
+        if a["case"] == "16384":
+            assert a["pinned_pages"] == 1024 and a["entries"] == b["entries"] == 8
+            assert a["retained"] < b["retained"]
+    assert shared["stats"]["free_pages"] == shared["stats"]["total_pages"]
+    assert shared["stats"]["prefix_peak_bytes"] <= 2 << 30

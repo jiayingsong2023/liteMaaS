@@ -1,4 +1,4 @@
-"""M13 private prefix snapshots: independent full recomputation, bit audits and timing."""
+"""M13 prefix snapshots with private or shared KV and independent bit audits."""
 
 import argparse
 from contextlib import nullcontext
@@ -69,9 +69,13 @@ def main() -> None:
         parser.add_argument("--" + name, type=Path, required=True)
     parser.add_argument("--controls", type=Path)
     parser.add_argument("--fork", action="store_true")
+    parser.add_argument("--shared-pages", action="store_true")
+    parser.add_argument("--page-size", type=int, choices=(16, 4096), default=16)
     args = parser.parse_args()
-    if args.fork and not args.controls:
-        parser.error("--fork requires --controls")
+    if (args.fork or args.shared_pages) and not args.controls:
+        parser.error("replay requires --controls")
+    if args.page_size != 16 and not (args.fork and args.shared_pages):
+        parser.error("large pages require --fork --shared-pages")
     args.context_tokens = 32768
     info = dict(torch=torch.__version__, hip=torch.version.hip, device=torch.cuda.get_device_name(0),
                 transformers=transformers.__version__, settings=SETTINGS, model=args.model.name,
@@ -91,8 +95,24 @@ def main() -> None:
             reference = json.loads(args.controls.read_text())
             if reference["info"] != json.loads(json.dumps(info)):
                 raise ValueError("control metadata differs")
-            runner = fork if args.fork else run
-            runner(model, reference["controls"], args.output, info)
+            if args.fork:
+                fork(model, reference["controls"], args.output, info, args.shared_pages, args.page_size)
+            else:
+                run(model, reference["controls"], args.output, info, args.shared_pages)
+
+
+def idle(runtime: Qwen4Runtime) -> dict[str, int]:
+    """Idle requests can leave only pinned pages in the arena."""
+    stats = runtime.stats()
+    if not stats["pinned_pages"]:
+        return drained(runtime)
+    if (runtime.next_request is not None or stats["assigned_pages"] != stats["pinned_pages"]
+            or stats["page_pins"] != stats["prefix_entries"]
+            or stats["prefix_bytes"] != stats["prefix_packed_bytes"] + stats["pinned_bytes"]
+            or any(stats[k] for k in ("active", "waiting", "reserved_tokens", "active_handles",
+                                      "occupied_slots", "reserved_pages", "active_physical_pages"))):
+        raise RuntimeError(f"invalid idle state: {stats}")
+    return stats
 
 
 def compare(actual: dict[str, Any], reference: dict[str, Any], skipped: int) -> None:
@@ -132,7 +152,7 @@ def request(runtime: Qwen4Runtime, key: str, reference: dict[str, Any], skipped:
                     or event.finish_reason != ("length" if len(ids) + 1 == limit else None)):
                 raise RuntimeError("unexpected output sequence")
             ids.append(event.token_id)
-    stats = drained(runtime)
+    stats = idle(runtime)
 
     def delta(name: str) -> int:
         return stats.get(name, 0) - before.get(name, 0)
@@ -149,7 +169,8 @@ def request(runtime: Qwen4Runtime, key: str, reference: dict[str, Any], skipped:
                publish_ms=delta("prefix_publish_ns") / 1e6, entries=stats.get("prefix_entries", 0),
                retained=stats.get("prefix_bytes", 0), evictions=delta("prefix_evictions"),
                peak_allocated=torch.cuda.max_memory_allocated(), free_pages=stats["free_pages"],
-               total_pages=stats["total_pages"], ttft_ms=stamps[0]/1e6, elapsed_ms=stamps[-1]/1e6)
+               total_pages=stats["total_pages"], pinned_pages=stats["pinned_pages"],
+               packed=stats.get("prefix_packed_bytes", 0), ttft_ms=stamps[0]/1e6, elapsed_ms=stamps[-1]/1e6)
     if audit:
         row.update(executed_indices=len(checker.indices),
                    audit_sha256=sha256(json.dumps(checker.report(ids), sort_keys=True).encode()).hexdigest())
@@ -157,13 +178,14 @@ def request(runtime: Qwen4Runtime, key: str, reference: dict[str, Any], skipped:
     return row
 
 
-def run(model: Any, controls: dict[str, Any], output: Path, info: dict[str, Any]) -> None:
+def run(model: Any, controls: dict[str, Any], output: Path, info: dict[str, Any], shared: bool = False) -> None:
     engine = Qwen4Runtime(model, context_tokens=32768, max_active=1,
+                          litecache_shared_pages=shared,
                           litecache_bytes=2 << 30, litecache_revision=info["config_sha256"])
     rows: list[dict[str, Any]] = []
 
     def save() -> None:
-        output.write_text(json.dumps(dict(info=info, rows=rows, stats=drained(engine)), indent=2) + "\n")
+        output.write_text(json.dumps(dict(info=info, shared=shared, rows=rows, stats=idle(engine)), indent=2) + "\n")
 
     for name, skip in (("a", 0), ("b", 2048), ("a", 2048), ("2047", 0), ("2048", 2048),
                        ("2049", 2048), ("4095", 2048), ("4096", 2048), ("4096", 4096),
@@ -188,17 +210,24 @@ def run(model: Any, controls: dict[str, Any], output: Path, info: dict[str, Any]
     save()
 
 
-def fork(model: Any, controls: dict[str, Any], output: Path, info: dict[str, Any]) -> None:
+def fork(model: Any, controls: dict[str, Any], output: Path, info: dict[str, Any],
+         shared: bool = False, page_size: int = 16) -> None:
     """Two hot forks under M12 slicing, with a live cross-tenant miss first."""
     from mini_pd_engine.qwen4_batch import BatchedDecode
     from mini_pd_engine.qwen4_runtime import RequestState
 
     engine = Qwen4Runtime(model, context_tokens=32768, max_active=2, token_budget=8192,
+                          litecache_shared_pages=shared, page_size=page_size,
                           prefill_slice_layers=4, slice_round=True, chunk_round=True,
                           litecache_bytes=512 << 20, litecache_revision=info["config_sha256"])
     warm = [request(engine, "2048", controls["2048"], 0, tenant=t) for t in ("local", "other")]
-    if engine.stats()["prefix_entries"] != 2:
+    warm_stats = engine.stats()
+    if warm_stats["prefix_entries"] != 2:
         raise RuntimeError("tenant isolation missing")
+    # Each warmup also decodes seven times after publishing its own tail.
+    expected_cow = 2 if page_size > CHUNK else 0
+    if warm_stats["cow_pages"] != expected_cow or warm_stats["cow_tokens"] != expected_cow * CHUNK:
+        raise RuntimeError(f"incorrect warmup COW: {warm_stats}")
     inputs = cases()
     checks = {k: PrefixAudit() for k in ("a", "b")}
     ids: dict[str, list[int]] = {k: [] for k in checks}
@@ -215,17 +244,29 @@ def fork(model: Any, controls: dict[str, Any], output: Path, info: dict[str, Any
             audit.logits(logits[row:row+1])
         return logits
 
-    cleared = False
+    snapshots = {}
     with patch.object(BatchedDecode, "step", record):
         while name := engine.next_request:
             if engine.pair_ready():
-                if not cleared:
+                if not snapshots:
                     a, b = engine._requests["a"], engine._requests["b"]
-                    if (a.restored_tokens != CHUNK or b.restored_tokens != CHUNK or not a.lease or not b.lease
-                            or set(a.lease.pages).intersection(b.lease.pages)):
-                        raise RuntimeError("expected two private forks")
+                    if a.restored_tokens != CHUNK or b.restored_tokens != CHUNK or not a.lease or not b.lease:
+                        raise RuntimeError("expected two restored forks")
+                    expected = CHUNK // page_size if shared else 0
+                    common = set(a.lease.pages).intersection(b.lease.pages)
+                    if (len(common) != expected or a.lease.pages[:expected] != b.lease.pages[:expected]
+                            or set(a.lease.pages[:expected]) != common):
+                        raise RuntimeError("wrong physical aliasing")
+                    snapshots["after_warmup"] = warm_stats
+                    snapshots["before_clear"] = engine.stats()
                     engine.clear_litecache()
-                    cleared = True
+                    after = snapshots["after_clear"] = engine.stats()
+                    pool = a.lease.pool
+                    if (any(pool.refs[p] != 2 for p in common) or pool.pins
+                            or after["saved_active_pages"] != expected
+                            or after["cow_pages"] - warm_stats["cow_pages"] != expected_cow
+                            or after["cow_tokens"] - warm_stats["cow_tokens"] != expected_cow * CHUNK):
+                        raise RuntimeError(f"incorrect page ownership after clear: {after}")
                 events = engine.advance_batch()
             else:
                 with checks[name].capture(), checks[name].record():
@@ -238,13 +279,14 @@ def fork(model: Any, controls: dict[str, Any], output: Path, info: dict[str, Any
                     raise RuntimeError("fork event mismatch")
                 ids[key].append(event.token_id)
     stats = drained(engine)
-    if (not cleared or stats["prefix_bytes"] or stats["prefix_hits"] != 2 or not stats["paired_steps"]
+    if (not snapshots or stats["prefix_bytes"] or stats["prefix_hits"] != 2 or not stats["paired_steps"]
             or stats["prefill_chunks"] != 4 or not stats["prefill_yields"]):
         raise RuntimeError("incomplete fork coverage")
     reports = {k: check.report(ids[k]) for k, check in checks.items()}
     for key, report in reports.items():
         compare(report, controls[key], CHUNK)
-    output.write_text(json.dumps(dict(info=info, warm=warm, forks=reports, stats=stats), indent=2) + "\n")
+    output.write_text(json.dumps(dict(info=info, shared=shared, warm=warm, forks=reports,
+                                      snapshots=snapshots, stats=stats), indent=2) + "\n")
     print("forks verified", stats, flush=True)
 
 
