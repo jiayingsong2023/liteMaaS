@@ -21,6 +21,7 @@ from .qwen4_graph import SegmentedDecode, ShortQSAWorkspace
 from .qwen4_memory import Layout, Lease, Qwen4Memory
 
 if TYPE_CHECKING:
+    from .qwen4_litecache import LiteCache
     from .qwen4_paged import PrefillSlice
 
 
@@ -86,6 +87,8 @@ class RequestState:
     options: dict[str, Any] = field(default_factory=dict)
     lease: Lease | None = None
     partial: PrefillSlice | None = None
+    prefix_path: tuple[bytes, ...] = ()
+    restored_tokens: int = 0
 
     @property
     def reservation(self) -> int:
@@ -107,6 +110,7 @@ class PrefillExecutor:
             raise ValueError("invalid chunk size")
         self.model = model
         self.chunk_tokens = chunk_tokens
+        self.prefixes: LiteCache | None = None
 
     @torch.inference_mode()
     def advance(self, state: RequestState, *, layer_budget: int = 0) -> int | None:
@@ -116,6 +120,17 @@ class PrefillExecutor:
         device = self.model.weights.device
         lm = self.model.model
         lease = state.lease
+        if self.prefixes is not None and state.offset == 0 and state.partial is None:
+            from .qwen4_litecache import prefix_keys
+
+            assert lease is not None
+            state.prefix_path = prefix_keys(state.tenant, state.prompt, self.prefixes.revision)
+            hit = self.prefixes.restore(state.prefix_path, lease, lm.config)
+            if hit is not None:
+                state.cache, logits = hit
+                state.restored_tokens = state.offset = lease.length
+                if state.offset == len(state.prompt):
+                    return self._first(state, logits)
         ids = None
         end = state.partial.end if state.partial else min(state.offset + self.chunk_tokens, len(state.prompt))
         if state.partial is None:
@@ -146,11 +161,19 @@ class PrefillExecutor:
                 lease.partial_start = None
         if state.partial is None:
             state.offset = end
+            if self.prefixes is not None and end % self.chunk_tokens == 0:
+                assert lease is not None and logits is not None
+                key = state.prefix_path[end // self.chunk_tokens - 1]
+                self.prefixes.publish(key, lease, state.cache, logits, lm.config)
         if state.offset < len(state.prompt):
             if device.type == "cuda":
                 torch.cuda.current_stream(device).synchronize()
             return None
         assert logits is not None
+        return self._first(state, logits)
+
+    @staticmethod
+    def _first(state: RequestState, logits: torch.Tensor) -> int:
         if state.on_prefill:
             if state.lease is not None:
                 from .qwen4_paged import logical_cache
@@ -350,7 +373,7 @@ class Qwen4Runtime:
         workspace_bytes_per_slot: int = 512 << 20, max_waiting: int = 0,
         prefill_slice_layers: int = 0, slice_round: bool = False, wide_decode: bool = False,
         adaptive_decode: bool = False, chunk_round: bool = False, stable_slots: bool = False,
-        reuse_graph_warmup: bool = False,
+        reuse_graph_warmup: bool = False, litecache_bytes: int = 0, litecache_revision: str = "",
     ) -> None:
         if not 1 <= context_tokens <= model.model.config.max_position_embeddings or min(max_active, decode_burst) < 1:
             raise ValueError("invalid runtime limits")
@@ -375,6 +398,12 @@ class Qwen4Runtime:
         device = model.weights.device
         if paged is None:
             paged = bool(model.qsa_decode and device.type == "cuda" and model.weights.dtype == torch.bfloat16)
+        if litecache_bytes:
+            from .qwen4_litecache import CHUNK, LiteCache
+
+            if not paged or chunk_tokens != CHUNK:
+                raise ValueError("LiteCache requires paging and 2048-token chunks")
+            self.prefill.prefixes = LiteCache(litecache_bytes, litecache_revision)
         self.memory: Qwen4Memory | None = None
         self._rejections = 0
         if paged:
@@ -465,6 +494,12 @@ class Qwen4Runtime:
             self._activate(state)
             del self._waiting[state.request_id]
 
+    def clear_litecache(self) -> None:
+        """Invalidate runtime-local snapshots. Restored requests already own their state."""
+        self._check()
+        if self.prefill.prefixes is not None:
+            self.prefill.prefixes.clear()
+
     def stats(self) -> dict[str, int]:
         return dict(active=len(self._requests), waiting=len(self._waiting),
                     reserved_tokens=self._reserved, active_handles=self._manager.active_count,
@@ -480,6 +515,7 @@ class Qwen4Runtime:
                     joint_groups=len(self.decode.batches), joint_evictions=self.decode.evictions,
                     joint_warmup_reuses=self.decode.warmup_reuses,
                     **(self.memory.stats() if self.memory else {}),
+                    **(self.prefill.prefixes.stats() if self.prefill.prefixes else {}),
                     handoffs=self._handoffs, prefill_chunks=self._chunks, prefill_yields=self._yields,
                     decode_steps=self._steps,
                     switches=self._switches, switch_dispatch_ns=self._switch_dispatch_ns)
@@ -642,7 +678,7 @@ class Qwen4Runtime:
                 budget = self.prefill_slice_layers if self._decode and state.lease is not None else 0
                 token = self.prefill.advance(state, layer_budget=budget)
                 if state.partial is None:
-                    self._chunks += 1
+                    self._chunks += int(state.restored_tokens != len(state.prompt))
                 else:
                     self._yields += 1
                     # Snapshot attempts, not slot numbers. Never extend a turn on refill.

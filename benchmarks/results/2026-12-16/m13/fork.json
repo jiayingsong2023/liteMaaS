@@ -1,0 +1,3499 @@
+{
+  "info": {
+    "torch": "2.9.1+rocm7.1.0.git351ff442",
+    "hip": "7.1.25424-4179531dcd",
+    "device": "Radeon 8060S Graphics",
+    "transformers": "5.27.0",
+    "settings": {
+      "packed_decode": true,
+      "packed_expert_prefill": true,
+      "indexed_qsa_prefill": true,
+      "q8_projections": "all",
+      "fused_gdn": true,
+      "fused_gdn_prefill": true,
+      "fused_q8_prefill_dequant": true,
+      "gdn_prefill_scan": "paired-updates-graph",
+      "qsa_decode": "indexed-q8",
+      "resident_routing": "gpu",
+      "q8_shared_experts": true,
+      "decode_segments": "graph",
+      "expert_activation": "all",
+      "fused_hyper_connection": true,
+      "integer_q8_projections": true,
+      "fused_gdn_conv": true,
+      "direct_qsa_index": true,
+      "joined_quantized_projections": true,
+      "host_ple": true,
+      "bf16_hyper_gemv": true,
+      "tune_expert_rows": true,
+      "fuse_gdn_output_norm": true
+    },
+    "model": "Qwen4-35B-A3B-Q4_K_M-00001-of-00003.gguf",
+    "config_sha256": "14f1a7430d1af641c545ad54bff3c0541994dc5a8061cd58245ff6f484a0b1ba",
+    "chunk": 2048,
+    "prompts": {
+      "a": [
+        3583,
+        512,
+        "efe0330536ce2026edaba698797ba4e3eef12fd4c705c583dc03dd61fd062afa"
+      ],
+      "b": [
+        3583,
+        512,
+        "a3352473e8091be968692c7fe0ecaf8106a394de10209b1742a284e7ab37d72d"
+      ],
+      "2047": [
+        2047,
+        8,
+        "5b77b562dd9a84044a5ee46eca44c280a3864360b18d6e4c661fcb278cdd01e8"
+      ],
+      "2048": [
+        2048,
+        8,
+        "88b490b3f5d864ae2ee8d35cca05ae5635e605a809943625f7efbf9411a269f7"
+      ],
+      "2049": [
+        2049,
+        8,
+        "59921e97ed75d066ae21172d25b32d7be480c1e38a3e176c270de1296e7a3a23"
+      ],
+      "4095": [
+        4095,
+        8,
+        "7cfcf3a4696bdf83043ac93e3066392abdcc14a7465f83f39ea03e0e9a6ed937"
+      ],
+      "4096": [
+        4096,
+        8,
+        "3ffd3f269e9f9f7d12841cb49ed0510a7d52ba90ddccc46879e10cf974df6c57"
+      ],
+      "4097": [
+        4097,
+        8,
+        "5e39e1516e496ba21c8a491acdc7c18b85da2cd75a445c2045f116212c9f37c2"
+      ],
+      "16384": [
+        16384,
+        8,
+        "0baec198ff7028436283e96967e5b9d8295a8fbdd2e8cc79a2f083e404c3c310"
+      ],
+      "32760": [
+        32760,
+        8,
+        "8bbb30697065eec6b23a24d21ae61f10ac9f695fe237f8b8aa638e1bd6e8f5f3"
+      ]
+    }
+  },
+  "warm": [
+    {
+      "case": "2048",
+      "tenant": "local",
+      "audited": true,
+      "skipped": 0,
+      "chunks": 1,
+      "outputs": 8,
+      "restore_ms": 0.004469,
+      "publish_ms": 64.868948,
+      "entries": 1,
+      "retained": 108807619,
+      "evictions": 0,
+      "peak_allocated": 22831375872,
+      "free_pages": 513,
+      "total_pages": 513,
+      "ttft_ms": 7880.884057,
+      "elapsed_ms": 8320.959312,
+      "executed_indices": 10,
+      "audit_sha256": "798f5f73c7f0158ace228e6cdf27dbf4121e2b9617969d018e0ed159e368ce55"
+    },
+    {
+      "case": "2048",
+      "tenant": "other",
+      "audited": true,
+      "skipped": 0,
+      "chunks": 1,
+      "outputs": 8,
+      "restore_ms": 0.001513,
+      "publish_ms": 69.574563,
+      "entries": 2,
+      "retained": 217615238,
+      "evictions": 0,
+      "peak_allocated": 23264858624,
+      "free_pages": 513,
+      "total_pages": 513,
+      "ttft_ms": 2271.427509,
+      "elapsed_ms": 2524.477756,
+      "executed_indices": 10,
+      "audit_sha256": "798f5f73c7f0158ace228e6cdf27dbf4121e2b9617969d018e0ed159e368ce55"
+    }
+  ],
+  "forks": {
+    "a": {
+      "first_logits": "28e9ca7957e527708b2cfca446b0a1201dd41298f710e6f9ad829fda2ab4ae23",
+      "cache": {
+        "0.conv_states.0": [
+          "torch.bfloat16",
+          [
+            1,
+            8192,
+            4
+          ],
+          "f3c37b1db2985be4b8cbe157abef420542bea756942c05b10b439acf52ab8da5"
+        ],
+        "0.recurrent_states.0": [
+          "torch.float32",
+          [
+            1,
+            32,
+            128,
+            128
+          ],
+          "8482cf860f0bc14035572177f35897d35000a7098a12f8ca812e514a3c212766"
+        ],
+        "0.cumulative_length_linear": [
+          "torch.int64",
+          [],
+          "9d981585f5e333204f847a750abd4a1f6f3d368cad1d8da5e16fb301f1fa7414"
+        ],
+        "1.conv_states.0": [
+          "torch.bfloat16",
+          [
+            1,
+            8192,
+            4
+          ],
+          "c7dfe6f0b33aae8f49f5cd4cfa571a25213ed3f1b676099a5373f700774cb239"
+        ],
+        "1.conv_states.1": [
+          "torch.bfloat16",
+          [
+            1,
+            8192,
+            9
+          ],
+          "9126157d4b493fbe0711e7131112109709fced59f353e6f70447213a5918cc4e"
+        ],
+        "1.conv_states.2": [
+          "torch.int64",
+          [
+            1,
+            2
+          ],
+          "414b3c7716aa7b70f37f4a63ab50c81f0e59cbcb0d502f1cc099d554330711a7"
+        ],
+        "1.recurrent_states.0": [
+          "torch.float32",
+          [
+            1,
+            32,
+            128,
+            128
+          ],
+          "4048f3e21dfb373843204ceebacc24b4f50ccd96a0aa4525ca6b26715f2fba26"
+        ],
+        "1.cumulative_length_linear": [
+          "torch.int64",
+          [],
+          "9d981585f5e333204f847a750abd4a1f6f3d368cad1d8da5e16fb301f1fa7414"
+        ],
+        "2.conv_states.0": [
+          "torch.bfloat16",
+          [
+            1,
+            8192,
+            4
+          ],
+          "bf9599b35fec71c79afd641f96ac15f4a90135ea756ecfcaed6589dcfa374ed5"
+        ],
+        "2.recurrent_states.0": [
+          "torch.float32",
+          [
+            1,
+            32,
+            128,
+            128
+          ],
+          "a74ea1b45a6142c8324705dffe60eea9bc826941542213b0564029bdf0438642"
+        ],
+        "2.cumulative_length_linear": [
+          "torch.int64",
+          [],
+          "9d981585f5e333204f847a750abd4a1f6f3d368cad1d8da5e16fb301f1fa7414"
+        ],
+        "3.keys": [
+          "torch.bfloat16",
+          [
+            1,
+            2,
+            3583,
+            256
+          ],
+          "9ae5a67f0b63db9e3963277c9164fac01e6c9d3ecd50fe00dfad3223183b773b"
+        ],
+        "3.values": [
+          "torch.bfloat16",
+          [
+            1,
+            2,
+            3583,
+            256
+          ],
+          "5c9a47a67048b63b0313c747638aa7cefc45a27cea9ee512f3d249ee386dbab3"
+        ],
+        "3.compressed_states.indexer": [
+          "torch.bfloat16",
+          [
+            1,
+            896,
+            128
+          ],
+          "48cf3558d153ca219636bd07a6493d93e8f8820839cfb5028814c0091a6de509"
+        ],
+        "3.compression_tails.indexer": [
+          "torch.bfloat16",
+          [
+            1,
+            4,
+            256
+          ],
+          "04f0b742c3f5f83a71784f1646b38a3751f52ae010717a4e91abc57be6f139b7"
+        ],
+        "4.conv_states.0": [
+          "torch.bfloat16",
+          [
+            1,
+            8192,
+            4
+          ],
+          "69e18518c075fec76dd79d52966ff8969d84666003da456e94a2055245ad5b06"
+        ],
+        "4.recurrent_states.0": [
+          "torch.float32",
+          [
+            1,
+            32,
+            128,
+            128
+          ],
+          "9aca23c90a2b1a42e8a1e3f86d493eac470892e75ba62e920691ebd4ac0f15b1"
+        ],
+        "4.cumulative_length_linear": [
+          "torch.int64",
+          [],
+          "9d981585f5e333204f847a750abd4a1f6f3d368cad1d8da5e16fb301f1fa7414"
+        ],
+        "5.conv_states.0": [
+          "torch.bfloat16",
+          [
+            1,
+            8192,
+            4
+          ],
+          "f165397d206256589a7fa7750dc9f5fb22923b9b8a67a0ecd3cdb026364911f8"
+        ],
+        "5.recurrent_states.0": [
+          "torch.float32",
+          [
+            1,
+            32,
+            128,
+            128
+          ],
+          "c0579d0d556a9718ba01846d97530aa929b33be26b99cf0b4a47900c8a130da6"
+        ],
+        "5.cumulative_length_linear": [
+          "torch.int64",
+          [],
+          "9d981585f5e333204f847a750abd4a1f6f3d368cad1d8da5e16fb301f1fa7414"
+        ],
+        "6.conv_states.0": [
+          "torch.bfloat16",
+          [
+            1,
+            8192,
+            4
+          ],
+          "4273a8683fa9d7afbf4521f4757fce71d67fa5b785bb20bb7977f3887c4af5ea"
+        ],
+        "6.recurrent_states.0": [
+          "torch.float32",
+          [
+            1,
+            32,
+            128,
+            128
+          ],
+          "f8ea04d4ddd300c10e3c141954d182c4e9485adbc0672e7eec7228bc5c94195b"
+        ],
+        "6.cumulative_length_linear": [
+          "torch.int64",
+          [],
+          "9d981585f5e333204f847a750abd4a1f6f3d368cad1d8da5e16fb301f1fa7414"
+        ],
+        "7.keys": [
+          "torch.bfloat16",
+          [
+            1,
+            2,
+            3583,
+            256
+          ],
+          "a440ef3a8a696adda8f99775a6022c5d3a76e8c0c9536f4df8316d32209d4c2d"
+        ],
+        "7.values": [
+          "torch.bfloat16",
+          [
+            1,
+            2,
+            3583,
+            256
+          ],
+          "24229c8df38693c3a92d3a3584bb838dda92870429548f9f55714acdbb9bdfab"
+        ],
+        "7.compressed_states.indexer": [
+          "torch.bfloat16",
+          [
+            1,
+            896,
+            128
+          ],
+          "b4a481470b3b738dfd85a65739e42aacc6bd605b897654b6caa4199bdb58666b"
+        ],
+        "7.compression_tails.indexer": [
+          "torch.bfloat16",
+          [
+            1,
+            4,
+            256
+          ],
+          "9b5d27a24da5af1a821ec7b6bb131e1d2eef78157d2111507f29a78d2236ba8b"
+        ],
+        "8.conv_states.0": [
+          "torch.bfloat16",
+          [
+            1,
+            8192,
+            4
+          ],
+          "af93008bd2a2dd28a7340fd7dd5e3e3ab8e5915d4b20f0ad12702005c3035f4b"
+        ],
+        "8.recurrent_states.0": [
+          "torch.float32",
+          [
+            1,
+            32,
+            128,
+            128
+          ],
+          "5212df5cd7a687f2426b00e1a930713b41692b26d9677de9a20cab7c118907cf"
+        ],
+        "8.cumulative_length_linear": [
+          "torch.int64",
+          [],
+          "9d981585f5e333204f847a750abd4a1f6f3d368cad1d8da5e16fb301f1fa7414"
+        ],
+        "9.conv_states.0": [
+          "torch.bfloat16",
+          [
+            1,
+            8192,
+            4
+          ],
+          "52798d101a36137010946331f07561395e0121e446328a2d2cd1543f62434a64"
+        ],
+        "9.recurrent_states.0": [
+          "torch.float32",
+          [
+            1,
+            32,
+            128,
+            128
+          ],
+          "58c31cf596bd6649daf6bb5acd8cea870acae06c811d336a28385a6fcade713f"
+        ],
+        "9.cumulative_length_linear": [
+          "torch.int64",
+          [],
+          "9d981585f5e333204f847a750abd4a1f6f3d368cad1d8da5e16fb301f1fa7414"
+        ],
+        "10.conv_states.0": [
+          "torch.bfloat16",
+          [
+            1,
+            8192,
+            4
+          ],
+          "49b9ac6391f574a0f321db97ee6f0bdb9ad1864a05ecf611b86ce83c20b8e258"
+        ],
+        "10.recurrent_states.0": [
+          "torch.float32",
+          [
+            1,
+            32,
+            128,
+            128
+          ],
+          "c40b51147ca1ab746d683424afcf19406641cc9ab90d12031bfbdc5ad40edbf2"
+        ],
+        "10.cumulative_length_linear": [
+          "torch.int64",
+          [],
+          "9d981585f5e333204f847a750abd4a1f6f3d368cad1d8da5e16fb301f1fa7414"
+        ],
+        "11.keys": [
+          "torch.bfloat16",
+          [
+            1,
+            2,
+            3583,
+            256
+          ],
+          "19364b8f3b0fed5945727a7138d84c69d36c7eca60cd18f2157c466f38b9f68d"
+        ],
+        "11.values": [
+          "torch.bfloat16",
+          [
+            1,
+            2,
+            3583,
+            256
+          ],
+          "72d3dcde4acc5052430bb2d435d75728be6d4909c7789c7cb85067096010dea9"
+        ],
+        "11.compressed_states.indexer": [
+          "torch.bfloat16",
+          [
+            1,
+            896,
+            128
+          ],
+          "9767c10473555b4dde8d0a4a31633f10268ccf10e83cea84aeb174dc724712d9"
+        ],
+        "11.compression_tails.indexer": [
+          "torch.bfloat16",
+          [
+            1,
+            4,
+            256
+          ],
+          "0dfb5dec90182593003ebfaf60396baef87cafa0f8cf6fd8ef2c64495d5d07d4"
+        ],
+        "12.conv_states.0": [
+          "torch.bfloat16",
+          [
+            1,
+            8192,
+            4
+          ],
+          "2929b26555bb49bd3ed46616703ece72dae2b0f02d03d0b368ba636d8ae14d5f"
+        ],
+        "12.recurrent_states.0": [
+          "torch.float32",
+          [
+            1,
+            32,
+            128,
+            128
+          ],
+          "9b5bcee851e16cf003c0aaabd88c2dc9e57100e5227b8e451e03941b2d540910"
+        ],
+        "12.cumulative_length_linear": [
+          "torch.int64",
+          [],
+          "9d981585f5e333204f847a750abd4a1f6f3d368cad1d8da5e16fb301f1fa7414"
+        ],
+        "13.conv_states.0": [
+          "torch.bfloat16",
+          [
+            1,
+            8192,
+            4
+          ],
+          "4d8ddd3755b0e19944c6b73d963d9f3c377e7b6f0c8e1dc1fde98dc41ff2e663"
+        ],
+        "13.recurrent_states.0": [
+          "torch.float32",
+          [
+            1,
+            32,
+            128,
+            128
+          ],
+          "fb6ca51b29f32fb4ce8db1c71e649a772b6a43649b2188b7fc381ca5d614c0ef"
+        ],
+        "13.cumulative_length_linear": [
+          "torch.int64",
+          [],
+          "9d981585f5e333204f847a750abd4a1f6f3d368cad1d8da5e16fb301f1fa7414"
+        ],
+        "14.conv_states.0": [
+          "torch.bfloat16",
+          [
+            1,
+            8192,
+            4
+          ],
+          "3521d41d207b3da8c9d6345b40caa2ea50540340571bc687b7714d8dec7c83af"
+        ],
+        "14.recurrent_states.0": [
+          "torch.float32",
+          [
+            1,
+            32,
+            128,
+            128
+          ],
+          "e3d242cd87b463772500b82ba4ad76de2dee7abb02a200462cc2a914df233a77"
+        ],
+        "14.cumulative_length_linear": [
+          "torch.int64",
+          [],
+          "9d981585f5e333204f847a750abd4a1f6f3d368cad1d8da5e16fb301f1fa7414"
+        ],
+        "15.keys": [
+          "torch.bfloat16",
+          [
+            1,
+            2,
+            3583,
+            256
+          ],
+          "ce68b96429fc0bf6a2c88648a72686da69e1ca2f03663074d2818df59aa0a904"
+        ],
+        "15.values": [
+          "torch.bfloat16",
+          [
+            1,
+            2,
+            3583,
+            256
+          ],
+          "a2a873ec05f659df6e359eb8b89f0902dad57c7d8e6868c9c7de4b71a40e700b"
+        ],
+        "15.compressed_states.indexer": [
+          "torch.bfloat16",
+          [
+            1,
+            896,
+            128
+          ],
+          "6fc2fe0fe6b8729bf4d97853873d7afc0ad2103ce75851d45c87022e9bb04fe1"
+        ],
+        "15.compression_tails.indexer": [
+          "torch.bfloat16",
+          [
+            1,
+            4,
+            256
+          ],
+          "e36b212c82687dc6b75390ea821b2237734be2068dc9b353d536d72857db9a9e"
+        ],
+        "16.conv_states.0": [
+          "torch.bfloat16",
+          [
+            1,
+            8192,
+            4
+          ],
+          "23033cf721e544d60038da9c2481c6e1a5b18597d9f26bd122d62eb5ff8e4e4f"
+        ],
+        "16.recurrent_states.0": [
+          "torch.float32",
+          [
+            1,
+            32,
+            128,
+            128
+          ],
+          "0f77e851466f6ff6219417ffff2a4c7419ca30f7414c2f669d1c59b5e1d842ab"
+        ],
+        "16.cumulative_length_linear": [
+          "torch.int64",
+          [],
+          "9d981585f5e333204f847a750abd4a1f6f3d368cad1d8da5e16fb301f1fa7414"
+        ],
+        "17.conv_states.0": [
+          "torch.bfloat16",
+          [
+            1,
+            8192,
+            4
+          ],
+          "121b36b415afff5db6b70bcd7866c653d0ec3963167089d7d0209293dbea5ebb"
+        ],
+        "17.recurrent_states.0": [
+          "torch.float32",
+          [
+            1,
+            32,
+            128,
+            128
+          ],
+          "125892245c68aa9754827833103824935e9042ebb58a3e0cf0fcb516e98d1367"
+        ],
+        "17.cumulative_length_linear": [
+          "torch.int64",
+          [],
+          "9d981585f5e333204f847a750abd4a1f6f3d368cad1d8da5e16fb301f1fa7414"
+        ],
+        "18.conv_states.0": [
+          "torch.bfloat16",
+          [
+            1,
+            8192,
+            4
+          ],
+          "5b41e38b7cc731383d3b89c75a920573b4e25b459ab1b9847760f90eb03dac4d"
+        ],
+        "18.recurrent_states.0": [
+          "torch.float32",
+          [
+            1,
+            32,
+            128,
+            128
+          ],
+          "c9b8c6115ba4afa46115d81342f186d37e0a277aa3c96590ea91882096c1c520"
+        ],
+        "18.cumulative_length_linear": [
+          "torch.int64",
+          [],
+          "9d981585f5e333204f847a750abd4a1f6f3d368cad1d8da5e16fb301f1fa7414"
+        ],
+        "19.keys": [
+          "torch.bfloat16",
+          [
+            1,
+            2,
+            3583,
+            256
+          ],
+          "d03538653778dc0483a0767fba7deeb8887532dc5524522a67704339aeb36c3d"
+        ],
+        "19.values": [
+          "torch.bfloat16",
+          [
+            1,
+            2,
+            3583,
+            256
+          ],
+          "9dde80daa3af5caead8cf1883631a27a218d84a68697dadfac3c9fab0ee4f4c9"
+        ],
+        "19.compressed_states.indexer": [
+          "torch.bfloat16",
+          [
+            1,
+            896,
+            128
+          ],
+          "95b4630ab60e8251c16d3b7571d095d3fa3ca83f2f46900ab2765fa36df41dec"
+        ],
+        "19.compression_tails.indexer": [
+          "torch.bfloat16",
+          [
+            1,
+            4,
+            256
+          ],
+          "c0f88c980026b2307c1004fcc9d8b33e45359aadb2eee46d4e0dbefb82de67dc"
+        ],
+        "20.conv_states.0": [
+          "torch.bfloat16",
+          [
+            1,
+            8192,
+            4
+          ],
+          "8109f3318ac2fb13f36294a865377c87bc908ec9ad9028737257895f67d722cd"
+        ],
+        "20.recurrent_states.0": [
+          "torch.float32",
+          [
+            1,
+            32,
+            128,
+            128
+          ],
+          "3a440b09f9ce486766ebf660214a5d16183d815bc50d94d008f5bb72996ce2c3"
+        ],
+        "20.cumulative_length_linear": [
+          "torch.int64",
+          [],
+          "9d981585f5e333204f847a750abd4a1f6f3d368cad1d8da5e16fb301f1fa7414"
+        ],
+        "21.conv_states.0": [
+          "torch.bfloat16",
+          [
+            1,
+            8192,
+            4
+          ],
+          "aea56cdd218703a9addf1da75f456903566612cc1c73bff126d07c6b312a4622"
+        ],
+        "21.recurrent_states.0": [
+          "torch.float32",
+          [
+            1,
+            32,
+            128,
+            128
+          ],
+          "56acc302c5be2be7466aea34d30f0fa12b74d6b6155bda9f22ca68098b5f7b9d"
+        ],
+        "21.cumulative_length_linear": [
+          "torch.int64",
+          [],
+          "9d981585f5e333204f847a750abd4a1f6f3d368cad1d8da5e16fb301f1fa7414"
+        ],
+        "22.conv_states.0": [
+          "torch.bfloat16",
+          [
+            1,
+            8192,
+            4
+          ],
+          "325501cd38f9adc7fedc7f12413e4854e1306b275739e8a361cf61ce40ef07d0"
+        ],
+        "22.recurrent_states.0": [
+          "torch.float32",
+          [
+            1,
+            32,
+            128,
+            128
+          ],
+          "6476c2f344eeb8f5808054afbb101811c5f90340d2dda90993eaf38cc4ac19a9"
+        ],
+        "22.cumulative_length_linear": [
+          "torch.int64",
+          [],
+          "9d981585f5e333204f847a750abd4a1f6f3d368cad1d8da5e16fb301f1fa7414"
+        ],
+        "23.keys": [
+          "torch.bfloat16",
+          [
+            1,
+            2,
+            3583,
+            256
+          ],
+          "7fb933e9c687a23746a261a360a4bb879eaad146cbe40877ceef9ba0a9f1583a"
+        ],
+        "23.values": [
+          "torch.bfloat16",
+          [
+            1,
+            2,
+            3583,
+            256
+          ],
+          "418c58b3ca341b8ad50321740fe3ab170ac4e0fcdda6524797ea03c0342cd4e6"
+        ],
+        "23.compressed_states.indexer": [
+          "torch.bfloat16",
+          [
+            1,
+            896,
+            128
+          ],
+          "792992bce92f4396a7983e726f50819aeed6c26980a1d34b5664753aac70f2cb"
+        ],
+        "23.compression_tails.indexer": [
+          "torch.bfloat16",
+          [
+            1,
+            4,
+            256
+          ],
+          "0a5029c171016a7e0f872c9590ceab1299b131b6ad602c915455f310cccf28c1"
+        ],
+        "24.conv_states.0": [
+          "torch.bfloat16",
+          [
+            1,
+            8192,
+            4
+          ],
+          "2da9b464ccbc84990c7d90da9dfbf3bba6b37287048c3a097cd78df293ee073d"
+        ],
+        "24.recurrent_states.0": [
+          "torch.float32",
+          [
+            1,
+            32,
+            128,
+            128
+          ],
+          "b278b057f6c1fc8829e45340b8d36d1cb55c5ee459a7f894e9aab435725adc11"
+        ],
+        "24.cumulative_length_linear": [
+          "torch.int64",
+          [],
+          "9d981585f5e333204f847a750abd4a1f6f3d368cad1d8da5e16fb301f1fa7414"
+        ],
+        "25.conv_states.0": [
+          "torch.bfloat16",
+          [
+            1,
+            8192,
+            4
+          ],
+          "c86a275de43ee1e1c3321ea09c00ddc4758d2c4012247ed795790fc304f16109"
+        ],
+        "25.recurrent_states.0": [
+          "torch.float32",
+          [
+            1,
+            32,
+            128,
+            128
+          ],
+          "594bc50edce4678ae2fb6ab6a9f85cd5691a9e358080dcf63fea5ab0c1461d82"
+        ],
+        "25.cumulative_length_linear": [
+          "torch.int64",
+          [],
+          "9d981585f5e333204f847a750abd4a1f6f3d368cad1d8da5e16fb301f1fa7414"
+        ],
+        "26.conv_states.0": [
+          "torch.bfloat16",
+          [
+            1,
+            8192,
+            4
+          ],
+          "710325ebae0afedea16dcb1aec9a9a8f85cf3e44a5f48459ea926a0a5f362b8c"
+        ],
+        "26.recurrent_states.0": [
+          "torch.float32",
+          [
+            1,
+            32,
+            128,
+            128
+          ],
+          "cdd3b111ab3c61a5dc327884401be05b7e80e67dcb6f51ac7cad00638268e9ab"
+        ],
+        "26.cumulative_length_linear": [
+          "torch.int64",
+          [],
+          "9d981585f5e333204f847a750abd4a1f6f3d368cad1d8da5e16fb301f1fa7414"
+        ],
+        "27.keys": [
+          "torch.bfloat16",
+          [
+            1,
+            2,
+            3583,
+            256
+          ],
+          "f36bf7599c1062ea1c4879502f4ed195980138cc03b6266861aa3f2e071f9f6f"
+        ],
+        "27.values": [
+          "torch.bfloat16",
+          [
+            1,
+            2,
+            3583,
+            256
+          ],
+          "465a6b4ead6860a7a3c76ea29904931ab278026972d3fe57a9a146eb639964e5"
+        ],
+        "27.compressed_states.indexer": [
+          "torch.bfloat16",
+          [
+            1,
+            896,
+            128
+          ],
+          "7a73dee65ffe1130136a6a261ca6cd389a4f2f228a1e752bdc8cb48a01a93821"
+        ],
+        "27.compression_tails.indexer": [
+          "torch.bfloat16",
+          [
+            1,
+            4,
+            256
+          ],
+          "aa1203303ff61f2ab7275c96ffa7e58e61c58c6fa3a6ed15778330059c9b5144"
+        ],
+        "28.conv_states.0": [
+          "torch.bfloat16",
+          [
+            1,
+            8192,
+            4
+          ],
+          "b6ad8a83eee5d0f360c87328d3b273ab1d4ac2e593ab9e9dc46677fe218000b8"
+        ],
+        "28.recurrent_states.0": [
+          "torch.float32",
+          [
+            1,
+            32,
+            128,
+            128
+          ],
+          "f64aa93de55a978d43f10df8a405c9e8ed55cdb34707580e789a4b051f2ba62c"
+        ],
+        "28.cumulative_length_linear": [
+          "torch.int64",
+          [],
+          "9d981585f5e333204f847a750abd4a1f6f3d368cad1d8da5e16fb301f1fa7414"
+        ],
+        "29.conv_states.0": [
+          "torch.bfloat16",
+          [
+            1,
+            8192,
+            4
+          ],
+          "1bf483db6dad94a63fe98f73c88c35d32ea622f2b87ad608b1f4b2d7088df00f"
+        ],
+        "29.recurrent_states.0": [
+          "torch.float32",
+          [
+            1,
+            32,
+            128,
+            128
+          ],
+          "a3d227ef0969ab8e7e9033a8067dfa118c57f395c9bd658dbea6642ac7234b77"
+        ],
+        "29.cumulative_length_linear": [
+          "torch.int64",
+          [],
+          "9d981585f5e333204f847a750abd4a1f6f3d368cad1d8da5e16fb301f1fa7414"
+        ],
+        "30.conv_states.0": [
+          "torch.bfloat16",
+          [
+            1,
+            8192,
+            4
+          ],
+          "480c2129964313ca34eaf0a46db0146e13f4779a42f8cea3d4584960d629e2bc"
+        ],
+        "30.recurrent_states.0": [
+          "torch.float32",
+          [
+            1,
+            32,
+            128,
+            128
+          ],
+          "18d3bd76946ef210de0f11ad2d4b5021478c018b12295c01b6b9a0434087bd0e"
+        ],
+        "30.cumulative_length_linear": [
+          "torch.int64",
+          [],
+          "9d981585f5e333204f847a750abd4a1f6f3d368cad1d8da5e16fb301f1fa7414"
+        ],
+        "31.keys": [
+          "torch.bfloat16",
+          [
+            1,
+            2,
+            3583,
+            256
+          ],
+          "93fe5af723342adcde7a49d0051fa6b77f37502d3d990bb8d984ee69c6b5b89f"
+        ],
+        "31.values": [
+          "torch.bfloat16",
+          [
+            1,
+            2,
+            3583,
+            256
+          ],
+          "d805e2d5545b42e61c2badbccfc9f8bbb4e77ccb41f3d78555bf2f8debaed144"
+        ],
+        "31.compressed_states.indexer": [
+          "torch.bfloat16",
+          [
+            1,
+            896,
+            128
+          ],
+          "c243e8e0e6f8320adadd4867018413746839d221dee2fb3f9a3526ee420f20c6"
+        ],
+        "31.compression_tails.indexer": [
+          "torch.bfloat16",
+          [
+            1,
+            4,
+            256
+          ],
+          "b9d9d6544f8c8016fdd8a7989a2445b5de2688c43700afb46cdd89a77c578c51"
+        ],
+        "32.conv_states.0": [
+          "torch.bfloat16",
+          [
+            1,
+            8192,
+            4
+          ],
+          "045382c1c8dd16a0935adb36aca3db8454a48de21f24d761f71edb169b86452c"
+        ],
+        "32.recurrent_states.0": [
+          "torch.float32",
+          [
+            1,
+            32,
+            128,
+            128
+          ],
+          "06ae6030de773da1233c19dfb778ec3de84d0aa8c3a73891b1a2ad5c2d0274cd"
+        ],
+        "32.cumulative_length_linear": [
+          "torch.int64",
+          [],
+          "9d981585f5e333204f847a750abd4a1f6f3d368cad1d8da5e16fb301f1fa7414"
+        ],
+        "33.conv_states.0": [
+          "torch.bfloat16",
+          [
+            1,
+            8192,
+            4
+          ],
+          "d30681c03bc9dfdc13970ff48503f97f34e974d71791ff91dd8cf67985bb2a10"
+        ],
+        "33.recurrent_states.0": [
+          "torch.float32",
+          [
+            1,
+            32,
+            128,
+            128
+          ],
+          "2e497384f268d8f94c78d9a4f172d3757b6d2fb8df58e9a5c7fba9113020d6b3"
+        ],
+        "33.cumulative_length_linear": [
+          "torch.int64",
+          [],
+          "9d981585f5e333204f847a750abd4a1f6f3d368cad1d8da5e16fb301f1fa7414"
+        ],
+        "34.conv_states.0": [
+          "torch.bfloat16",
+          [
+            1,
+            8192,
+            4
+          ],
+          "960aed63eb1a7341e26f4247fe05b20ffd7e448bf5c1949d5643dc8123697b60"
+        ],
+        "34.recurrent_states.0": [
+          "torch.float32",
+          [
+            1,
+            32,
+            128,
+            128
+          ],
+          "edf51fc9ee66ee84b00eb3e724b6c22bcaecc89ff29a18dda313c8ac4d81663d"
+        ],
+        "34.cumulative_length_linear": [
+          "torch.int64",
+          [],
+          "9d981585f5e333204f847a750abd4a1f6f3d368cad1d8da5e16fb301f1fa7414"
+        ],
+        "35.keys": [
+          "torch.bfloat16",
+          [
+            1,
+            2,
+            3583,
+            256
+          ],
+          "73b862f892c53aa973c7bb31cd2b88375a7571216a97f9ff3a385c90245ec52d"
+        ],
+        "35.values": [
+          "torch.bfloat16",
+          [
+            1,
+            2,
+            3583,
+            256
+          ],
+          "4f9d128333113c717c04cd5904e8b595856aa5b578097e2173ad6a248bcd7246"
+        ],
+        "35.compressed_states.indexer": [
+          "torch.bfloat16",
+          [
+            1,
+            896,
+            128
+          ],
+          "36c9c9e46290d7acfa5280bb44705f1a68448c07fea71a76a1cdd149217de639"
+        ],
+        "35.compression_tails.indexer": [
+          "torch.bfloat16",
+          [
+            1,
+            4,
+            256
+          ],
+          "159260b1a390f29ed983fe5ae52f2e20edbe6350bed64c97c1e2c7309a59a33b"
+        ],
+        "36.conv_states.0": [
+          "torch.bfloat16",
+          [
+            1,
+            8192,
+            4
+          ],
+          "2cc343235ff6ce1cdb42c80a434a5f7dbd5a6e0230890b619f98166c0375ec08"
+        ],
+        "36.recurrent_states.0": [
+          "torch.float32",
+          [
+            1,
+            32,
+            128,
+            128
+          ],
+          "43397e417d8d975b1b54ce27ad29314eb2d639176712ce6c6eca61499dd96a68"
+        ],
+        "36.cumulative_length_linear": [
+          "torch.int64",
+          [],
+          "9d981585f5e333204f847a750abd4a1f6f3d368cad1d8da5e16fb301f1fa7414"
+        ],
+        "37.conv_states.0": [
+          "torch.bfloat16",
+          [
+            1,
+            8192,
+            4
+          ],
+          "09d84eb2cba0b3dbeed5861e7e145943fd7c7ca72ddd465e261c6781ca21ba62"
+        ],
+        "37.recurrent_states.0": [
+          "torch.float32",
+          [
+            1,
+            32,
+            128,
+            128
+          ],
+          "d33f5cf6a48151e1f376aeb8c3ac47961d12cf338995c5f2298206931ebe3a7e"
+        ],
+        "37.cumulative_length_linear": [
+          "torch.int64",
+          [],
+          "9d981585f5e333204f847a750abd4a1f6f3d368cad1d8da5e16fb301f1fa7414"
+        ],
+        "38.conv_states.0": [
+          "torch.bfloat16",
+          [
+            1,
+            8192,
+            4
+          ],
+          "99b2bb2940f17626c45d96bd95de6ef9ab492879e56ea8253c00e4daf14f4c66"
+        ],
+        "38.recurrent_states.0": [
+          "torch.float32",
+          [
+            1,
+            32,
+            128,
+            128
+          ],
+          "a8f6b985a79aa57f762193e4301cff46b373b8372d534ffa0f9f6bbec4022636"
+        ],
+        "38.cumulative_length_linear": [
+          "torch.int64",
+          [],
+          "9d981585f5e333204f847a750abd4a1f6f3d368cad1d8da5e16fb301f1fa7414"
+        ],
+        "39.keys": [
+          "torch.bfloat16",
+          [
+            1,
+            2,
+            3583,
+            256
+          ],
+          "b168f205f9dd608c6e7be43bfe7f7cf2e8d76c3a67f3556661f7a46676231c90"
+        ],
+        "39.values": [
+          "torch.bfloat16",
+          [
+            1,
+            2,
+            3583,
+            256
+          ],
+          "527d825f50fb1b0fbe9f78f045d3663c3b6c37189707a52e72b99b3af79e7519"
+        ],
+        "39.compressed_states.indexer": [
+          "torch.bfloat16",
+          [
+            1,
+            896,
+            128
+          ],
+          "cab3b276209061aa8fd9cb58478cdf83ebe12e618f1c2ca2328b1231b1a7bfff"
+        ],
+        "39.compression_tails.indexer": [
+          "torch.bfloat16",
+          [
+            1,
+            4,
+            256
+          ],
+          "a614d0dbc4a5b892f4538b85fe76a1d38eb795528f236df946a379d727885dda"
+        ]
+      },
+      "prefill_qsa": [
+        "5d6a3e8babaa00b0b396359e076210df1525581f8a6363f364c43fb40085213d",
+        "1231459efa694f6aac3dc89f289b5bc513f2d1185225d56bd683003169045dc4",
+        "e822b70cc9f3b32b6c8af457a9c9a83d01ff7ad66ce70aa850b1a376dda8f53b",
+        "91412de5815ddbb337335a777aac22fe4eef225530837e81b0046ac54f7af40e",
+        "2a148502823d3817625cdc97fe5ff0b028321aa2dc7d5978daae0b80bd0f0dd9",
+        "834101a6329856fed7703bd2553bc061772efabbacbc7115356f97400dc6759f",
+        "93dc9bff65e9b2b35f2793323e16214fa65131ff9821f1499f4bb69385cb2ff3",
+        "0ff242c8442729fe6168857cc9382dad020875a23cba269a53118610009cd132",
+        "7d7743b0ddb1d13b59e6f1aed71dcd4ffa90f5cba164697b58f01ccbb337613d",
+        "352c5fc8efa2949ff3e7e90786978183dcea36d0fb71774354a1c4cb6ba29d06"
+      ],
+      "decode_logits": {
+        "rows": 511,
+        "sha256": "06e7c6e71553adda17cd7b1f22bff5cd18876bb525f1278d51b56198ca0af08c"
+      },
+      "decode_qsa": {
+        "calls": 5110,
+        "sha256": "ebd4bdfd7ad0d0c212a10b6fb31508b4d32f4003c768612b2f5037ebdc3b42d2"
+      },
+      "output_ids": [
+        62,
+        198,
+        256,
+        672,
+        82,
+        29,
+        361,
+        82,
+        29,
+        198,
+        2,
+        220,
+        16,
+        13,
+        220,
+        98124,
+        198,
+        550,
+        220,
+        16,
+        13,
+        16,
+        220,
+        98124,
+        12305,
+        198,
+        550,
+        220,
+        16,
+        13,
+        17,
+        220,
+        98124,
+        49765,
+        198,
+        550,
+        220,
+        16,
+        13,
+        18,
+        220,
+        98124,
+        3181,
+        4584,
+        6819,
+        198,
+        2,
+        220,
+        17,
+        13,
+        220,
+        96932,
+        198,
+        550,
+        220,
+        17,
+        13,
+        16,
+        220,
+        103852,
+        96198,
+        198,
+        550,
+        220,
+        17,
+        13,
+        17,
+        220,
+        99135,
+        96176,
+        198,
+        13962,
+        220,
+        17,
+        13,
+        17,
+        13,
+        16,
+        220,
+        110719,
+        99135,
+        96176,
+        198,
+        13962,
+        220,
+        17,
+        13,
+        17,
+        13,
+        17,
+        220,
+        98253,
+        99135,
+        96176,
+        198,
+        550,
+        220,
+        17,
+        13,
+        18,
+        220,
+        108997,
+        110014,
+        198,
+        13962,
+        220,
+        17,
+        13,
+        18,
+        13,
+        16,
+        220,
+        98514,
+        96698,
+        96198,
+        14,
+        107133,
+        96198,
+        198,
+        13962,
+        220,
+        17,
+        13,
+        18,
+        13,
+        17,
+        220,
+        97108,
+        145541,
+        14,
+        98013,
+        96198,
+        198,
+        13962,
+        220,
+        17,
+        13,
+        18,
+        13,
+        18,
+        220,
+        97058,
+        95952,
+        96198,
+        198,
+        13962,
+        220,
+        17,
+        13,
+        18,
+        13,
+        19,
+        220,
+        100247,
+        96198,
+        14,
+        96294,
+        96198,
+        198,
+        13962,
+        220,
+        17,
+        13,
+        18,
+        13,
+        20,
+        220,
+        141658,
+        96198,
+        198,
+        13962,
+        220,
+        17,
+        13,
+        18,
+        13,
+        21,
+        220,
+        130620,
+        198,
+        13962,
+        220,
+        17,
+        13,
+        18,
+        13,
+        22,
+        220,
+        96919,
+        96662,
+        96198,
+        198,
+        13962,
+        220,
+        17,
+        13,
+        18,
+        13,
+        23,
+        220,
+        101637,
+        198,
+        13962,
+        220,
+        17,
+        13,
+        18,
+        13,
+        24,
+        220,
+        124651,
+        96198,
+        198,
+        13962,
+        220,
+        17,
+        13,
+        18,
+        13,
+        16,
+        15,
+        220,
+        18,
+        35,
+        96198,
+        198,
+        13962,
+        220,
+        17,
+        13,
+        18,
+        13,
+        16,
+        16,
+        220,
+        96903,
+        96198,
+        198,
+        2,
+        220,
+        18,
+        13,
+        220,
+        97910,
+        198,
+        2,
+        220,
+        16,
+        13,
+        220,
+        98124,
+        198,
+        550,
+        220,
+        16,
+        13,
+        16,
+        220,
+        98124,
+        12305,
+        198,
+        12305,
+        18,
+        13,
+        21,
+        13,
+        23,
+        198,
+        550,
+        220,
+        16,
+        13,
+        17,
+        220,
+        98124,
+        49765,
+        198,
+        550,
+        220,
+        16,
+        13,
+        18,
+        220,
+        98124,
+        3181,
+        4584,
+        6819,
+        198,
+        2,
+        220,
+        17,
+        13,
+        220,
+        96932,
+        198,
+        550,
+        220,
+        17,
+        13,
+        16,
+        220,
+        103852,
+        96198,
+        198,
+        71093,
+        12305,
+        198,
+        1445,
+        4362,
+        4584,
+        6819,
+        1120,
+        2519,
+        430,
+        11837,
+        198,
+        1445,
+        4362,
+        4584,
+        6819,
+        5161,
+        6819,
+        1120,
+        4564,
+        198,
+        1445,
+        4362,
+        4584,
+        6819,
+        807,
+        4263,
+        1120,
+        44490,
+        271,
+        66,
+        283,
+        318,
+        198,
+        262,
+        4564,
+        363,
+        198,
+        262,
+        641,
+        698,
+        3109,
+        6958,
+        7584,
+        4263,
+        76130,
+        2072,
+        198,
+        262,
+        641,
+        698,
+        4040,
+        6958,
+        437,
+        100599,
+        32,
+        487,
+        44490,
+        10341,
+        2072,
+        198,
+        262,
+        641,
+        698,
+        4040,
+        6958,
+        437,
+        100599,
+        33,
+        487,
+        44490,
+        10341,
+        2072,
+        198,
+        262,
+        641,
+        723,
+        18713,
+        31286,
+        12146,
+        31286,
+        28,
+        10205,
+        22252,
+        42015,
+        12146,
+        420,
+        3318,
+        12,
+        97036,
+        110393,
+        487,
+        30693,
+        420,
+        103724,
+        96800,
+        103934,
+        2673,
+        198,
+        262,
+        641,
+        7092,
+        437,
+        2185,
+        7408,
+        2480,
+        871,
+        198,
+        8,
+        198,
+        71093,
+        198,
+        550,
+        220,
+        17,
+        13,
+        17,
+        220,
+        99135,
+        96176,
+        198,
+        13962,
+        220,
+        17,
+        13,
+        17,
+        13,
+        16,
+        220,
+        110719,
+        99135,
+        96176,
+        198,
+        71093,
+        12305,
+        198,
+        1445,
+        4362,
+        4584,
+        6819,
+        1120,
+        2519,
+        430,
+        11837,
+        198,
+        1445,
+        4362,
+        4584,
+        6819,
+        5161,
+        6819,
+        1120,
+        4564,
+        198,
+        1445,
+        4362,
+        4584,
+        6819,
+        807,
+        4263,
+        1120,
+        44490,
+        271,
+        66,
+        283,
+        318,
+        198,
+        262,
+        4564,
+        363,
+        198,
+        262,
+        641,
+        698,
+        3109,
+        6958,
+        7584,
+        4263,
+        76130,
+        2072,
+        198,
+        262,
+        641,
+        698,
+        4040,
+        6958,
+        437,
+        100599,
+        32,
+        487,
+        44490,
+        10341,
+        2072,
+        198,
+        262,
+        641,
+        698,
+        4040,
+        6958,
+        437,
+        100599,
+        33,
+        487,
+        44490,
+        10341,
+        2072,
+        198,
+        262
+      ]
+    },
+    "b": {
+      "first_logits": "bb7371ff6f6d86102580af8066dc46b4ef8529a6e05f9b191b329462eb7473d4",
+      "cache": {
+        "0.conv_states.0": [
+          "torch.bfloat16",
+          [
+            1,
+            8192,
+            4
+          ],
+          "2f2d3293cf59cdda70f6cb1cebb5300082baa4771bf5ad8102c090dcbbdf29c3"
+        ],
+        "0.recurrent_states.0": [
+          "torch.float32",
+          [
+            1,
+            32,
+            128,
+            128
+          ],
+          "7574bd2a8c50b55382cce604578804c9530ec6a14e998221c0c89ee1b09d1332"
+        ],
+        "0.cumulative_length_linear": [
+          "torch.int64",
+          [],
+          "9d981585f5e333204f847a750abd4a1f6f3d368cad1d8da5e16fb301f1fa7414"
+        ],
+        "1.conv_states.0": [
+          "torch.bfloat16",
+          [
+            1,
+            8192,
+            4
+          ],
+          "65d1dcbc77186a0c8594882fc3544b9aecd0af0d073d6dd9321c650ac9218de9"
+        ],
+        "1.conv_states.1": [
+          "torch.bfloat16",
+          [
+            1,
+            8192,
+            9
+          ],
+          "0d546b6739ecb7387fa5faba9f2037c2606cf743029c3c98fe3160eaf4fef422"
+        ],
+        "1.conv_states.2": [
+          "torch.int64",
+          [
+            1,
+            2
+          ],
+          "1c7c853cd18c4bcdd334c260b6649951a2ea7600c1cc7a275fa1b92d95b99ab7"
+        ],
+        "1.recurrent_states.0": [
+          "torch.float32",
+          [
+            1,
+            32,
+            128,
+            128
+          ],
+          "775401eb849288628cb30eaddd6409aee64a8ba95bafd16fdabc658ffecfd94e"
+        ],
+        "1.cumulative_length_linear": [
+          "torch.int64",
+          [],
+          "9d981585f5e333204f847a750abd4a1f6f3d368cad1d8da5e16fb301f1fa7414"
+        ],
+        "2.conv_states.0": [
+          "torch.bfloat16",
+          [
+            1,
+            8192,
+            4
+          ],
+          "06252c54d954ca4e7617521a4ac29cb8781497b2ea3291f3e5c907326e7a281f"
+        ],
+        "2.recurrent_states.0": [
+          "torch.float32",
+          [
+            1,
+            32,
+            128,
+            128
+          ],
+          "147d4fa3741d064ff4a0c5b03bf08679c831f2f633334ab80cfeb7667e9cc076"
+        ],
+        "2.cumulative_length_linear": [
+          "torch.int64",
+          [],
+          "9d981585f5e333204f847a750abd4a1f6f3d368cad1d8da5e16fb301f1fa7414"
+        ],
+        "3.keys": [
+          "torch.bfloat16",
+          [
+            1,
+            2,
+            3583,
+            256
+          ],
+          "83ab42907abee1fc68c2565c065029ab7ce23c49da014c9da1f3abb59a50ef6f"
+        ],
+        "3.values": [
+          "torch.bfloat16",
+          [
+            1,
+            2,
+            3583,
+            256
+          ],
+          "784ec1eff0204db0bfc5b18bc056b5173ba59a981e6513a7717a7463ce6a80b3"
+        ],
+        "3.compressed_states.indexer": [
+          "torch.bfloat16",
+          [
+            1,
+            896,
+            128
+          ],
+          "dfb768fbecda333a41a7e4fd9a94d44900dcb069ecaaefb2d6116a6750608600"
+        ],
+        "3.compression_tails.indexer": [
+          "torch.bfloat16",
+          [
+            1,
+            4,
+            256
+          ],
+          "f9c4b2de43875753ef033bc230ecf40bbf09031d81cc60aab9f1e9c82c62f204"
+        ],
+        "4.conv_states.0": [
+          "torch.bfloat16",
+          [
+            1,
+            8192,
+            4
+          ],
+          "8ced88657fd869c128d7bdba170e93b704b1376724244d3aaa59d47122bf28fd"
+        ],
+        "4.recurrent_states.0": [
+          "torch.float32",
+          [
+            1,
+            32,
+            128,
+            128
+          ],
+          "017cd05e89aa31a221b41bd8556d7d7702859a9ed57cfb93430940339522fdc8"
+        ],
+        "4.cumulative_length_linear": [
+          "torch.int64",
+          [],
+          "9d981585f5e333204f847a750abd4a1f6f3d368cad1d8da5e16fb301f1fa7414"
+        ],
+        "5.conv_states.0": [
+          "torch.bfloat16",
+          [
+            1,
+            8192,
+            4
+          ],
+          "14fffe96c6cdf3021fb13efb50f92d5392fc747968988f1964692ec5105c9f12"
+        ],
+        "5.recurrent_states.0": [
+          "torch.float32",
+          [
+            1,
+            32,
+            128,
+            128
+          ],
+          "3cec448337c3f5a73d6122c771a55ec67de5dfc8d54290feb2afc9ba675d0288"
+        ],
+        "5.cumulative_length_linear": [
+          "torch.int64",
+          [],
+          "9d981585f5e333204f847a750abd4a1f6f3d368cad1d8da5e16fb301f1fa7414"
+        ],
+        "6.conv_states.0": [
+          "torch.bfloat16",
+          [
+            1,
+            8192,
+            4
+          ],
+          "50d97cad87404bf9bc50a4c9701e068ff408dff92be3f31f67d7b048d0dd1c57"
+        ],
+        "6.recurrent_states.0": [
+          "torch.float32",
+          [
+            1,
+            32,
+            128,
+            128
+          ],
+          "f1e157bac532dbce845d0fce9b6bb552cddb0219096d50e472db74f9617ea706"
+        ],
+        "6.cumulative_length_linear": [
+          "torch.int64",
+          [],
+          "9d981585f5e333204f847a750abd4a1f6f3d368cad1d8da5e16fb301f1fa7414"
+        ],
+        "7.keys": [
+          "torch.bfloat16",
+          [
+            1,
+            2,
+            3583,
+            256
+          ],
+          "3719357a4d028bb392f444219da056534bbaf1a7e4f59a9dac40de9249c46a3c"
+        ],
+        "7.values": [
+          "torch.bfloat16",
+          [
+            1,
+            2,
+            3583,
+            256
+          ],
+          "f084c702a9bb18ce38fd1fa19c02ee1943b7aeb39d862981143406295c47bab8"
+        ],
+        "7.compressed_states.indexer": [
+          "torch.bfloat16",
+          [
+            1,
+            896,
+            128
+          ],
+          "bf5e2ebf8be43feeceff259f630d90c7959d382d872a91e28e72af412fb07b45"
+        ],
+        "7.compression_tails.indexer": [
+          "torch.bfloat16",
+          [
+            1,
+            4,
+            256
+          ],
+          "dbd1355d5f1be6a7e7e657de3fdebabf843e379abc13a7016a0589cc27e2be91"
+        ],
+        "8.conv_states.0": [
+          "torch.bfloat16",
+          [
+            1,
+            8192,
+            4
+          ],
+          "1111b8166243d1f850f6a6bb5aa4f564fe34135f3cb24c30abf24e2e7ec20fec"
+        ],
+        "8.recurrent_states.0": [
+          "torch.float32",
+          [
+            1,
+            32,
+            128,
+            128
+          ],
+          "d371a1d1a6d7bc368a54ae70e33e29f168453086e728a287f7966521e2a99af9"
+        ],
+        "8.cumulative_length_linear": [
+          "torch.int64",
+          [],
+          "9d981585f5e333204f847a750abd4a1f6f3d368cad1d8da5e16fb301f1fa7414"
+        ],
+        "9.conv_states.0": [
+          "torch.bfloat16",
+          [
+            1,
+            8192,
+            4
+          ],
+          "523a27720db9779e66ebfb61c26f582cec7d05e41901949e888c496cbbae9ca8"
+        ],
+        "9.recurrent_states.0": [
+          "torch.float32",
+          [
+            1,
+            32,
+            128,
+            128
+          ],
+          "0db435ef71941c118c585fc9d92f137367319519831347faab52211d151f56e4"
+        ],
+        "9.cumulative_length_linear": [
+          "torch.int64",
+          [],
+          "9d981585f5e333204f847a750abd4a1f6f3d368cad1d8da5e16fb301f1fa7414"
+        ],
+        "10.conv_states.0": [
+          "torch.bfloat16",
+          [
+            1,
+            8192,
+            4
+          ],
+          "8673933386e185c7639f3132e8f3192642faf5c22c6f7158b415f8b3c7295e86"
+        ],
+        "10.recurrent_states.0": [
+          "torch.float32",
+          [
+            1,
+            32,
+            128,
+            128
+          ],
+          "bd18e7dcbb40c971442b0837356bfea2f8a46863c4df39bfc9d932cf6371a101"
+        ],
+        "10.cumulative_length_linear": [
+          "torch.int64",
+          [],
+          "9d981585f5e333204f847a750abd4a1f6f3d368cad1d8da5e16fb301f1fa7414"
+        ],
+        "11.keys": [
+          "torch.bfloat16",
+          [
+            1,
+            2,
+            3583,
+            256
+          ],
+          "526c1951abda56f1df2956f00b5f2ceb5c00a531eb0d397de41157f6f2c3b6ac"
+        ],
+        "11.values": [
+          "torch.bfloat16",
+          [
+            1,
+            2,
+            3583,
+            256
+          ],
+          "874e2949495a572321ad6dbd6a34143f9b9143db606f2a5fc3b8284768c3231f"
+        ],
+        "11.compressed_states.indexer": [
+          "torch.bfloat16",
+          [
+            1,
+            896,
+            128
+          ],
+          "c8669ab11d9ade91bfdb56d9ce3459d137a63a901e0aa27195dfe78448b5a319"
+        ],
+        "11.compression_tails.indexer": [
+          "torch.bfloat16",
+          [
+            1,
+            4,
+            256
+          ],
+          "7505b0ac78d6592657a9a94dac3c2816dce8f501b1858ffca6db28c9c75dd258"
+        ],
+        "12.conv_states.0": [
+          "torch.bfloat16",
+          [
+            1,
+            8192,
+            4
+          ],
+          "bcd59d01bbcdfe9b933718976d2f915c70e691ce08bd86c7b2af79ef56f686fb"
+        ],
+        "12.recurrent_states.0": [
+          "torch.float32",
+          [
+            1,
+            32,
+            128,
+            128
+          ],
+          "cd0b1aa8453f71e33c80bdedce5a8dec9d761ea8d46f514917224f72471e053c"
+        ],
+        "12.cumulative_length_linear": [
+          "torch.int64",
+          [],
+          "9d981585f5e333204f847a750abd4a1f6f3d368cad1d8da5e16fb301f1fa7414"
+        ],
+        "13.conv_states.0": [
+          "torch.bfloat16",
+          [
+            1,
+            8192,
+            4
+          ],
+          "ef5e3ecacd711aef8c12292eea24b916d2a3382bdc54b6ab58aebe81f411de06"
+        ],
+        "13.recurrent_states.0": [
+          "torch.float32",
+          [
+            1,
+            32,
+            128,
+            128
+          ],
+          "993370a44c50f6da1168b64c18a5d5ab715b3b56d81e480e4699690580e72806"
+        ],
+        "13.cumulative_length_linear": [
+          "torch.int64",
+          [],
+          "9d981585f5e333204f847a750abd4a1f6f3d368cad1d8da5e16fb301f1fa7414"
+        ],
+        "14.conv_states.0": [
+          "torch.bfloat16",
+          [
+            1,
+            8192,
+            4
+          ],
+          "16789e91dbae3601999b52fc9bad199e150de4592521741703fd592d9bcfe638"
+        ],
+        "14.recurrent_states.0": [
+          "torch.float32",
+          [
+            1,
+            32,
+            128,
+            128
+          ],
+          "6638015e6db1c66445a13e05cf1f1aefc776c4b996605d60109b29e2a4ec1185"
+        ],
+        "14.cumulative_length_linear": [
+          "torch.int64",
+          [],
+          "9d981585f5e333204f847a750abd4a1f6f3d368cad1d8da5e16fb301f1fa7414"
+        ],
+        "15.keys": [
+          "torch.bfloat16",
+          [
+            1,
+            2,
+            3583,
+            256
+          ],
+          "bdaacd1f9055a96fc872a2a72146e28067fcaa9731924834f379b6cff13c6e54"
+        ],
+        "15.values": [
+          "torch.bfloat16",
+          [
+            1,
+            2,
+            3583,
+            256
+          ],
+          "f40d4dc1e5eb89cdd14f8e1ad46331de4e6d82ca036ae38e4411d4e3939bf059"
+        ],
+        "15.compressed_states.indexer": [
+          "torch.bfloat16",
+          [
+            1,
+            896,
+            128
+          ],
+          "3278e48c3086d6db2bf17875194c015f8d05dc2ca35976efbe309501058e6b69"
+        ],
+        "15.compression_tails.indexer": [
+          "torch.bfloat16",
+          [
+            1,
+            4,
+            256
+          ],
+          "087235194915b307afa7137cf2638fec7b8f5f3f2a8c2c43920b7d8ac107469b"
+        ],
+        "16.conv_states.0": [
+          "torch.bfloat16",
+          [
+            1,
+            8192,
+            4
+          ],
+          "62f672c63cf2615fb6c61504458dc7ec9e75d7407b375209300031c12ad82771"
+        ],
+        "16.recurrent_states.0": [
+          "torch.float32",
+          [
+            1,
+            32,
+            128,
+            128
+          ],
+          "e11b74218c69661a21c6a98eff54b22dc77f600ce2f8dfd7aac0b1a73374662e"
+        ],
+        "16.cumulative_length_linear": [
+          "torch.int64",
+          [],
+          "9d981585f5e333204f847a750abd4a1f6f3d368cad1d8da5e16fb301f1fa7414"
+        ],
+        "17.conv_states.0": [
+          "torch.bfloat16",
+          [
+            1,
+            8192,
+            4
+          ],
+          "f7fa36dfa7f60a64d9d6113f2e22bdee139e042fc7832ea1cf4972bec6ae0806"
+        ],
+        "17.recurrent_states.0": [
+          "torch.float32",
+          [
+            1,
+            32,
+            128,
+            128
+          ],
+          "fa36cd678c8f0c03fab7948286472d8c7ddc9911e32891bd2c4ff3ea88422c13"
+        ],
+        "17.cumulative_length_linear": [
+          "torch.int64",
+          [],
+          "9d981585f5e333204f847a750abd4a1f6f3d368cad1d8da5e16fb301f1fa7414"
+        ],
+        "18.conv_states.0": [
+          "torch.bfloat16",
+          [
+            1,
+            8192,
+            4
+          ],
+          "9ebe6ee8df420f84f68a1fb3cde9aeeb9c26d0112fa23079d99eb504104a4e8c"
+        ],
+        "18.recurrent_states.0": [
+          "torch.float32",
+          [
+            1,
+            32,
+            128,
+            128
+          ],
+          "0fd617a768b995ac50e49bc48ced254fe18666def08de025cef5f0959137624f"
+        ],
+        "18.cumulative_length_linear": [
+          "torch.int64",
+          [],
+          "9d981585f5e333204f847a750abd4a1f6f3d368cad1d8da5e16fb301f1fa7414"
+        ],
+        "19.keys": [
+          "torch.bfloat16",
+          [
+            1,
+            2,
+            3583,
+            256
+          ],
+          "8ff9dc5318d6feb776a4f484197a09deae45cdd5cf96b441019783cf77345829"
+        ],
+        "19.values": [
+          "torch.bfloat16",
+          [
+            1,
+            2,
+            3583,
+            256
+          ],
+          "55078e77a7ddfc2951e63f88d5f9f067d9d9785a50bc552ff7862a395d51b913"
+        ],
+        "19.compressed_states.indexer": [
+          "torch.bfloat16",
+          [
+            1,
+            896,
+            128
+          ],
+          "af83c23729e7adc559e530a63bfcaa0b667d9e8646ef516ab3e190890648f47e"
+        ],
+        "19.compression_tails.indexer": [
+          "torch.bfloat16",
+          [
+            1,
+            4,
+            256
+          ],
+          "e1f75a1866dbad7a9db419d16c64657041e3f8f7d65dd71c8235b390a3e182e0"
+        ],
+        "20.conv_states.0": [
+          "torch.bfloat16",
+          [
+            1,
+            8192,
+            4
+          ],
+          "4f19656a91c9b063ac26f074c05491874a91ea27e9d7ef6ccb1359d999756b12"
+        ],
+        "20.recurrent_states.0": [
+          "torch.float32",
+          [
+            1,
+            32,
+            128,
+            128
+          ],
+          "3e197d106ba9179f31a5945037d6b97939645493e711232b6898345182680f79"
+        ],
+        "20.cumulative_length_linear": [
+          "torch.int64",
+          [],
+          "9d981585f5e333204f847a750abd4a1f6f3d368cad1d8da5e16fb301f1fa7414"
+        ],
+        "21.conv_states.0": [
+          "torch.bfloat16",
+          [
+            1,
+            8192,
+            4
+          ],
+          "f4af2ef865eea41ffd3d8c07f52d268047a07402ce9912389c5906b3cb535f28"
+        ],
+        "21.recurrent_states.0": [
+          "torch.float32",
+          [
+            1,
+            32,
+            128,
+            128
+          ],
+          "c061814b94ca99764791e1a0821c76477502599aa9d87d236cc41be9ef781eaf"
+        ],
+        "21.cumulative_length_linear": [
+          "torch.int64",
+          [],
+          "9d981585f5e333204f847a750abd4a1f6f3d368cad1d8da5e16fb301f1fa7414"
+        ],
+        "22.conv_states.0": [
+          "torch.bfloat16",
+          [
+            1,
+            8192,
+            4
+          ],
+          "49476e6bc25f165a153a9aae16431efee3a29a7b36e7ee531d6c783c1e89d4b9"
+        ],
+        "22.recurrent_states.0": [
+          "torch.float32",
+          [
+            1,
+            32,
+            128,
+            128
+          ],
+          "791fde02358f56d5c1a0ef1b2c026274d872f3946add3a141b4e41570843d8ff"
+        ],
+        "22.cumulative_length_linear": [
+          "torch.int64",
+          [],
+          "9d981585f5e333204f847a750abd4a1f6f3d368cad1d8da5e16fb301f1fa7414"
+        ],
+        "23.keys": [
+          "torch.bfloat16",
+          [
+            1,
+            2,
+            3583,
+            256
+          ],
+          "f565acd4bc2f8c537128269eed06d00db7d337ee304c732bce7c5f257b7efb7d"
+        ],
+        "23.values": [
+          "torch.bfloat16",
+          [
+            1,
+            2,
+            3583,
+            256
+          ],
+          "5349e9ea0581798ea2e269f3e8517151ec8d62118bc3a84656793849a83b0e8a"
+        ],
+        "23.compressed_states.indexer": [
+          "torch.bfloat16",
+          [
+            1,
+            896,
+            128
+          ],
+          "7ecf6401e5d03416cb23c46e475c8cc995ef392a049f36b32cac4079c7b23359"
+        ],
+        "23.compression_tails.indexer": [
+          "torch.bfloat16",
+          [
+            1,
+            4,
+            256
+          ],
+          "d0587f3225c96d5a111cd576319bad4e1f79f97b5ede7c3a0c21509835e53bfb"
+        ],
+        "24.conv_states.0": [
+          "torch.bfloat16",
+          [
+            1,
+            8192,
+            4
+          ],
+          "8edefba9f64f2b9b9a418f87bc0ee5bb3798aa3d92b1fe77d975065982e9225e"
+        ],
+        "24.recurrent_states.0": [
+          "torch.float32",
+          [
+            1,
+            32,
+            128,
+            128
+          ],
+          "880f6c6976c53eed00affddb0848086302bd37ef0890268369809a533524d7aa"
+        ],
+        "24.cumulative_length_linear": [
+          "torch.int64",
+          [],
+          "9d981585f5e333204f847a750abd4a1f6f3d368cad1d8da5e16fb301f1fa7414"
+        ],
+        "25.conv_states.0": [
+          "torch.bfloat16",
+          [
+            1,
+            8192,
+            4
+          ],
+          "20a29792cb3a6855d6cb3fab53547b0d29162c0c00901dd87e507c92b26f24c1"
+        ],
+        "25.recurrent_states.0": [
+          "torch.float32",
+          [
+            1,
+            32,
+            128,
+            128
+          ],
+          "c5b013a2614067fdda1c5eea37ee4f906144e68e4e36cc8b02b3f43d6ee0c27d"
+        ],
+        "25.cumulative_length_linear": [
+          "torch.int64",
+          [],
+          "9d981585f5e333204f847a750abd4a1f6f3d368cad1d8da5e16fb301f1fa7414"
+        ],
+        "26.conv_states.0": [
+          "torch.bfloat16",
+          [
+            1,
+            8192,
+            4
+          ],
+          "4c560715e775bafd0883e1a4e37c41b99affbe2e40986a86ba2c14081f32084a"
+        ],
+        "26.recurrent_states.0": [
+          "torch.float32",
+          [
+            1,
+            32,
+            128,
+            128
+          ],
+          "d9c7378c67b273e2334a730bf59e8402e915af3b7ed28680f507b02aee6d2fb2"
+        ],
+        "26.cumulative_length_linear": [
+          "torch.int64",
+          [],
+          "9d981585f5e333204f847a750abd4a1f6f3d368cad1d8da5e16fb301f1fa7414"
+        ],
+        "27.keys": [
+          "torch.bfloat16",
+          [
+            1,
+            2,
+            3583,
+            256
+          ],
+          "202559aa19831450c2cff1a02114692c5623903b9bcb55b3279c47e0cf378977"
+        ],
+        "27.values": [
+          "torch.bfloat16",
+          [
+            1,
+            2,
+            3583,
+            256
+          ],
+          "5f083c076a67fcf3bb74bde104de5d0f0df88fdfc80f60fdc09d4eab6465fb12"
+        ],
+        "27.compressed_states.indexer": [
+          "torch.bfloat16",
+          [
+            1,
+            896,
+            128
+          ],
+          "ad82fbb975cd648493e98022b9718db40524c9efc3ef8562c17d85cff64a3c90"
+        ],
+        "27.compression_tails.indexer": [
+          "torch.bfloat16",
+          [
+            1,
+            4,
+            256
+          ],
+          "7018e169a475fcde6f9408d51ddbd4a443fe27c8866578981d876ef65569c12c"
+        ],
+        "28.conv_states.0": [
+          "torch.bfloat16",
+          [
+            1,
+            8192,
+            4
+          ],
+          "38e68da8f2f46bd41b746f168e7f5630e139edd62e4ee602c7a07ffc36396d78"
+        ],
+        "28.recurrent_states.0": [
+          "torch.float32",
+          [
+            1,
+            32,
+            128,
+            128
+          ],
+          "24aff8f8803745bd5f60441ee5c10c7603c5a140af7137f1e7685bebfac21136"
+        ],
+        "28.cumulative_length_linear": [
+          "torch.int64",
+          [],
+          "9d981585f5e333204f847a750abd4a1f6f3d368cad1d8da5e16fb301f1fa7414"
+        ],
+        "29.conv_states.0": [
+          "torch.bfloat16",
+          [
+            1,
+            8192,
+            4
+          ],
+          "ea54d974ff073bd8c3b22b61a6850c90f900ea0768888082a02cc94ad03a3abe"
+        ],
+        "29.recurrent_states.0": [
+          "torch.float32",
+          [
+            1,
+            32,
+            128,
+            128
+          ],
+          "fa6d54ae14ad3d75894354c14d501d099035b6d8d713ff395256cdafbfab4377"
+        ],
+        "29.cumulative_length_linear": [
+          "torch.int64",
+          [],
+          "9d981585f5e333204f847a750abd4a1f6f3d368cad1d8da5e16fb301f1fa7414"
+        ],
+        "30.conv_states.0": [
+          "torch.bfloat16",
+          [
+            1,
+            8192,
+            4
+          ],
+          "558e81e9c8bb110f60e2b1114398ac5b57ab3ab8f8da1db2029989a67716121d"
+        ],
+        "30.recurrent_states.0": [
+          "torch.float32",
+          [
+            1,
+            32,
+            128,
+            128
+          ],
+          "1dd2202de583168f8b1e458006023906c79b3fe6e290e7f171d9d43d7d1e6687"
+        ],
+        "30.cumulative_length_linear": [
+          "torch.int64",
+          [],
+          "9d981585f5e333204f847a750abd4a1f6f3d368cad1d8da5e16fb301f1fa7414"
+        ],
+        "31.keys": [
+          "torch.bfloat16",
+          [
+            1,
+            2,
+            3583,
+            256
+          ],
+          "3d061e4e1446f0032da0fd1c23114daac44af227e233ddb17091c23f67c189f3"
+        ],
+        "31.values": [
+          "torch.bfloat16",
+          [
+            1,
+            2,
+            3583,
+            256
+          ],
+          "82d2b13cc600ad5a84f2515f3473e2efbcc498d5e9f664e9cbf61c738d37280e"
+        ],
+        "31.compressed_states.indexer": [
+          "torch.bfloat16",
+          [
+            1,
+            896,
+            128
+          ],
+          "07307c7939dfee87e30fa488fce2d4fded0fc937b3ba3535c9be7d5c531fa76b"
+        ],
+        "31.compression_tails.indexer": [
+          "torch.bfloat16",
+          [
+            1,
+            4,
+            256
+          ],
+          "6a9a865cabec0701169dbb496c6f8e839fb4d384862bdde9883bdcb8a8f0bd45"
+        ],
+        "32.conv_states.0": [
+          "torch.bfloat16",
+          [
+            1,
+            8192,
+            4
+          ],
+          "98723eea98d09cc03ccbc43ea4e453c97b4479be7609e83345c5262ecc2e3c5c"
+        ],
+        "32.recurrent_states.0": [
+          "torch.float32",
+          [
+            1,
+            32,
+            128,
+            128
+          ],
+          "59881ce25b9cddc0195ee44f3e7422fc5d1d05e36a7c27703097f488b4948423"
+        ],
+        "32.cumulative_length_linear": [
+          "torch.int64",
+          [],
+          "9d981585f5e333204f847a750abd4a1f6f3d368cad1d8da5e16fb301f1fa7414"
+        ],
+        "33.conv_states.0": [
+          "torch.bfloat16",
+          [
+            1,
+            8192,
+            4
+          ],
+          "e4eb51d33d90cd7dfbf78cbd0a644fbca2fe12089fffbba35ce68a5d0f5a1c62"
+        ],
+        "33.recurrent_states.0": [
+          "torch.float32",
+          [
+            1,
+            32,
+            128,
+            128
+          ],
+          "d183d8c15874c3a5790216cc30c822746bcbf527c678c6f47439ad45c9337f68"
+        ],
+        "33.cumulative_length_linear": [
+          "torch.int64",
+          [],
+          "9d981585f5e333204f847a750abd4a1f6f3d368cad1d8da5e16fb301f1fa7414"
+        ],
+        "34.conv_states.0": [
+          "torch.bfloat16",
+          [
+            1,
+            8192,
+            4
+          ],
+          "e245e91dc4ed3a93ee732a557664dece0036bcc932a1127a335d27d80060bde3"
+        ],
+        "34.recurrent_states.0": [
+          "torch.float32",
+          [
+            1,
+            32,
+            128,
+            128
+          ],
+          "1a6b60c0fbcf10793d7f1e5392b1bd1ff9eb1e086bf73460723332f3463d201a"
+        ],
+        "34.cumulative_length_linear": [
+          "torch.int64",
+          [],
+          "9d981585f5e333204f847a750abd4a1f6f3d368cad1d8da5e16fb301f1fa7414"
+        ],
+        "35.keys": [
+          "torch.bfloat16",
+          [
+            1,
+            2,
+            3583,
+            256
+          ],
+          "b19cfeb5c1aab19175fbcaa9e11dddd9720d01d95dd67789961152cb04972252"
+        ],
+        "35.values": [
+          "torch.bfloat16",
+          [
+            1,
+            2,
+            3583,
+            256
+          ],
+          "f45055620007be904b222e2757c0930390009368f662733c4649c1ed96308cf1"
+        ],
+        "35.compressed_states.indexer": [
+          "torch.bfloat16",
+          [
+            1,
+            896,
+            128
+          ],
+          "3895203532267f120bcbb3a3598dc71262ef1a955cc5148264168edc7b2324db"
+        ],
+        "35.compression_tails.indexer": [
+          "torch.bfloat16",
+          [
+            1,
+            4,
+            256
+          ],
+          "64a973fc5b30b0124dde8e4ba87dd4785740cf930e475c1cab645f644cdc9e3c"
+        ],
+        "36.conv_states.0": [
+          "torch.bfloat16",
+          [
+            1,
+            8192,
+            4
+          ],
+          "e87d13447e20b0daaa98b234c58ea227079b86234807480792ae76c154fb457b"
+        ],
+        "36.recurrent_states.0": [
+          "torch.float32",
+          [
+            1,
+            32,
+            128,
+            128
+          ],
+          "2ea8ac13335ff1a0bb88ea70e18db9c9bf48483a8198db1e5ac98321cdf850bc"
+        ],
+        "36.cumulative_length_linear": [
+          "torch.int64",
+          [],
+          "9d981585f5e333204f847a750abd4a1f6f3d368cad1d8da5e16fb301f1fa7414"
+        ],
+        "37.conv_states.0": [
+          "torch.bfloat16",
+          [
+            1,
+            8192,
+            4
+          ],
+          "592588f1f01f4468db1345e274b4d066dce61ef2e1ed37aee2a47951707e3785"
+        ],
+        "37.recurrent_states.0": [
+          "torch.float32",
+          [
+            1,
+            32,
+            128,
+            128
+          ],
+          "a528bb732d22bc0b1024874ff73ddaf8f2d43829de0cab4744bc869097eb3889"
+        ],
+        "37.cumulative_length_linear": [
+          "torch.int64",
+          [],
+          "9d981585f5e333204f847a750abd4a1f6f3d368cad1d8da5e16fb301f1fa7414"
+        ],
+        "38.conv_states.0": [
+          "torch.bfloat16",
+          [
+            1,
+            8192,
+            4
+          ],
+          "6b95894e300f5da7ff614e7109c9cb7335ef4adc1d640df61226c67c8c6d9f05"
+        ],
+        "38.recurrent_states.0": [
+          "torch.float32",
+          [
+            1,
+            32,
+            128,
+            128
+          ],
+          "762f4e1ff79552b49c9647fdcab79e55069505ee46cf5d86ba7de3ac49c223c1"
+        ],
+        "38.cumulative_length_linear": [
+          "torch.int64",
+          [],
+          "9d981585f5e333204f847a750abd4a1f6f3d368cad1d8da5e16fb301f1fa7414"
+        ],
+        "39.keys": [
+          "torch.bfloat16",
+          [
+            1,
+            2,
+            3583,
+            256
+          ],
+          "500f68059f69692ede68ed30261845efbf1612d8fed56e9acf5016bd311ad681"
+        ],
+        "39.values": [
+          "torch.bfloat16",
+          [
+            1,
+            2,
+            3583,
+            256
+          ],
+          "1cc7f90c6a9f42998f7bf834e42df4963b1fa8b6eadf2933ec9fbf5d3876b8d8"
+        ],
+        "39.compressed_states.indexer": [
+          "torch.bfloat16",
+          [
+            1,
+            896,
+            128
+          ],
+          "939ecba79bbdcf1b058c53c37b37e0303dbe02ed7809070a723ecbc4a1914858"
+        ],
+        "39.compression_tails.indexer": [
+          "torch.bfloat16",
+          [
+            1,
+            4,
+            256
+          ],
+          "06633b317187e0905ce27d7192df54d1c3431dad79363ff13e3d6c0f4be588a6"
+        ]
+      },
+      "prefill_qsa": [
+        "ed563d2630b519e51475f178e3759dc9b59e4e99a401995a1ca66b80214eee29",
+        "2b5e1120184078eea0c56ec5493870df5931687eda14807dec4d9754b7e069de",
+        "472972e842dc2e778ec1b960233aca74f48c3ba0f2aaaf3c12e381a45b4794bc",
+        "c2e1725bb30ffae4a5cb21bb75e583b15877477f43ff28749f4e1ac810ef565a",
+        "d1720de04cc6a5f563c0b7d75888cf849854428273a7c43cd0cfc87403415a0c",
+        "6ac64c205aa7b3d88216029c3ef37fb43691db7ded9562b6f0b3b047a165cf26",
+        "6af2c219328805e74b1c95c41641b492da40c045fec45d2eafe858095f12d52d",
+        "6fa5ee3e3296491b25b25c0816183ad658b7f04518e2c056eb286204414791b8",
+        "6d99a5eababfd2f4f9fd55c91fa96a01c8230eae191545b0aba21bf39ad22834",
+        "9b85cf6f63d8f622e06f7643c2496703c8b5eec279e98cdc0e2b16cab198a000"
+      ],
+      "decode_logits": {
+        "rows": 511,
+        "sha256": "ed0a88e261ea85a341763f70814337d20f68a119b055659960efa686cbc469cc"
+      },
+      "decode_qsa": {
+        "calls": 5110,
+        "sha256": "05760ed5716ae9baae3e7b29744880dad1f1a13a1bef94370eed664bda1e8091"
+      },
+      "output_ids": [
+        13,
+        198,
+        27,
+        91,
+        1152,
+        52933,
+        91,
+        29,
+        27,
+        91,
+        244288,
+        35920,
+        91,
+        29,
+        27,
+        91,
+        244288,
+        13573,
+        91,
+        29,
+        27,
+        91,
+        244288,
+        35920,
+        91,
+        29,
+        27,
+        91,
+        244288,
+        13573,
+        91,
+        29,
+        27,
+        91,
+        244288,
+        35920,
+        91,
+        29,
+        27,
+        91,
+        244288,
+        13573,
+        91,
+        29,
+        27,
+        91,
+        244288,
+        35920,
+        91,
+        29,
+        27,
+        91,
+        244288,
+        13573,
+        91,
+        29,
+        27,
+        91,
+        244288,
+        35920,
+        91,
+        29,
+        27,
+        91,
+        244288,
+        13573,
+        91,
+        29,
+        27,
+        91,
+        244288,
+        35920,
+        91,
+        29,
+        27,
+        91,
+        244288,
+        13573,
+        91,
+        29,
+        27,
+        91,
+        244288,
+        35920,
+        91,
+        29,
+        27,
+        91,
+        244288,
+        13573,
+        91,
+        29,
+        27,
+        91,
+        244288,
+        35920,
+        91,
+        29,
+        27,
+        91,
+        244288,
+        13573,
+        91,
+        29,
+        27,
+        91,
+        244288,
+        35920,
+        91,
+        29,
+        27,
+        91,
+        244288,
+        13573,
+        91,
+        29,
+        27,
+        91,
+        244288,
+        35920,
+        91,
+        29,
+        27,
+        91,
+        244288,
+        13573,
+        91,
+        29,
+        27,
+        91,
+        244288,
+        35920,
+        91,
+        29,
+        27,
+        91,
+        244288,
+        13573,
+        91,
+        29,
+        27,
+        91,
+        244288,
+        35920,
+        91,
+        29,
+        27,
+        91,
+        244288,
+        13573,
+        91,
+        29,
+        27,
+        91,
+        244288,
+        35920,
+        91,
+        29,
+        27,
+        91,
+        244288,
+        13573,
+        91,
+        29,
+        27,
+        91,
+        244288,
+        35920,
+        91,
+        29,
+        27,
+        91,
+        244288,
+        13573,
+        91,
+        29,
+        27,
+        91,
+        244288,
+        35920,
+        91,
+        29,
+        27,
+        91,
+        244288,
+        13573,
+        91,
+        29,
+        27,
+        91,
+        244288,
+        35920,
+        91,
+        29,
+        27,
+        91,
+        244288,
+        13573,
+        91,
+        29,
+        27,
+        91,
+        244288,
+        35920,
+        91,
+        29,
+        27,
+        91,
+        244288,
+        13573,
+        91,
+        29,
+        27,
+        91,
+        244288,
+        35920,
+        91,
+        29,
+        27,
+        91,
+        244288,
+        13573,
+        91,
+        29,
+        27,
+        91,
+        244288,
+        35920,
+        91,
+        29,
+        27,
+        91,
+        244288,
+        13573,
+        91,
+        29,
+        27,
+        91,
+        244288,
+        35920,
+        91,
+        29,
+        27,
+        91,
+        244288,
+        13573,
+        91,
+        29,
+        27,
+        91,
+        244288,
+        35920,
+        91,
+        29,
+        27,
+        91,
+        244288,
+        13573,
+        91,
+        29,
+        27,
+        91,
+        244288,
+        35920,
+        91,
+        29,
+        27,
+        91,
+        244288,
+        13573,
+        91,
+        29,
+        27,
+        91,
+        244288,
+        35920,
+        91,
+        29,
+        27,
+        91,
+        244288,
+        13573,
+        91,
+        29,
+        27,
+        91,
+        244288,
+        35920,
+        91,
+        29,
+        27,
+        91,
+        244288,
+        13573,
+        91,
+        29,
+        27,
+        91,
+        244288,
+        35920,
+        91,
+        29,
+        27,
+        91,
+        244288,
+        13573,
+        91,
+        29,
+        27,
+        91,
+        244288,
+        35920,
+        91,
+        29,
+        27,
+        91,
+        244288,
+        13573,
+        91,
+        29,
+        27,
+        91,
+        244288,
+        35920,
+        91,
+        29,
+        27,
+        91,
+        244288,
+        13573,
+        91,
+        29,
+        27,
+        91,
+        244288,
+        35920,
+        91,
+        29,
+        27,
+        91,
+        244288,
+        13573,
+        91,
+        29,
+        27,
+        91,
+        244288,
+        35920,
+        91,
+        29,
+        27,
+        91,
+        244288,
+        13573,
+        91,
+        29,
+        27,
+        91,
+        244288,
+        35920,
+        91,
+        29,
+        27,
+        91,
+        244288,
+        13573,
+        91,
+        29,
+        27,
+        91,
+        244288,
+        35920,
+        91,
+        29,
+        27,
+        91,
+        244288,
+        13573,
+        91,
+        29,
+        27,
+        91,
+        244288,
+        35920,
+        91,
+        29,
+        27,
+        91,
+        244288,
+        13573,
+        91,
+        29,
+        27,
+        91,
+        244288,
+        35920,
+        91,
+        29,
+        27,
+        91,
+        244288,
+        13573,
+        91,
+        29,
+        27,
+        91,
+        244288,
+        35920,
+        91,
+        29,
+        27,
+        91,
+        244288,
+        13573,
+        91,
+        29,
+        27,
+        91,
+        244288,
+        35920,
+        91,
+        29,
+        27,
+        91,
+        244288,
+        13573,
+        91,
+        29,
+        27,
+        91,
+        244288,
+        35920,
+        91,
+        29,
+        27,
+        91,
+        244288,
+        13573,
+        91,
+        29,
+        27,
+        91,
+        244288,
+        35920,
+        91,
+        29,
+        27,
+        91,
+        244288,
+        13573,
+        91,
+        29,
+        27,
+        91,
+        244288,
+        35920,
+        91,
+        29,
+        27,
+        91,
+        244288,
+        13573,
+        91,
+        29,
+        27,
+        91,
+        244288,
+        35920,
+        91,
+        29,
+        27,
+        91,
+        244288,
+        13573,
+        91,
+        29,
+        27,
+        91,
+        244288,
+        35920,
+        91,
+        29,
+        27,
+        91,
+        244288,
+        13573,
+        91,
+        29,
+        27,
+        91,
+        244288,
+        35920,
+        91,
+        29,
+        27,
+        91,
+        244288,
+        13573,
+        91,
+        29,
+        27,
+        91,
+        244288,
+        35920,
+        91,
+        29,
+        27,
+        91,
+        244288,
+        13573,
+        91,
+        29
+      ]
+    }
+  },
+  "stats": {
+    "active": 0,
+    "waiting": 0,
+    "reserved_tokens": 0,
+    "active_handles": 0,
+    "occupied_slots": 0,
+    "retained_graphs": 3,
+    "admission_rejections": 0,
+    "paired_steps": 501,
+    "paired_captures": 1,
+    "retained_pair_graphs": 20,
+    "wide_steps": 0,
+    "wide_rows": 0,
+    "wide_captures": 0,
+    "retained_wide_graphs": 0,
+    "joint_groups": 1,
+    "joint_evictions": 0,
+    "joint_warmup_reuses": 0,
+    "page_size": 16,
+    "page_bytes": 327680,
+    "total_pages": 513,
+    "reserved_pages": 0,
+    "free_pages": 513,
+    "peak_pages": 512,
+    "assigned_pages": 0,
+    "tail_tokens": 0,
+    "peak_tail_tokens": 25,
+    "page_failures": 0,
+    "peak_tail_bytes": 512000,
+    "free_runs": 1,
+    "kv_arena_bytes": 168099840,
+    "state_slots": 0,
+    "gdn_bytes_per_slot": 65028352,
+    "qsa_index_bytes_per_slot": 62955520,
+    "workspace_budget_per_slot": 536870912,
+    "fixed_budget_bytes": 1329725968,
+    "managed_budget_bytes": 1497825808,
+    "prefix_entries": 0,
+    "prefix_bytes": 0,
+    "prefix_peak_bytes": 217615238,
+    "prefix_hits": 2,
+    "prefix_misses": 2,
+    "prefix_skipped_tokens": 4096,
+    "prefix_published": 2,
+    "prefix_evictions": 0,
+    "prefix_invalid": 0,
+    "prefix_rejected": 0,
+    "prefix_restore_ns": 112391535,
+    "prefix_publish_ns": 134443511,
+    "handoffs": 4,
+    "prefill_chunks": 4,
+    "prefill_yields": 9,
+    "decode_steps": 1036,
+    "switches": 19,
+    "switch_dispatch_ns": 49056
+  }
+}
